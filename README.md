@@ -193,6 +193,65 @@ ros2 bag convert \
   <origin xyz="-0.05878718188937343 0.059510573280679324 0.1513621946385637" rpy="-1.56712649894296 -0.7779397496579974 1.5852325385326869"/>
 </joint>
 
+## Innomaker CALIBRATION
+# oST version 5.0 parameters
+
+
+[image]
+
+width
+1920
+
+height
+1080
+
+[innomaker]
+
+camera matrix
+1873.509839 0.000000 825.717928
+0.000000 1880.073476 582.304966
+0.000000 0.000000 1.000000
+
+distortion
+-1.271634 0.857263 -0.003061 0.037336 -0.179712
+
+rectification
+1.000000 0.000000 0.000000
+0.000000 1.000000 0.000000
+0.000000 0.000000 1.000000
+
+projection
+1431.972046 0.000000 631.117571 0.000000
+0.000000 1878.332764 581.765806 0.000000
+0.000000 0.000000 1.000000 0.000000
+
+image_width: 1920
+image_height: 1080
+camera_name: innomaker
+camera_matrix:
+  rows: 3
+  cols: 3
+  data: [1873.50984,    0.     ,  825.71793,
+            0.     , 1880.07348,  582.30497,
+            0.     ,    0.     ,    1.     ]
+distortion_model: plumb_bob
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data: [-1.271634, 0.857263, -0.003061, 0.037336, -0.179712]
+rectification_matrix:
+  rows: 3
+  cols: 3
+  data: [1., 0., 0.,
+         0., 1., 0.,
+         0., 0., 1.]
+projection_matrix:
+  rows: 3
+  cols: 4
+  data: [1431.97205,    0.     ,  631.11757,    0.     ,
+            0.     , 1878.33276,  581.76581,    0.     ,
+            0.     ,    0.     ,    1.     ,    0.     ]
+
 ## debugging line 
 prefix = ["gdb -ex run --args"],
 

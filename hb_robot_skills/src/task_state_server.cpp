@@ -1,3 +1,4 @@
+#include "hb_robot_skills/scheduling_diagnostics.hpp"
 
 #include "hb_robot_skills/scene_revision_tracker.hpp"
 #include "hb_robot_skills/workpiece_commit_validation.hpp"
@@ -332,7 +333,7 @@ public:
         imu_callbacks_ =
             create_callback_group(
                 rclcpp::CallbackGroupType::
-                    MutuallyExclusive);
+                    MutuallyExclusive, false);
 
         imu_ =
             std::make_unique<
@@ -567,13 +568,23 @@ public:
                 });
 
 
+        supervision_callbacks_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+        timing_pub_ = create_publisher<hb_robot_interfaces::msg::SchedulingDiagnostics>("~/timing", rclcpp::QoS(10).best_effort());
+        timing_timer_ = create_wall_timer(1s, [this] {
+            timing_pub_->publish(timing_.snapshot(now(), "task_state_producer"));
+        });
         timer_ =
             create_wall_timer(
                 50ms,
                 [this]()
                 {
+                    const auto entry = Clock::now();
+                    timing_.timer(entry);
                     updateSupervision();
-                });
+                    timing_.duration(entry);
+                }, supervision_callbacks_);
+        imu_executor_.start(*this, imu_callbacks_);
+        supervision_executor_.start(*this, supervision_callbacks_);
 
         RCLCPP_INFO(
             get_logger(),
@@ -590,6 +601,10 @@ public:
             grace_s_);
     }
 
+    ~TaskStateServer() override {
+        supervision_executor_.stop();
+        imu_executor_.stop();
+    }
 private:
     void invalidateLocked(
         const std::string& reason)
@@ -632,7 +647,8 @@ private:
     void publishStateLocked()
     {
         state_.header.stamp = now();
-        pub_->publish(state_);
+        // The 20 Hz supervision timer is the sole TaskState publisher.
+        // Do not serialize middleware traffic while holding the authority mutex.
     }
 
     bool isAuthoritativeScenePublisher(
@@ -1221,12 +1237,6 @@ private:
 
             invalidation_reason_.clear();
 
-            accepted_reference_pub_->publish(
-                reference);
-
-            accepted_estimate_pub_->publish(
-                reference.estimate);
-
             publishStateLocked();
 
             response->accepted = true;
@@ -1260,6 +1270,11 @@ private:
                     state_.scene_version),
                 initial);
         }
+        // Reference/cloud transport can block; it must not hold the state mutex.
+        // commit_mutex_ still serializes competing commits. References convey
+        // identity, not permission; current TaskState remains authoritative.
+        accepted_reference_pub_->publish(reference);
+        accepted_estimate_pub_->publish(reference.estimate);
     }
 
     
@@ -1339,7 +1354,9 @@ void updateSupervision()
     Supervision diagnostic;
 
     {
+        const auto lock_started = Clock::now();
         std::lock_guard<std::mutex> lock(mutex_);
+        timing_.lockWait(lock_started);
 
         // -----------------------------------------------------
         // 2. Capture previous state BEFORE changing anything.
@@ -1671,11 +1688,18 @@ if (hard_motion)
         // 8. Publish completed snapshots.
         // ---------------------------------------------------------
 
+        const auto publication_started = Clock::now();
         pub_->publish(published);
         supervision_pub_->publish(diagnostic);
+        timing_.publishDuration(publication_started);
     }
 
 
+    hb_robot_skills::SchedulingStats timing_;
+    hb_robot_skills::CallbackExecutor supervision_executor_, imu_executor_;
+    rclcpp::CallbackGroup::SharedPtr supervision_callbacks_;
+    rclcpp::Publisher<hb_robot_interfaces::msg::SchedulingDiagnostics>::SharedPtr timing_pub_;
+    rclcpp::TimerBase::SharedPtr timing_timer_;
     // Shared authoritative state.
     std::mutex mutex_;
     std::mutex commit_mutex_;

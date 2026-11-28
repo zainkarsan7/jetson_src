@@ -17,7 +17,8 @@ struct CutInspectionStation {
 inline std::vector<CutInspectionStation> inspectionStations(
     const hb_perception::ProfileModel& profile, const Eigen::Isometry3d& world_from_cut,
     double spacing, double standoff,
-    const Eigen::Matrix3d& reference_optical_rotation = Eigen::Matrix3d::Identity()) {
+    const Eigen::Matrix3d& reference_optical_rotation = Eigen::Matrix3d::Identity(),
+    bool center_only = false) {
   if (!std::isfinite(spacing) || spacing <= 0 || !std::isfinite(standoff) || standoff <= 0)
     throw std::invalid_argument("Inspection spacing and standoff must be positive");
   if (!reference_optical_rotation.allFinite() ||
@@ -33,13 +34,13 @@ inline std::vector<CutInspectionStation> inspectionStations(
     if (!std::isfinite(length) || length <= 0 || !feature.outward_normal.allFinite() ||
         feature.outward_normal.norm() < 1e-6)
       throw std::invalid_argument("Invalid cut feature");
-    const double count = std::ceil(length / spacing);
+    const double count = center_only ? 0 : std::ceil(length / spacing);
     if (count > 1000 || stations.size() + count + 1 > 1000)
       throw std::invalid_argument("Inspection exceeds 1000 station budget");
     const auto intervals = static_cast<std::size_t>(count);
     const Eigen::Vector3d normal(feature.outward_normal.x(), feature.outward_normal.y(), 0);
     for (std::size_t i = 0; i <= intervals; ++i) {
-      const Eigen::Vector2d xy = a + (b-a) * (static_cast<double>(i)/intervals);
+      const Eigen::Vector2d xy = a + (b-a) * (center_only ? 0.5 : static_cast<double>(i)/intervals);
       const Eigen::Vector3d target(xy.x(), xy.y(), 0);
       CutInspectionStation station{feature.name, world_from_cut * target, {}};
       Eigen::Isometry3d nominal = Eigen::Isometry3d::Identity();

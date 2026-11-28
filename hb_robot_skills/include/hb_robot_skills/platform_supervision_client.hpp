@@ -22,9 +22,12 @@ public:
   explicit PlatformSupervisionClient(
       rclcpp::Node& node,
       std::chrono::milliseconds max_age =
-          std::chrono::milliseconds(750))
+          std::chrono::milliseconds(750),
+      rclcpp::CallbackGroup::SharedPtr callbacks = {})
       : max_age_(max_age) {
 
+    rclcpp::SubscriptionOptions options;
+    options.callback_group = callbacks;
     sub_ = node.create_subscription<Message>(
         "/platform_supervision",
         rclcpp::QoS(10).reliable(),
@@ -36,7 +39,7 @@ public:
             received_any_ = true;
           }
           cv_.notify_all();
-        });
+        }, options);
   }
 
   bool stable() const {

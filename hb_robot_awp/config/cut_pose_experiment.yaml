@@ -3,12 +3,29 @@ cut_pose_experiment:
     planning_group: manipulator
     home_named_target: inspection_home
     nominal_targets: [cut_forward_tilt, cut_down_tilt, cut_up_tilt]
-    velocity_scales: [0.05]
-    acceleration_scale: 0.01
-    repetitions: 1
+    velocity_scales: [0.05, 0.10]
+    acceleration_scales: [0.01, 0.02]
+    repetitions: 3
+    configuration_snapshot_enabled: false
+    configuration_reference_frame: innomaker_aruco_105
+    configuration_platform_frame: innomaker_aruco_110
+    configuration_samples: 10
+    configuration_timeout_s: 3.0
+    configuration_max_age_s: 0.5
+    imu_dropout_grace_s: 1.0  # extra stale-data tolerance; never counts as settled
     min_observation_s: 6.0
     settle_timeout_s: 20.0
     imu_1_topic: /mpu6050/imu
     imu_2_topic: /mpu6050_2/imu
+     # Tool-mounted IMU: independent experiment settling criteria, not base tilt.
+    k4a_enabled: true
+    k4a_imu_topic: /k4a/imu
+    k4a_required_for_settling: true
+    k4a_max_sample_age_s: 0.50
+    k4a_settle_window_s: 1.0
+    k4a_max_future_stamp_s: 0.030 
+    k4a_min_rate_hz: 30.0  # accepts nominal 50 Hz and loaded ~40 Hz
+    k4a_settle_accel_rms_m_s2: 0.20
+    k4a_settle_gyro_rms_rad_s: 0.025
     execute_motion: true
     require_motion_approval: true

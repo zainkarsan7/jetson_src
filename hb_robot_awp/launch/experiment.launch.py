@@ -19,6 +19,8 @@ def setup(context):
               .robot_description_kinematics(file_path='config/kinematics.yaml')
               .to_moveit_configs())
     config = share/'config'/('cut_pose_experiment.yaml' if mode == 'cut' else 'awp_excitation.yaml')
+    custom_config = LaunchConfiguration('params_file').perform(context)
+    if custom_config: config = Path(custom_config)
     return [Node(package='hb_robot_awp', executable=target, output='screen', parameters=[
         moveit.robot_description, moveit.robot_description_semantic, moveit.robot_description_kinematics,
         str(config), {'execute_motion': LaunchConfiguration('execute_motion').perform(context).lower() == 'true'}])]
@@ -26,5 +28,6 @@ def setup(context):
 
 def generate_launch_description():
     return LaunchDescription([DeclareLaunchArgument('mode', default_value='cut'),
+                              DeclareLaunchArgument('params_file', default_value=''),
                               DeclareLaunchArgument('execute_motion', default_value='false'),
                               OpaqueFunction(function=setup)])

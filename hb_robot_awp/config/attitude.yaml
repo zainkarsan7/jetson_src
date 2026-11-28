@@ -1,0 +1,15 @@
+awp_attitude:
+  ros__parameters:
+    platform_frame: HB_carriage
+    imu_1_topic: /mpu6050/imu
+    imu_2_topic: /mpu6050_2/imu
+    # "base" here means HB_carriage, NOT the wall-mounted ur10e_base[_link].
+    # +90 degrees about platform Z: platform_x=-sensor_y, platform_y=sensor_x.
+    imu_1_base_from_sensor_xyzw: [0.0, 0.0, 0.7071067811865476, 0.7071067811865476]
+    imu_2_base_from_sensor_xyzw: [0.0, 0.0, 0.7071067811865476, 0.7071067811865476]
+    correction_gain: 1.0
+    calibration_s: 2.0
+    max_sample_age_s: 0.3
+    # Integration gap allowance, separate from current-sample freshness.
+    # Longer gaps invalidate the estimate and recalibrate without re-zeroing.
+    max_sample_gap_s: 0.3

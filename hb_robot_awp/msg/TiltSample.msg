@@ -1,4 +1,7 @@
 # Diagnostic estimate only. Never published as platform motion authorization or TF.
+# header.frame_id identifies the measured physical platform axes (HB_carriage).
+# orientation rotates those axes into a gravity-level reference with arbitrary yaw.
+# It is not the UR controller base orientation or a world->platform TF estimate.
 std_msgs/Header header
 string sensor
 bool valid

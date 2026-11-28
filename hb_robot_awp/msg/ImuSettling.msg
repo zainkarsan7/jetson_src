@@ -1,0 +1,22 @@
+# Experiment diagnostics only; no TaskState or platform authority.
+std_msgs/Header header
+string sensor
+string topic
+string sensor_frame
+int64 sample_stamp_ns
+bool required
+bool fresh
+bool settled
+uint32 sample_count
+uint64 rejected_samples
+float64 sample_age_s
+float64 window_span_s
+float64 measured_rate_hz
+float64 max_gap_s
+float64 accel_residual_rms_m_s2
+float64 gyro_residual_rms_rad_s
+float64 max_age_s
+float64 min_rate_hz
+float64 accel_rms_limit_m_s2
+float64 gyro_rms_limit_rad_s
+string reason

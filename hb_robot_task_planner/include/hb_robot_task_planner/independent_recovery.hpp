@@ -204,7 +204,7 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     goal.required_segments=context->independent_batch?std::vector<std::string>{context->recovery_feature}:context->required_segments;
     goal.geometry_version=state.geometry_version;goal.pose_version=state.pose_version;
     goal.execution_version=state.execution_version; // Current observation epoch, not last feature motion.
-    goal.samples_per_viewpoint=3;goal.camera_standoff=0.30;
+    goal.samples_per_viewpoint=0;goal.camera_standoff=0.0; // Server acquisition parameters.
     if(f) {f->evidence=recovery::Evidence{};f->verdict={};}
     context->evidence=recovery::Evidence{};return true;
   },[=](const auto& result) {

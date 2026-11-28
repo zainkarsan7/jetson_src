@@ -17,22 +17,36 @@ find_package(moveit_ros_planning_interface REQUIRED)
 find_package(moveit_core REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
-rosidl_generate_interfaces(${PROJECT_NAME} "msg/TiltSample.msg" DEPENDENCIES std_msgs geometry_msgs)
+rosidl_generate_interfaces(${PROJECT_NAME} "msg/AwpConfiguration.msg" "msg/TiltSample.msg" "msg/ImuSettling.msg" DEPENDENCIES std_msgs geometry_msgs)
+rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} rosidl_typesupport_cpp)
 foreach(target awp_excitation_server cut_pose_experiment)
   add_executable(${target} src/${target}.cpp)
   target_include_directories(${target} PRIVATE include)
   target_compile_features(${target} PRIVATE cxx_std_17)
   ament_target_dependencies(${target} rclcpp sensor_msgs std_msgs std_srvs hb_robot_interfaces
       moveit_ros_planning_interface moveit_core moveit_msgs)
+  target_link_libraries(${target} "${cpp_typesupport_target}")
   install(TARGETS ${target} DESTINATION lib/${PROJECT_NAME})
 endforeach()
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS scripts/attitude_node.py scripts/export_experiment_csv.py scripts/record_awp_excitation.sh DESTINATION lib/${PROJECT_NAME})
 install(FILES scripts/attitude_filter.py DESTINATION lib/${PROJECT_NAME})
-
+install(FILES OPERATIONS.md DESTINATION share/${PROJECT_NAME})
 
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_pytest REQUIRED)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_pytest_test(attitude_filter_test test/test_attitude_filter.py)
+  ament_add_gtest(imu_settling_test test/test_imu_settling.cpp)
+  target_include_directories(imu_settling_test PRIVATE include)
+  target_compile_features(imu_settling_test PRIVATE cxx_std_17)
+  ament_add_gtest(experiment_feedback_test test/test_experiment_feedback.cpp TIMEOUT 45)
+  target_include_directories(experiment_feedback_test PRIVATE include)
+  target_compile_features(experiment_feedback_test PRIVATE cxx_std_17)
+  ament_target_dependencies(experiment_feedback_test rclcpp sensor_msgs std_msgs std_srvs hb_robot_interfaces
+      moveit_ros_planning_interface moveit_core moveit_msgs)
+  target_link_libraries(experiment_feedback_test "${cpp_typesupport_target}")
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files

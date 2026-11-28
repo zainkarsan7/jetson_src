@@ -31,6 +31,33 @@
         <joint name="ur10e_wrist_3_joint" value="-0.383"/>
     </group_state>
 
+    <group_state name="cut_forward_tilt" group="manipulator">
+        <joint name="ur10e_elbow_joint" value="1.8"/>
+        <joint name="ur10e_shoulder_lift_joint" value="-3"/>
+        <joint name="ur10e_shoulder_pan_joint" value="-1.65"/>
+        <joint name="ur10e_wrist_1_joint" value="-0.1"/>
+        <joint name="ur10e_wrist_2_joint" value="2.1"/>
+        <joint name="ur10e_wrist_3_joint" value="-1.2"/>
+    </group_state>
+
+    <group_state name="cut_down_tilt" group="manipulator">
+        <joint name="ur10e_elbow_joint" value="0.5436700619962336"/>
+        <joint name="ur10e_shoulder_lift_joint" value="-2.732662009847522"/>
+        <joint name="ur10e_shoulder_pan_joint" value="-1.6235052702051254"/>
+        <joint name="ur10e_wrist_1_joint" value="1.2189379495928399"/>
+        <joint name="ur10e_wrist_2_joint" value="1.6783086087177472"/>
+        <joint name="ur10e_wrist_3_joint" value="-2.792003204415329"/>
+    </group_state>
+
+    <group_state name="cut_up_tilt" group="manipulator">
+        <joint name="ur10e_elbow_joint" value="0.5630432166933707"/>
+        <joint name="ur10e_shoulder_lift_joint" value="-1.3892820845874863"/>
+        <joint name="ur10e_shoulder_pan_joint" value="-1.610066234964769"/>
+        <joint name="ur10e_wrist_1_joint" value="-1.6994270926668789"/>
+        <joint name="ur10e_wrist_2_joint" value="1.4016739222766461"/>
+        <joint name="ur10e_wrist_3_joint" value="-0.12060225131280818"/>
+    </group_state>
+
     <group_state name="cut_forward" group="manipulator">
         <joint name="ur10e_elbow_joint" value="1.8"/>
         <joint name="ur10e_shoulder_lift_joint" value="-3"/>
@@ -57,6 +84,16 @@
         <joint name="ur10e_wrist_2_joint" value="2.6782"/>
         <joint name="ur10e_wrist_3_joint" value="1.011592"/>
     </group_state>
+
+    <group_state name="excitation_home" group="manipulator">
+        <joint name="ur10e_elbow_joint" value="1.5707963267948966"/>
+        <joint name="ur10e_shoulder_lift_joint" value="-2.6179938779914944"/>
+        <joint name="ur10e_shoulder_pan_joint" value="-1.5707963267948966"/>
+        <joint name="ur10e_wrist_1_joint" value="0.0"/>
+        <joint name="ur10e_wrist_2_joint" value="1.5707963267948966"/>
+        <joint name="ur10e_wrist_3_joint" value="0.0"/>
+    </group_state>
+
 
     <group_state name="inspection_home_v0" group="manipulator">
         <joint name="ur10e_elbow_joint" value="1.8"/>
