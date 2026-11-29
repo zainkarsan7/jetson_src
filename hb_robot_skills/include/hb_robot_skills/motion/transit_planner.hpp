@@ -49,6 +49,9 @@ struct TransitPlannerOptions {
 
     // Full planning-scene snapshot for validation.
     planning_scene::PlanningSceneConstPtr scene;
+    // Optional private-scene request path. Empty retains the existing remote
+    // MoveGroup pipeline. Validation alone does not change the planner's scene.
+    std::function<moveit::core::MoveItErrorCode(MoveGroup&, MoveGroup::Plan&)> request_plan;
 
     // Maximum joint-space interpolation increment
     // for additional collision checking.

@@ -1,4 +1,6 @@
 #pragma once
+#include "hb_robot_skills/cut_relocalizer.hpp"
+#include <hb_robot_interfaces/action/relocalize_cut.hpp>
 #include "hb_robot_skills/robot_stationary_window.hpp"
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <cstdint>
@@ -188,6 +190,10 @@ bool latchObservedMotionStop(const char* reason);
             std::string cut_id, parent_id;
             std::vector<hb_robot::recovery::Interval> intervals;
             bool consumed=false;
+            std::optional<CutRelocalizer::StationPlan> station;
+            CutLocalContext local_context;
+            bool localization_started=false;
+            bool superseded=false;
         };
         struct TaskStateFreshness {
                 TaskState state;
@@ -196,6 +202,15 @@ bool latchObservedMotionStop(const char* reason);
                 double age_ms = -1.0;
             };
         std::unordered_map<std::string, StoredPlan> stored_plans_;
+        bool relocalize_cut_=false;
+        std::atomic<bool> localization_motion_active_{false};
+        std::unique_ptr<CutRelocalizer> relocalizer_;
+        using RelocalizeCut = hb_robot_interfaces::action::RelocalizeCut;
+        using RelocalizeHandle = rclcpp_action::ServerGoalHandle<RelocalizeCut>;
+        rclcpp_action::Server<RelocalizeCut>::SharedPtr relocalize_server_;
+        rclcpp::Publisher<CutLocalContext>::SharedPtr local_context_pub_;
+        void initializeRelocalization();
+        void relocalizeCut(const std::shared_ptr<RelocalizeHandle>& handle);
         std::unordered_map<std::string, std::vector<hb_robot::recovery::Interval>> attempted_;
         uint64_t next_plan_=0, execution_version_=0;
         uint32_t completed_segments_=0;

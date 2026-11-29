@@ -1,5 +1,9 @@
 #include "hb_robot_skills/kerf_depth_profile.hpp"
+#include "hb_robot_skills/local_cut_scene.hpp"
+#include "hb_robot_skills/private_scene_planner.hpp"
 #include "hb_robot_skills/scheduling_diagnostics.hpp"
+#include "hb_robot_skills/isolated_callback_node.hpp"
+#include "hb_robot_skills/planning_pipeline_parameters.hpp"
 #include "hb_robot_skills/motion/cut_inspection.hpp"
 #include "hb_robot_skills/kerf_observation.hpp"
 #include "hb_robot_skills/kerf_evidence.hpp"
@@ -73,11 +77,13 @@ public:
     ray_config_.bin_width = positive("kerf_bin_width", 0.002);
     center_only_ = declare_parameter<bool>("center_view_only", true);
     min_capture_frames_ = boundedCount("min_capture_frames", 8, 100);
-    max_capture_frames_ = boundedCount("max_capture_frames", 20, 100);
     min_feature_points_ = boundedCount("min_feature_points", 2000, 1000000);
-    capture_deadline_s_ = positive("station_capture_timeout_s", 20.0);
     depth_pixel_stride_ = boundedCount("depth_profile_pixel_stride", 2, 16);
-    if (max_capture_frames_ < min_capture_frames_) throw std::invalid_argument("max_capture_frames < min_capture_frames");
+    // Compatibility with older launch files: these no longer gate acquisition.
+    const auto overrides = get_node_parameters_interface()->get_parameter_overrides();
+    for (const auto* retired : {"max_capture_frames", "station_capture_timeout_s", "task_state_timeout_ms"})
+      if (overrides.count(retired))
+        RCLCPP_WARN(get_logger(), "[KERF CONFIG] Ignoring retired parameter '%s': acquisition waits for integrations; motion uses platform supervision", retired);
     spacing_ = positive("sample_spacing", 0.025);
     standoff_ = positive("camera_standoff", 0.30);
     band_ = positive("kerf_half_band", 0.015);
@@ -103,7 +109,6 @@ public:
     local_transit_budget_ = positive("inspection_station_ptp_budget_s", 2.0);
     transit_options_.guided_ptp_time_s = positive("inspection_ptp_call_timeout_s", 2.0);
     transit_options_.guide_link = camera_;
-    task_state_timeout_ms_ = positive("task_state_timeout_ms", 500.0);
 
     planning_time_ = positive("planning_time", 5.0);
     transit_options_.velocity_scaling = positive("transit.velocity_scaling", 0.05);
@@ -123,8 +128,10 @@ public:
     interrupt("server shutdown");
     if (worker_.joinable())
       worker_.join();
-    supervision_executor_.stop();
-    if (state_sub_) state_sub_->clear_on_new_message_callback();
+    if (supervision_receiver_) supervision_receiver_->stop();
+    platform_timer_.reset();
+    stability_.reset();
+    supervision_receiver_.reset();
     stop_worker_exit_.store(true);
     stop_cv_.notify_all();
     if (stop_worker_.joinable()) stop_worker_.join();
@@ -158,9 +165,11 @@ public:
                 "[KERF RGBD] persistent receiver topic=%s; embedded CameraInfo; "
                 "roll_reference=inspection_home_optical",
                 rgbd_topic_.c_str());
-    supervision_callbacks_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+    supervision_receiver_ = std::make_unique<IsolatedCallbackNode>(*this, "_supervision");
+    auto& supervision_node = supervision_receiver_->node();
+    supervision_callbacks_ = supervision_node.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     stability_ = std::make_unique<hb_robot_skills::PlatformSupervisionClient>(
-        *this, std::chrono::milliseconds(750), supervision_callbacks_);
+        supervision_node, std::chrono::milliseconds(750), supervision_callbacks_);
     // STOP may block in MoveIt. Never call it on the heartbeat executor.
     stop_worker_ = std::thread([this] {
       while (!stop_worker_exit_.load()) {
@@ -169,8 +178,10 @@ public:
           return stop_pending_.load() || stop_worker_exit_.load();
         });
         if (stop_worker_exit_.load()) break;
-        if (!stop_pending_.exchange(false)) continue;
+        stop_pending_.store(false);
         wait.unlock();
+        // Also retry on the 50 ms wakeup while interrupted execution is still
+        // outstanding. A slow diagnostic publication cannot delay this retry.
         performInterruptedStop();
       }
     });
@@ -185,7 +196,7 @@ public:
         "approve_inspect_cut_motion",
         [this](hb_robot_interfaces::srv::ApproveMotion::Request::SharedPtr request,
                hb_robot_interfaces::srv::ApproveMotion::Response::SharedPtr response) {
-          const bool live = !shutting_down_.load() && taskValid();
+          const bool live = inspectionValid() && stability_->stable();
           std::string message;
           {
             std::lock_guard<std::mutex> lock(approval_mutex_);
@@ -250,7 +261,8 @@ public:
                  evidence.cut_id != record.cut_id ||
                  evidence.geometry_version != record.geometry_version ||
                  evidence.pose_version != record.pose_version ||
-                 evidence.execution_version != record.execution_version))
+                 evidence.execution_version != record.execution_version ||
+                 evidence.local_context_id != record.local_context.context_id))
               throw std::invalid_argument("Mixed replay feature or epoch");
             hb_perception::Observation ob;
             ob.rgb = std::make_shared<sensor_msgs::msg::Image>(record.rgb);
@@ -280,6 +292,7 @@ public:
             evidence.geometry_version = record.geometry_version;
             evidence.pose_version = record.pose_version;
             evidence.execution_version = record.execution_version;
+            evidence.local_context_id = record.local_context.context_id;
             evidence.registration_valid = true;
             response->evidence = std::move(evidence);
             response->success = true;
@@ -323,47 +336,25 @@ public:
           response->status = verdict.status;
           response->residuals = verdict.residuals;
         });
-    rclcpp::SubscriptionOptions state_options;
-    state_options.callback_group = supervision_callbacks_;
     timing_pub_ = create_publisher<hb_robot_interfaces::msg::SchedulingDiagnostics>("~/timing", rclcpp::QoS(10).best_effort());
     timing_timer_ = create_wall_timer(std::chrono::seconds(1), [this] {
-      timing_pub_->publish(timing_.snapshot(now(), "inspect_cut_task_receiver"));
+      timing_pub_->publish(timing_.snapshot(now(), "inspect_cut_platform_motion_monitor"));
     });
-    state_sub_ = create_subscription<hb_robot::recovery::State>(
-        "/task_state", rclcpp::QoS(1).transient_local(),
-        [this](hb_robot::recovery::State::ConstSharedPtr state) {
-          const auto entry = Clock::now();
-          if (state->header.stamp.sec < 0 || state->header.stamp.nanosec >= 1000000000u) {
-            timing_.reject();
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-                                 "[KERF TASK RX] rejected malformed TaskState timestamp");
-            return;
-          }
-          const double source_age = (now() - rclcpp::Time(state->header.stamp)).seconds();
-          if (!std::isfinite(source_age) || source_age < -0.005 || source_age > 5.0) {
-            timing_.reject();
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-                                 "[KERF TASK RX] rejected source_age_ms=%.1f", source_age * 1000.0);
-            return;
-          }
-          const auto lock_started = Clock::now();
-          {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            timing_.receive(entry, source_age*1000.0, SchedulingStats::ms(lock_started,Clock::now()));
-            state_ = *state;
-            received_ = entry;
-            source_age_at_rx_ms_ = std::max(0.0, source_age * 1000.0);
-          }
-          (void)taskValid();
-          timing_.duration(entry);
-        }, state_options);
-    state_sub_->set_on_new_message_callback([this](size_t count) { timing_.arrival(count); });
-    state_timer_ = create_wall_timer(std::chrono::milliseconds(50), [this] {
+    // Platform supervision is the inspection motion interlock. No TaskState or
+    // torch-status subscription: BT admission/evidence validation owns lineage.
+    platform_timer_ = supervision_node.create_wall_timer(std::chrono::milliseconds(50), [this] {
       const auto entry = Clock::now();
       timing_.timer(entry);
-      if (busy_.load() && !finishing_.load()) (void)taskValid();
+      supervisePlatformMotion();
+      timing_.duration(entry);
     }, supervision_callbacks_);
-    supervision_executor_.start(*this, supervision_callbacks_);
+    supervision_receiver_->start();
+    RCLCPP_INFO(get_logger(), "[KERF SUPERVISION] receiver=%s isolated_context=1 "
+        "motion_interlock=platform_supervision platform_receive_timeout_ms=750 task_state_gate=disabled",
+        supervision_node.get_fully_qualified_name());
+    RCLCPP_INFO(get_logger(), "[KERF ACQUISITION] required_integrations=%zu "
+        "total_deadline=none relevant_return_target=%zu (diagnostic only); camera timeouts retry",
+        min_capture_frames_, min_feature_points_);
     server_ = rclcpp_action::create_server<Action>(
         this, "inspect_cut",
         [this](const auto &, std::shared_ptr<const Action::Goal> goal) {
@@ -392,22 +383,11 @@ public:
           std::lock_guard<std::mutex> lock(state_mutex_);
           if (busy_.load() || shutting_down_.load())
             return rclcpp_action::GoalResponse::REJECT;
-          const auto check = taskCheckLocked(false);
-          if (!check.valid || goal->geometry_version != state_.geometry_version ||
-              goal->pose_version != state_.pose_version ||
-              goal->execution_version != state_.execution_version) {
-            RCLCPP_WARN(get_logger(), "[KERF ADMISSION] %s goal_versions=%llu/%llu/%llu",
-                        check.detail.c_str(),
-                        static_cast<unsigned long long>(goal->geometry_version),
-                        static_cast<unsigned long long>(goal->pose_version),
-                        static_cast<unsigned long long>(goal->execution_version));
-            return rclcpp_action::GoalResponse::REJECT;
-          }
-          expected_ = state_;
           finishing_.store(false);
           interrupted_ = false;
           interruption_reason_.clear();
           motion_active_ = false;
+          inspection_phase_.store("admission");
           busy_.store(true);
           return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
         },
@@ -442,6 +422,7 @@ public:
             std::lock_guard<std::mutex> commands(motion_command_mutex_);
             std::lock_guard<std::mutex> lock(state_mutex_);
             busy_.store(false);
+            inspection_phase_.store("idle");
           });
         });
   }
@@ -498,41 +479,37 @@ private:
 
     return std::nullopt;
   }
-  struct TaskCheck {
-    bool valid;
-    std::string detail;
-  };
+  // This predicate must NOT call PlatformSupervisionClient: waitForStable()
+  // invokes its cancellation predicate while holding the platform mutex.
+  bool inspectionValid() {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return !shutting_down_.load() && (!busy_.load() || !interrupted_);
+  }
 
-  TaskCheck taskCheckLocked(bool check_versions) const {
-    const double callback_age_ms =
-        received_ == Clock::time_point{}
-            ? std::numeric_limits<double>::infinity()
-            : std::chrono::duration<double, std::milli>(Clock::now() - received_).count();
-    const double effective_age_ms = callback_age_ms + source_age_at_rx_ms_;
-    const bool fresh = std::isfinite(effective_age_ms) && effective_age_ms >= 0 &&
-                       effective_age_ms < task_state_timeout_ms_;
-    const bool geometry = hb_robot::recovery::geometryPermitted(state_);
-    const bool versions =
-        !check_versions || (state_.geometry_version == expected_.geometry_version &&
-                            state_.pose_version == expected_.pose_version &&
-                            state_.scene_version == expected_.scene_version &&
-                            state_.execution_version == expected_.execution_version &&
-                            state_.cut_environment_id == expected_.cut_environment_id);
-    if (fresh && geometry && versions) return {true, {}};
-    std::ostringstream out;
-    out << std::fixed << std::setprecision(1) << "task_age_ms=" << effective_age_ms
-        << " limit_ms=" << task_state_timeout_ms_ << " callback_age_ms=" << callback_age_ms
-        << " source_age_at_rx_ms=" << source_age_at_rx_ms_ << " fresh=" << fresh
-        << " geometry_ok=" << geometry << " versions_ok=" << versions
-        << " supervision=" << state_.supervision_valid << " imu=" << state_.imu_stable
-        << " scene_valid=" << state_.scene_valid << " pose_valid=" << state_.workpiece_pose_valid
-        << " motion_fault=" << state_.motion_fault_active
-        << " process_fault=" << state_.process_fault_active
-        << " geometry=" << state_.geometry_version << '/' << expected_.geometry_version
-        << " pose=" << state_.pose_version << '/' << expected_.pose_version
-        << " scene=" << state_.scene_version << '/' << expected_.scene_version
-        << " execution=" << state_.execution_version << '/' << expected_.execution_version;
-    return {fresh && geometry && versions, out.str()};
+  void supervisePlatformMotion() {
+    bool interrupted = false;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      if (!busy_.load() || finishing_.load() || !motion_active_)
+        return;
+      interrupted = interrupted_;
+    }
+    if (interrupted) {
+      // A STOP sent before a late action goal acceptance must be repeated.
+      stopInterruptedMotion();
+      return;
+    }
+    if (stability_->stable()) return;
+    // The sample is diagnostic; stable() above is the authoritative gate.
+    const auto platform = stability_->snapshot();
+    std::ostringstream reason;
+    reason << "Platform supervision lost during inspection motion: " << stability_->reason()
+           << " phase=" << inspection_phase_.load()
+           << " state=" << static_cast<unsigned>(platform.state)
+           << " supervision=" << platform.supervision_valid
+           << " imu=" << platform.imu_stable
+           << " hard_motion=" << platform.hard_motion_detected;
+    interrupt(reason.str(), true);
   }
 
   void stopInterruptedMotion() {
@@ -542,7 +519,7 @@ private:
   void performInterruptedStop() {
     // Keep STOP active while execute() is outstanding, including late goal
     // acceptance. A single STOP before goal acceptance can miss that motion.
-    // The existing 50 ms timer retries only during interrupted execution.
+    // The stop worker retries only during interrupted execution.
     std::lock_guard<std::mutex> commands(motion_command_mutex_);
     bool stop = false;
     {
@@ -553,40 +530,37 @@ private:
       move_->stop();
   }
 
-  void interrupt(const std::string &reason) {
+  void interrupt(const std::string &reason, bool require_active_motion = false) {
     bool first = false;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
-      if (busy_.load() && !interrupted_) {
+      if (busy_.load() && !interrupted_ && (!require_active_motion || motion_active_)) {
         interrupted_ = true;
         interruption_reason_ = reason;
         first = true;
       }
     }
-    if (first)
-      RCLCPP_WARN(get_logger(), "[KERF INTERRUPT] %s", reason.c_str());
     stopInterruptedMotion();
+    if (first)
+      logInterruption(reason);
   }
 
-  bool taskValid() {
-    bool valid = false, first = false;
-    std::string reason;
-    {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      const auto check = taskCheckLocked(busy_.load());
-      if (busy_.load() && !finishing_.load() && !check.valid && !interrupted_) {
-        interrupted_ = true;
-        interruption_reason_ = check.detail;
-        first = true;
-      }
-      valid = check.valid && (!busy_.load() || !interrupted_);
-      reason = interruption_reason_;
-    }
-    if (first)
-      RCLCPP_WARN(get_logger(), "[KERF INTERRUPT] %s", reason.c_str());
-    if (!valid)
-      stopInterruptedMotion();
-    return valid;
+  void logInterruption(const std::string& reason) {
+    const auto d = timing_.snapshot(now(), "inspect_cut_platform_motion_monitor");
+    RCLCPP_WARN(get_logger(), "[KERF INTERRUPT] %s max_monitor_lateness_ms=%.1f "
+        "max_monitor_duration_ms=%.1f max_publish_duration_ms=%.1f",
+        reason.c_str(), d.max_timer_lateness_ms, d.max_callback_duration_ms, d.max_publish_duration_ms);
+  }
+
+  template<class Publisher, class Message>
+  void publishInspectionData(const Publisher& publisher, const Message& message) {
+    const auto began = Clock::now();
+    publisher->publish(message);
+    timing_.publishDuration(began);
+    const auto elapsed = SchedulingStats::ms(began, Clock::now());
+    if (elapsed > 100.0)
+      RCLCPP_WARN(get_logger(), "[KERF PUBLISH DELAY] topic=%s phase=%s elapsed_ms=%.1f; supervision receiver has independent context",
+          publisher->get_topic_name(), inspection_phase_.load(), elapsed);
   }
 
   // ApproveMotion.message is bool in the supplied interface; some deployed
@@ -609,6 +583,7 @@ private:
   enum class ApprovalOutcome { Approved, Rejected, Canceled };
   ApprovalOutcome waitForInspectionApproval(const moveit_msgs::msg::DisplayTrajectory& display,
       const std::string& description, const std::function<bool()>& canceled) {
+    inspection_phase_.store("awaiting_approval");
     if (canceled()) return ApprovalOutcome::Canceled;
     {
       std::lock_guard<std::mutex> lock(approval_mutex_);
@@ -644,6 +619,11 @@ private:
   bool executeInspectionMotion(const Plan &plan, const std::function<bool()> &canceled) {
     if (canceled())
       return false;
+    if (!stability_->waitForStable(
+            std::chrono::milliseconds(static_cast<int64_t>(stability_timeout_ * 1000.0)), canceled)) {
+      RCLCPP_WARN(get_logger(), "[KERF MOTION BLOCKED] %s", stability_->reason().c_str());
+      return false;
+    }
     {
       std::lock_guard<std::mutex> commands(motion_command_mutex_);
       std::lock_guard<std::mutex> lock(state_mutex_);
@@ -657,6 +637,11 @@ private:
       motion_active_ = false;
     };
     try {
+      supervisePlatformMotion();
+      if (canceled()) {
+        clear_motion();
+        return false;
+      }
       // MoveGroup and its action clients live for the lifetime of this server.
       const auto result = move_->execute(plan);
       clear_motion();
@@ -715,7 +700,7 @@ private:
     auto finish = [&](uint8_t code, std::string message) {
       clearApproval();
       if (code == Action::Result::SUCCESS)
-        (void)taskValid();
+        supervisePlatformMotion();
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (interrupted_) {
@@ -726,6 +711,7 @@ private:
         // the action result is delivered, but do not invalidate completed data
         // because cloud serialization takes time. Downstream rechecks live state.
         finishing_.store(true);
+        inspection_phase_.store("result_publication");
       }
       if (handle->is_canceling())
         code = Action::Result::CANCELLED;
@@ -742,13 +728,14 @@ private:
       result->evidence.geometry_version = goal->geometry_version;
       result->evidence.pose_version = goal->pose_version;
       result->evidence.execution_version = goal->execution_version;
+      result->evidence.local_context_id = goal->local_context.context_id;
       result->evidence.registration_valid = result->success;
       if (!infer_evidence_)
         result->evidence.unknown_fraction = 1.0;
       pcl::toROSMsg(cloud, result->kerf_cloud);
       result->kerf_cloud.header.frame_id = frame_;
       result->kerf_cloud.header.stamp = now();
-      cloud_pub_->publish(result->kerf_cloud);
+      publishInspectionData(cloud_pub_, result->kerf_cloud);
       // A late cancellation/supervision loss must invalidate even partially
       // collected evidence. Partial observations remain available for diagnosis.
       {
@@ -779,10 +766,20 @@ private:
         interrupt("operator canceled inspection");
       if (!rclcpp::ok() || shutting_down_.load())
         interrupt("server shutdown");
-      return handle->is_canceling() || !rclcpp::ok() || shutting_down_.load() || !taskValid();
+      return handle->is_canceling() || !rclcpp::ok() || shutting_down_.load() || !inspectionValid();
     };
     try {
       const auto goal = handle->get_goal();
+      const bool reuse_station=!goal->local_context.context_id.empty();
+      if(reuse_station) {
+        const auto& c=goal->local_context;
+        if(!c.localized || c.cut_id!=goal->cut_id || c.header.frame_id!=frame_ ||
+            goal->required_segments!=std::vector<std::string>{c.feature_id} ||
+            c.baseline.geometry_version!=goal->geometry_version ||
+            c.baseline.pose_version!=goal->pose_version || c.camera_link!=camera_ ||
+            c.estimate.profile_name!=goal->estimate.profile_name || c.estimate.pose!=goal->estimate.pose)
+          throw std::runtime_error("Stored local inspection context does not match goal/baseline");
+      }
       auto profile = *hb_perception::ProfileLibrary::find(goal->estimate.profile_name);
       result->evidence = initializeEvidence(profile, goal->required_segments, ray_config_);
       // Keep the full boundary for ray intersections, but route only the requested features.
@@ -899,10 +896,24 @@ private:
       // Use a deterministic calibrated optical roll reference from inspection_home.
       const Eigen::Isometry3d reference_optical =
           home->getGlobalLinkTransform(camera_) * link_from_optical;
-      const auto stations = motion::inspectionStations(
+      auto stations = motion::inspectionStations(
           profile, world_from_cut, goal->sample_spacing > 0 ? goal->sample_spacing : spacing_,
           goal->camera_standoff > 0 ? goal->camera_standoff : standoff_,
-          reference_optical.linear(), center_only_);
+            reference_optical.linear(), reuse_station || center_only_);
+      moveit::core::RobotStatePtr shared_station;
+      if(reuse_station) {
+        const auto& c=goal->local_context;
+        if(c.optical_frame!=optical_frame) throw std::runtime_error("Stored station optical frame changed");
+        shared_station=motion::inspectionSeedState(c.station,*start,jmg);
+        if(!shared_station || stations.empty()) throw std::runtime_error("Stored station joint state invalid");
+        Eigen::Isometry3d optical_pose;tf2::fromMsg(c.optical_pose,optical_pose);
+        const auto measured=shared_station->getGlobalLinkTransform(camera_)*link_from_optical;
+        if(!measured.matrix().isApprox(optical_pose.matrix(),1e-4))
+          throw std::runtime_error("Station calibration/model changed");
+        stations.resize(1);stations.front().camera_poses={optical_pose};
+        RCLCPP_INFO(get_logger(),"[KERF REUSE STATION] context=%s feature=%s; exact stored joints, no resampling",
+            c.context_id.c_str(),c.feature_id.c_str());
+      }
       result->viewpoints_requested = static_cast<uint32_t>(stations.size());
       poses.header.stamp = now();
       for (const auto &station : stations)
@@ -953,6 +964,9 @@ private:
         scene = locked->diff();
         scene->decoupleParent();
       }
+      const auto nominal_scene=reuse_station ? localCutScene(scene,CutLocalContext{}) : scene;
+      inspection_phase_.store("route_planning");
+      if(reuse_station) scene=localCutScene(scene,goal->local_context);
       motion::CutCandidateGraph graph;
       std::vector<moveit::core::RobotStatePtr> states{start};
       const auto no_capture = stations.size();
@@ -975,7 +989,11 @@ private:
             goal->estimate.profile_name, group_, frame_, goal->geometry_version, goal->pose_version))
           cached.reset();
         std::size_t layer_base = 1;
-        for (std::size_t begin=0; begin<stations.size();) {
+        if(reuse_station) {
+          const auto id=graph.addNode(layer_base++,0);
+          states.push_back(std::make_shared<moveit::core::RobotState>(*shared_station));station_ids.push_back(0);
+          graph.addEdge(root,id,start->distance(*shared_station,jmg));previous={id};
+        } else for (std::size_t begin=0; begin<stations.size();) {
           motion::PlanningBudgetScope::check("inspection feature sampling");
           std::size_t end=begin+1;
           while (end<stations.size() && stations[end].feature==stations[begin].feature) ++end;
@@ -1068,6 +1086,17 @@ private:
         graph.edge(final_edge).status=motion::TransitStatus::Valid;
         auto transit_options=transit_options_;
         transit_options.scene=scene;
+        if(reuse_station) {
+          if(!private_planner_) private_planner_=std::make_unique<PrivateScenePlanner>(shared_from_this());
+          transit_options.request_plan=[&,scene](auto& group,auto& plan) {
+            const auto pipeline = group.getPlanningPipelineId();
+            const auto plugin = declarePlanningPipeline(*this, pipeline);
+            if (announced_pipelines_.insert(pipeline).second)
+              RCLCPP_INFO(get_logger(), "[KERF PIPELINE] pipeline=%s plugin=%s planner=%s",
+                  pipeline.c_str(), plugin.c_str(), group.getPlannerId().c_str());
+            return private_planner_->plan(group,plan,scene);
+          };
+        }
         home->copyJointGroupPositions(jmg,transit_options.home_joints);
         for (;;) {
           motion::PlanningBudgetScope::check("inspection route search");
@@ -1097,16 +1126,36 @@ private:
               options.home_joints.clear();
             }
             std::optional<Plan> plan;
+            if(reuse_station && edge.to==home_id) {
+              Plan retained;retained.start_state_=goal->local_context.home_start;
+              retained.trajectory_=goal->local_context.home_trajectory;plan=retained;
+              const auto& trajectory=retained.trajectory_.joint_trajectory;
+              if(trajectory.points.empty()) throw std::runtime_error("Stored station home trajectory missing");
+              auto first=*states[edge.from],last=first;
+              for(size_t j=0;j<trajectory.joint_names.size();++j) {
+                first.setVariablePosition(trajectory.joint_names[j],trajectory.points.front().positions.at(j));
+                last.setVariablePosition(trajectory.joint_names[j],trajectory.points.back().positions.at(j));
+              }
+              if(first.distance(*shared_station,jmg)>1e-5 || last.distance(*home,jmg)>1e-5)
+                throw std::runtime_error("Stored home trajectory endpoint mismatch");
+            } else if(reuse_station && states[edge.from]->distance(*states[edge.to],jmg)<0.005) {
+              Plan hold;moveit::core::robotStateToRobotStateMsg(*states[edge.from],hold.start_state_);
+              hold.trajectory_.joint_trajectory.joint_names=jmg->getVariableNames();
+              trajectory_msgs::msg::JointTrajectoryPoint point;
+              states[edge.from]->copyJointGroupPositions(jmg,point.positions);
+              hold.trajectory_.joint_trajectory.points.push_back(point);plan=hold;
+            }
             try {
               motion::PlanningBudget edge_budget(edge_budget_s);
               motion::PlanningBudgetScope edge_scope(edge_budget);
-              plan=motion::planTransit(*move_,get_logger(),*states[edge.from],*states[edge.to],options);
+              if(!plan) plan=motion::planTransit(*move_,get_logger(),*states[edge.from],*states[edge.to],options);
             } catch (const motion::PlanningInterrupted& stopped) {
               if (stopped.reason==motion::PlanningInterrupted::Reason::Canceled) throw;
               motion::PlanningBudgetScope::check("inspection transit deadline");
               RCLCPP_WARN(get_logger(),"[KERF TRANSIT] edge=%zu exhausted %.1fs budget",edge_id,edge_budget_s);
             }
-            if (!plan || !scene->isPathValid(plan->start_state_,plan->trajectory_,group_)) {
+            if (!plan || !scene->isPathValid(plan->start_state_,plan->trajectory_,group_) ||
+                (reuse_station && !nominal_scene->isPathValid(plan->start_state_,plan->trajectory_,group_))) {
               edge.status=motion::TransitStatus::Invalid;
               complete=false;
               RCLCPP_WARN(get_logger(),"[KERF TRANSIT] edge=%zu local=%d failed; trying another middle branch",
@@ -1158,12 +1207,12 @@ private:
       // the actual start and the latest collision scene before execution.
       exception_code = Action::Result::MOTION_FAILED;
       const auto samples = std::max<uint32_t>(goal->samples_per_viewpoint, min_capture_frames_);
-      const auto maximum_samples = std::max<uint32_t>(samples, max_capture_frames_);
       std::set<std::size_t> captured_stations;
       for (const auto edge_id : route.edges) {
         const auto &edge = graph.edge(edge_id);
         if (edge.to == sink)
           continue;
+        inspection_phase_.store(station_ids[edge.to] == no_capture ? "return_home_validation" : "station_validation");
         if (canceled()) {
           finish(Action::Result::CANCELLED, "Canceled");
           return;
@@ -1176,8 +1225,11 @@ private:
         }
         {
           planning_scene_monitor::LockedPlanningSceneRO locked(scene_monitor_);
-          if (!locked->isPathValid(plans.at(edge_id).start_state_, plans.at(edge_id).trajectory_,
-                                   group_)) {
+          const auto validation=reuse_station ? localCutScene(locked->diff(),goal->local_context) : locked->diff();
+          if (!validation->isPathValid(plans.at(edge_id).start_state_, plans.at(edge_id).trajectory_,
+                                   group_) || (reuse_station &&
+              !localCutScene(locked->diff(),CutLocalContext{})->isPathValid(
+                  plans.at(edge_id).start_state_,plans.at(edge_id).trajectory_,group_))) {
             finish(Action::Result::MOTION_FAILED,
                    "Inspection trajectory invalid in latest planning scene");
             return;
@@ -1188,13 +1240,15 @@ private:
           return;
         }
         exception_code = Action::Result::MOTION_FAILED;
-        if (!executeInspectionMotion(plans.at(edge_id), canceled)) {
+        inspection_phase_.store(station_ids[edge.to] == no_capture ? "return_home_motion" : "station_motion");
+        if (current->distance(*states[edge.to],jmg)>0.005 && !executeInspectionMotion(plans.at(edge_id), canceled)) {
           finish(Action::Result::MOTION_FAILED, "Inspection motion failed");
           return;
         }
         if (station_ids[edge.to] == no_capture)
           continue;
 
+        inspection_phase_.store("station_settling");
         if (!stability_->waitForStable(
                 std::chrono::milliseconds(static_cast<int>(stability_timeout_ * 1000)), canceled)) {
           if (canceled()) {
@@ -1215,14 +1269,14 @@ private:
 
         const auto station_points_before = cloud.size();
 
-        const auto station_deadline = Clock::now() + std::chrono::duration<double>(capture_deadline_s_);
         std::size_t relevant_points = 0;
         uint32_t sample = 0;
         uint32_t received = 0;
         uint32_t rejected = 0;
 
-        while ((sample < samples || relevant_points < min_feature_points_) &&
-               sample < maximum_samples && Clock::now() < station_deadline && rclcpp::ok() && !canceled()) {
+        // Like InspectProfile, retry spotty delivery until integration succeeds.
+        // Here the requested integration count (not wall time) completes a station.
+        while (sample < samples && rclcpp::ok() && !canceled()) {
           // Re-establish stability before accepting a new
           // observation if the platform is temporarily unsettled.
           if (!stability_->stable()) {
@@ -1240,7 +1294,8 @@ private:
           }
 
           const rclcpp::Time boundary(cursor.lowerBound(), get_clock()->get_clock_type());
-          auto ob = acquireFresh(capture, boundary, [&] {return canceled() || Clock::now() >= station_deadline;});
+          inspection_phase_.store("rgbd_acquisition");
+          auto ob = acquireFresh(capture, boundary, canceled);
           if (!ob)
             break;
           ++received;
@@ -1322,6 +1377,7 @@ private:
 
             return;
           }
+          inspection_phase_.store("point_processing");
           auto raw = kerfObservationCloud(*ob, range_);
           if (!raw || raw->empty()) {
             ++rejected;
@@ -1349,6 +1405,7 @@ private:
             point.z = world.z();
             cloud.push_back(point);
           }
+          inspection_phase_.store("evidence_processing");
           if (infer_evidence_)
             accumulateKerfEvidence(result->evidence, profile, *ob, world_from_cut, ray_config_,
                                    [&](const std::string &feature, double s, RayEvidence kind,
@@ -1376,7 +1433,8 @@ private:
           depth_profile.execution_version=goal->execution_version;
           relevant_points += std::count_if(depth_profile.measured_depth_m.begin(),
               depth_profile.measured_depth_m.end(), [](float d) {return std::isfinite(d);});
-          depth_profile_pub_->publish(depth_profile);
+          inspection_phase_.store("observation_publication");
+          publishInspectionData(depth_profile_pub_, depth_profile);
           hb_robot_interfaces::msg::KerfObservation record;
           record.header.frame_id = frame_;
           record.header.stamp = ob->stamp;
@@ -1387,11 +1445,12 @@ private:
           record.feature_name = stations[index].feature;
           record.viewpoint_index = index;
           record.cut_pose = goal->estimate.pose;
+          record.local_context = goal->local_context;
           record.camera_pose = ob->camera_pose;
           record.rgb = *ob->rgb;
           record.depth = *ob->depth_to_rgb;
           record.camera_info = *ob->rgb_camera_info;
-          observation_pub_->publish(record);
+          publishInspectionData(observation_pub_, record);
           auto feedback = std::make_shared<Action::Feedback>();
           feedback->current_viewpoint = result->viewpoints_captured;
           feedback->total_viewpoints = stations.size();
@@ -1416,13 +1475,16 @@ private:
           return;
         }
 
-        if (sample < samples || relevant_points < min_feature_points_) {
-          finish(Action::Result::ACQUISITION_FAILED, "Station density target not reached: frames=" +
-                 std::to_string(sample) + " relevant_returns=" + std::to_string(relevant_points) +
-                 " required=" + std::to_string(min_feature_points_));
-
+        if (sample < samples) {
+          finish(Action::Result::CANCELLED, "Station acquisition interrupted: integrated=" +
+                 std::to_string(sample) + "/" + std::to_string(samples));
           return;
         }
+        if (relevant_points < min_feature_points_)
+          RCLCPP_WARN(get_logger(), "[KERF DENSITY] feature=%s integrated=%u/%u "
+              "relevant_returns=%zu target=%zu; integrations complete, sparse bins remain unknown",
+              stations[index].feature.c_str(), sample, static_cast<unsigned>(samples),
+              relevant_points, min_feature_points_);
 
         if (!captured_stations.insert(index).second) {
           finish(Action::Result::ACQUISITION_FAILED, "Duplicate capture station in route");
@@ -1435,15 +1497,17 @@ private:
                     stations[index].feature.c_str(), index + 1, stations.size(), samples,
                     cloud.size() - station_points_before, cloud.size());
         sensor_msgs::msg::PointCloud2 msg;
+        inspection_phase_.store("cloud_publication");
         pcl::toROSMsg(cloud, msg);
         msg.header.frame_id = frame_;
         msg.header.stamp = last_sample_stamp;
-        cloud_pub_->publish(msg);
+        publishInspectionData(cloud_pub_, msg);
       }
       if (canceled()) {
         finish(Action::Result::CANCELLED, "Canceled");
         return;
       }
+      inspection_phase_.store("home_confirmation");
       if (!stability_->waitForStable(
               std::chrono::milliseconds(static_cast<int64_t>(stability_timeout_ * 1000.0)), canceled)) {
         finish(canceled() ? Action::Result::CANCELLED : Action::Result::STABILITY_TIMEOUT,
@@ -1473,7 +1537,8 @@ private:
     }
   }
   SchedulingStats timing_;
-  CallbackExecutor supervision_executor_;
+  std::unique_ptr<IsolatedCallbackNode> supervision_receiver_;
+  std::atomic<const char*> inspection_phase_{"idle"};
   rclcpp::CallbackGroup::SharedPtr supervision_callbacks_;
   rclcpp::Publisher<hb_robot_interfaces::msg::SchedulingDiagnostics>::SharedPtr timing_pub_;
   rclcpp::TimerBase::SharedPtr timing_timer_;
@@ -1482,10 +1547,7 @@ private:
   std::mutex stop_wait_mutex_;
   std::condition_variable stop_cv_;
   bool center_only_ = true;
-  std::size_t min_capture_frames_, max_capture_frames_, min_feature_points_, depth_pixel_stride_;
-  double capture_deadline_s_;
-  double task_state_timeout_ms_;
-  double source_age_at_rx_ms_ = 0.0;
+  std::size_t min_capture_frames_, min_feature_points_, depth_pixel_stride_;
   std::mutex state_mutex_;
   std::mutex motion_command_mutex_;
   bool interrupted_ = false;   // state_mutex_
@@ -1493,17 +1555,13 @@ private:
   std::string interruption_reason_;
   std::atomic<bool> shutting_down_{false};
 
-  hb_robot::recovery::State state_;
-  hb_robot::recovery::State expected_;
 
   rclcpp::Publisher<hb_robot_interfaces::msg::KerfDepthProfile>::SharedPtr depth_profile_pub_;
   rclcpp::Publisher<hb_robot_interfaces::msg::KerfRaySample>::SharedPtr rays_pub_;
   rclcpp::Service<hb_robot_interfaces::srv::EvaluateKerf>::SharedPtr evaluate_service_;
   rclcpp::Service<hb_robot_interfaces::srv::GetCutDefinition>::SharedPtr definition_service_;
   rclcpp::Service<hb_robot_interfaces::srv::ReplayKerf>::SharedPtr replay_service_;
-  std::chrono::steady_clock::time_point received_{};
-  rclcpp::Subscription<hb_robot::recovery::State>::SharedPtr state_sub_;
-  rclcpp::TimerBase::SharedPtr state_timer_;
+  rclcpp::TimerBase::SharedPtr platform_timer_;
   std::string group_, camera_, frame_, rgbd_topic_;
   double spacing_, standoff_, band_, margin_, range_, timeout_, stability_timeout_,
       planning_timeout_;
@@ -1518,6 +1576,8 @@ private:
   motion::ExplorationRequest view_request_;
   motion::TransitPlannerOptions transit_options_;
   planning_scene_monitor::PlanningSceneMonitorPtr scene_monitor_;
+  std::unique_ptr<PrivateScenePlanner> private_planner_;
+  std::set<std::string> announced_pipelines_;
   bool preview_, infer_evidence_;
   double planning_time_ = 5.0;
   bool require_plan_approval_ = true, skip_motion_ = false;

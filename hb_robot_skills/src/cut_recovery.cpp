@@ -168,6 +168,7 @@ void CutProfileServer::executeStored(
   using Clock = std::chrono::steady_clock;
   const auto goal = h->get_goal();
   const auto entered = Clock::now();
+  const auto admission_stop_generation = stop_generation_.load();
   RCLCPP_INFO(get_logger(),
       "[CUT PREFLIGHT] enter plan=%s cut=%s execute=%d skip=%d process=%d approval=%d",
       id.c_str(), goal->cut_id.c_str(), int(goal->execute), int(skip_motion_),
@@ -183,6 +184,10 @@ void CutProfileServer::executeStored(
     result->completed_segments = completed_segments_;
     result->active_segment = active_segment_;
     result->execution_version = execution_version_;
+    const auto pending=stored_plans_.find(id);
+    if(!success && !result->executed && pending!=stored_plans_.end() &&
+        pending->second.localization_started && !pending->second.consumed)
+      result->interrupted=true; // At a pre-cut station; return-home recovery is required.
     // Keep the interrupted result/attempt ledger and cut fault. The workpiece
     // transform remains valid unless TaskState's IMU supervision invalidates it.
     motion_active_ = false;
@@ -253,6 +258,13 @@ void CutProfileServer::executeStored(
     return;
   }
   if(stored.consumed) { finish("stored plan was already consumed"); return; }
+  if(stored.superseded) { finish("stored plan was superseded by local adaptation"); return; }
+  if(stored.station && !stored.local_context.localized) {
+    finish("RelocalizeCut must complete before executing this feature");return;
+  }
+  if(stored.local_context.localized && !localBaselineMatches(stored.local_context,taskStateFreshness().state)) {
+    finish("Local context parent identity changed");return;
+  }
 
   stage = "initial_task_state";
   TaskState current;
@@ -305,7 +317,8 @@ void CutProfileServer::executeStored(
   stage = "post_approval_task_state";
   const bool post_permitted = taskPermitsExecution(&current);
   const bool post_versions = hb_robot::recovery::sameVersions(current, stored.versions);
-  if(h->is_canceling() || !post_permitted || !post_versions) {
+  if(h->is_canceling() || !post_permitted || !post_versions ||
+      (stored.local_context.localized && !localBaselineMatches(stored.local_context,current))) {
     finish("canceled=" + std::to_string(h->is_canceling()) +
            " permitted=" + std::to_string(post_permitted) +
            " versions_match=" + std::to_string(post_versions) + " " +
@@ -330,7 +343,7 @@ void CutProfileServer::executeStored(
         !stored.executable.cuts.front().transit_out) {
         finish(
             "Independent stored plan must contain exactly "
-            "one complete home-to-home cut");
+            "one complete feature cycle with an exit trajectory");
         return;
     }
 }
@@ -378,6 +391,8 @@ void CutProfileServer::executeStored(
         validation_scene->decoupleParent();
     }
 
+    if(stored.local_context.localized)
+      validation_scene=localCutScene(validation_scene,stored.local_context);
     // Apply exactly the same normalization as the planner.
     if (!prepareCuttingScene(validation_scene)) {
         finish(
@@ -516,7 +531,8 @@ void CutProfileServer::executeStored(
   const bool final_permitted = taskPermitsExecution(&immediately_before);
   const bool final_versions =
       hb_robot::recovery::sameVersions(current, immediately_before);
-  if(h->is_canceling() || escape_busy_ || !final_permitted || !final_versions) {
+  if(h->is_canceling() || escape_busy_ || !final_permitted || !final_versions ||
+      (stored.local_context.localized && !localBaselineMatches(stored.local_context,immediately_before))) {
     finish("canceled=" + std::to_string(h->is_canceling()) +
            " escape=" + std::to_string(escape_busy_.load()) +
            " permitted=" + std::to_string(final_permitted) +
@@ -527,12 +543,21 @@ void CutProfileServer::executeStored(
 
   // Preserve consume-before-motion and all existing supervision/interlocks.
   stage = "motion_execution";
+  bool armed=false;
+  {
+    std::lock_guard<std::mutex> stop_lock(stop_mutex_);
+    if(!h->is_canceling() && !escape_busy_ &&
+        stop_generation_.load()==admission_stop_generation) {
+      execution_state_=current;
+      cut_stop_requested_=false;
+      motion_active_=true;
+      armed=true;
+    }
+  }
+  if(!armed) {finish("New stop arrived during cut admission/approval");return;}
   stored.consumed = true;
   for(const auto& interval : stored.intervals)
     attempted_[stored.cut_id].push_back(interval);
-  execution_state_ = current;
-  cut_stop_requested_ = false;
-  motion_active_ = true;
   std_msgs::msg::UInt64 event;
   event.data = ++execution_version_;
   execution_pub_->publish(event);

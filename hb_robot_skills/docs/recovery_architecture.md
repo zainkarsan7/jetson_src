@@ -1,5 +1,8 @@
 # Recovery architecture
 
+For the optional pre-cut station measurement, private workpiece correction and
+shared post-cut inspection station, see [cut relocalization](cut_relocalization.md).
+
 ## Scope and sensor ownership
 
 The implementation composes geometric recovery, process containment and separation

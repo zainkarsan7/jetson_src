@@ -1,5 +1,6 @@
 <?xml version = "1.0"?>
 <launch>
+    <arg name="relocalize_cut" default="false"/>
     <node  pkg="hb_robot_task_planner"
     exec = "bt_executor"
     name="bt_executor"
@@ -9,5 +10,6 @@
     <param name="tree_file" value="$(find-pkg-share hb_robot_task_planner)/behavior_trees/independent_recovery.xml"/>
     <param name="standoff" value = "0.01"/>
     <param name="ang_tol" value = "0.5"/>
+    <param name="relocalize_cut" value="$(var relocalize_cut)" type="bool"/>
     </node>
 </launch>

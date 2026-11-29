@@ -8,6 +8,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rcl_interfaces.msg import ParameterDescriptor
 from sensor_msgs.msg import Imu
+from geometry_msgs.msg import QuaternionStamped
 from std_srvs.srv import Trigger
 from hb_robot_awp.msg import TiltSample
 from attitude_filter import AttitudeFilter, rotate, rpy
@@ -44,6 +45,8 @@ class AttitudeNode(Node):
             channel = dict(name=name, filter=AttitudeFilter(gain, calibration, max_dt=max_gap), mount=q,
                            rx=None, source_age=0., stamp=None, count=0)
             channel['pub'] = self.create_publisher(TiltSample, '~/'+name, qos_profile_sensor_data)
+            channel['orientation_pub'] = self.create_publisher(
+                QuaternionStamped, '~/'+name+'/orientation', qos_profile_sensor_data)
             channel['sub'] = self.create_subscription(Imu, topic, lambda m, c=channel: self.receive(c, m), qos_profile_sensor_data)
             self.channels.append(channel)
         self.create_service(Trigger, '~/zero', self.zero)
@@ -87,6 +90,13 @@ class AttitudeNode(Node):
             for target, values in [(m.rpy_rad, rpy(f.q)), (m.delta_rpy_rad, f.delta()), (m.gyro_bias_rad_s, f.bias)]:
                 target.x, target.y, target.z = map(float, values)
             c['pub'].publish(m)
+            # Absolute filtered attitude: changing the experiment's zero must not
+            # change a previously captured workpiece attitude reference. Never TF.
+            if m.valid and m.calibrated:
+                orientation = QuaternionStamped()
+                orientation.header = m.header
+                orientation.quaternion = m.orientation
+                c['orientation_pub'].publish(orientation)
 
 
 def main():

@@ -1,0 +1,110 @@
+#include <gtest/gtest.h>
+#include "hb_robot_skills/local_cut_registration.hpp"
+#include "hb_robot_skills/local_cut_capture.hpp"
+#include "hb_robot_skills/local_cut_scene.hpp"
+#include <urdf_parser/urdf_parser.h>
+#include <srdfdom/model.h>
+#include <geometric_shapes/shapes.h>
+
+using namespace hb_robot_skills;
+using namespace hb_robot_skills::local_registration;
+
+TEST(LocalCapture, OneFeaturePatchDoesNotRequireOtherFlangesOrWebs) {
+  LocalFeaturePatch top({-.041,.090},{.041,.090},.05);
+  EXPECT_TRUE(top.contains({0,.093,.02},.015));
+  EXPECT_FALSE(top.contains({0,-.090,.02},.015)); // Other flange.
+  EXPECT_FALSE(top.contains({.00345,0,.02},.015)); // Web.
+  EXPECT_FALSE(top.contains({0,.090,.06},.015)); // Outside axial slice.
+  const auto projected=top.project({.01,.096,.02});
+  EXPECT_NEAR(projected.y(),.090,1e-12);EXPECT_NEAR(projected.z(),.02,1e-12);
+}
+
+TEST(LocalCapture, HoistedTransformPreservesPriorCropCoordinates) {
+  const Eigen::Isometry3d nominal=Eigen::Translation3d(.2,1.,.1)*Eigen::AngleAxisd(.4,Eigen::Vector3d::UnitX());
+  const Eigen::Isometry3d correction=Eigen::Translation3d(.01,-.005,.002)*Eigen::AngleAxisd(.02,Eigen::Vector3d::UnitY());
+  const Eigen::Isometry3d camera=Eigen::Translation3d(.3,.9,.3)*Eigen::AngleAxisd(.6,Eigen::Vector3d::UnitZ());
+  const Eigen::Vector3d point(.03,-.05,.3);
+  const Eigen::Vector3d before=nominal.inverse()*(correction.inverse()*(camera*point));
+  const Eigen::Isometry3d local_from_camera=(correction*nominal).inverse()*camera;
+  EXPECT_TRUE(before.isApprox(local_from_camera*point,1e-12));
+}
+
+TEST(LocalCapture, PartialBatchStillRequiresIndependentFrameAndPointMinima) {
+  LocalCaptureCoverage enough{4,8,3,272,180,100};
+  EXPECT_TRUE(enough.failedGates().empty());
+  auto too_few=enough;too_few.frames=2;
+  EXPECT_EQ(too_few.failedGates(),"fresh_frames");
+  auto sparse_reference=enough;sparse_reference.reference_points=99;
+  EXPECT_EQ(sparse_reference.failedGates(),"reference_feature_points");
+  auto sparse_observation=enough;sparse_observation.observed_points=99;
+  EXPECT_EQ(sparse_observation.failedGates(),"observed_feature_points");
+  sparse_observation.frames=0;sparse_observation.reference_points=0;
+  EXPECT_EQ(sparse_observation.failedGates(),"fresh_frames,reference_feature_points,observed_feature_points");
+  EXPECT_NE(enough.detail().find("reference_voxels=272"),std::string::npos);
+  EXPECT_NE(enough.detail().find("observed_voxels=180"),std::string::npos);
+}
+
+TEST(LocalCutRegistration, PlatformRotationHasInverseSignAndUsesPhysicalMountAxes) {
+  const Eigen::Quaterniond home=Eigen::Quaterniond::Identity();
+  const Eigen::Quaterniond tilted(Eigen::AngleAxisd(0.03,Eigen::Vector3d::UnitX()));
+  const Eigen::Matrix3d mount=Eigen::AngleAxisd(1.5707963267948966,Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  EXPECT_TRUE(attitudePrior(home,tilted,Eigen::Matrix3d::Identity()).isApprox(tilted.toRotationMatrix().transpose(),1e-12));
+  const Eigen::Matrix3d expected=Eigen::AngleAxisd(-0.03,Eigen::Vector3d::UnitY()).toRotationMatrix();
+  EXPECT_TRUE(attitudePrior(home,tilted,mount).isApprox(expected,1e-12));
+}
+
+TEST(LocalCutRegistration, ArbitraryGyroYawIsNotTreatedAsMeasuredHeading) {
+  const Eigen::Quaterniond tilted(Eigen::AngleAxisd(1.0,Eigen::Vector3d::UnitZ())*
+      Eigen::AngleAxisd(0.02,Eigen::Vector3d::UnitY()));
+  EXPECT_TRUE(rollPitch(tilted).isApprox(Eigen::AngleAxisd(0.02,Eigen::Vector3d::UnitY()).toRotationMatrix(),1e-12));
+}
+
+TEST(LocalCutRegistration, PlaneUpdatesDepthAndTiltButNotUnobservableDirections) {
+  Matrix6 h=Matrix6::Zero();Vector6 b=Vector6::Zero();
+  for(int i=-5;i<=5;++i) for(int j=-5;j<=5;++j) {
+    const Eigen::Vector3d point(i*.01,j*.01,0),normal=Eigen::Vector3d::UnitZ();
+    Vector6 jac;jac.head<3>()=normal;jac.tail<3>()=point.cross(normal)/.1;
+    h+=jac*jac.transpose();b+=jac*.005;
+  }
+  const auto fit=observableStep(h,b);
+  EXPECT_EQ(fit.rank,3u);
+  EXPECT_NEAR(fit.delta[2],-.005,1e-12);
+  EXPECT_NEAR(fit.delta[0],0,1e-12);EXPECT_NEAR(fit.delta[1],0,1e-12);EXPECT_NEAR(fit.delta[5],0,1e-12);
+}
+
+TEST(LocalCutRegistration, FullRankCanCorrectLateralTranslation) {
+  const Vector6 desired=(Vector6()<<.007,-.004,.011,.002,-.001,.003).finished();
+  const auto fit=observableStep(Matrix6::Identity(),-desired);
+  EXPECT_EQ(fit.rank,6u);EXPECT_TRUE(fit.delta.isApprox(desired));
+}
+
+TEST(LocalCutScene, CorrectionNeverMutatesParentOrItsRevisionIdentity) {
+  auto urdf=urdf::parseURDF("<robot name='fixture'><link name='world'/></robot>");
+  auto semantic=std::make_shared<srdf::Model>();ASSERT_TRUE(semantic->initString(*urdf,"<robot name='fixture'/>"));
+  auto model=std::make_shared<moveit::core::RobotModel>(urdf,semantic);
+  auto parent=std::make_shared<planning_scene::PlanningScene>(model);
+  const Eigen::Isometry3d initial=Eigen::Translation3d(1,2,3)*Eigen::Isometry3d::Identity();
+  parent->getWorldNonConst()->addToObject("wk_workpiece_collision",shapes::ShapeConstPtr(new shapes::Box(.1,.1,.1)),initial);
+  CutLocalContext c;c.header.frame_id="world";c.context_id="local";c.feature_id="web";c.localized=true;
+  c.correction.rotation.w=1;c.correction.translation.x=.01;
+  const auto copy=localCutScene(parent,c);
+  // MoveIt separates object pose from shape-local pose. Check the world shape
+  // transform used by collision detection, not the unchanged local shape pose.
+  const auto original=parent->getWorld()->getObject("wk_workpiece_collision");
+  const auto adjusted=copy->getWorld()->getObject("wk_workpiece_collision");
+  ASSERT_EQ(original->global_shape_poses_.size(),1u);ASSERT_EQ(adjusted->global_shape_poses_.size(),1u);
+  EXPECT_NEAR(original->global_shape_poses_[0].translation().x(),1,1e-12);
+  EXPECT_NEAR(adjusted->global_shape_poses_[0].translation().x(),1.01,1e-12);
+  const auto another=localCutScene(parent,c);
+  EXPECT_TRUE(another->getWorld()->getObject("wk_workpiece_collision")->global_shape_poses_[0].matrix().isApprox(
+      adjusted->global_shape_poses_[0].matrix(),1e-12));
+  c.correction.rotation.w=0;EXPECT_THROW(localCutScene(parent,c),std::invalid_argument);
+}
+
+TEST(LocalCutScene, ReferenceAndEnvironmentChangesInvalidateContext) {
+  CutLocalContext c;c.baseline.scene_id="ref";c.baseline.cut_environment_id="env";
+  auto state=c.baseline;EXPECT_TRUE(localBaselineMatches(c,state));
+  state.scene_id="new";EXPECT_FALSE(localBaselineMatches(c,state));
+  state=c.baseline;state.cut_environment_id="new";EXPECT_FALSE(localBaselineMatches(c,state));
+  state=c.baseline;++state.scene_version;EXPECT_FALSE(localBaselineMatches(c,state));
+}

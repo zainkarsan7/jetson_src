@@ -34,6 +34,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/PlatformSupervision.msg"
   "msg/KerfDepthProfile.msg"
   "msg/SchedulingDiagnostics.msg"
+  "msg/CutLocalContext.msg"
   "srv/EvaluateKerf.srv"
   "srv/GetCutDefinition.srv"
   "srv/ReplayKerf.srv"
@@ -51,6 +52,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/InspectScene.action"
   "action/ReturnToInspectionHome.action"
   "action/CutProfile.action"
+  "action/RelocalizeCut.action"
   DEPENDENCIES builtin_interfaces geometry_msgs std_msgs sensor_msgs moveit_msgs
 )
 

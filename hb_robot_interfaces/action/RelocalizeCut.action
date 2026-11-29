@@ -1,0 +1,13 @@
+# Execute only the approved pre-cut station leg, acquire, and adapt a stored
+# independent feature. Never ignites the torch or commits a global scene.
+string cut_id
+string plan_id
+---
+bool success
+string message
+string plan_id
+bool motion_started
+bool approval_rejected
+CutLocalContext local_context
+---
+string stage

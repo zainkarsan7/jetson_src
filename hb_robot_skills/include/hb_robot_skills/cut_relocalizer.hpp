@@ -1,0 +1,81 @@
+#pragma once
+#include "hb_robot_skills/local_cut_scene.hpp"
+#include <hb_robot_interfaces/msg/workpiece_reference.hpp>
+#include "hb_robot_skills/motion/cut_planner.hpp"
+#include "hb_robot_perception/cropped_rgbd_acquisition.hpp"
+#include "hb_robot_skills/platform_supervision_client.hpp"
+#include "hb_robot_skills/private_scene_planner.hpp"
+#include <geometry_msgs/msg/quaternion_stamped.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <moveit/planning_pipeline/planning_pipeline.h>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+#include <map>
+#include <mutex>
+
+namespace hb_robot_skills {
+class CutRelocalizer {
+public:
+  using Group = moveit::planning_interface::MoveGroupInterface;
+  using Plan = Group::Plan;
+  using State = moveit::core::RobotState;
+  struct StationPlan {
+    CutLocalContext context;
+    Plan to_station;
+    Plan station_to_entry;
+    Plan exit_to_station;
+    std::optional<geometry_msgs::msg::QuaternionStamped> baseline_attitude;
+  };
+  CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group,
+                double velocity, double acceleration);
+  StationPlan planStation(const motion::ExecutableCut& cut,
+      const hb_perception::ProfileModel& geometry,
+      const hb_robot_interfaces::msg::ProfileEstimate& estimate,
+      const hb_robot::recovery::State& baseline, const std::string& cut_id,
+      const std::string& plan_id, const planning_scene::PlanningSceneConstPtr& scene,
+      const std::function<bool()>& canceled);
+  CutLocalContext measure(const StationPlan& station,
+      const hb_robot_interfaces::msg::WorkpieceReference& reference,
+      const hb_perception::ProfileModel& geometry, const std::function<bool()>& canceled);
+  motion::ExecutableCut adapt(const motion::ExecutableCut& nominal,
+      const CutLocalContext& context, const planning_scene::PlanningSceneConstPtr& scene,
+      const std::function<bool()>& canceled);
+  Plan transit(const State& from, const State& to,
+      const planning_scene::PlanningSceneConstPtr& scene,
+      const std::function<bool()>& canceled);
+  bool pathValid(const Plan& plan, const planning_scene::PlanningSceneConstPtr& baseline,
+                 const CutLocalContext& context, bool conservative=false) const;
+  void rememberReference(const hb_robot_interfaces::msg::WorkpieceReference& reference);
+private:
+  Plan plan(const State&, const State&, const planning_scene::PlanningSceneConstPtr&,
+            const std::string& planner, double velocity, double acceleration,
+            const std::function<bool()>& canceled);
+  State first(const Plan&) const;
+  State last(const Plan&) const;
+  std::optional<geometry_msgs::msg::QuaternionStamped> attitude() const;
+  void publishCloud(const std::string& name,const hb_perception::PointCloud::ConstPtr& cloud,
+                    const rclcpp::Time& stamp);
+  void publishStatus(const std::string& text);
+  rclcpp::Node::SharedPtr node_;
+  Group& group_;
+  std::string group_name_, camera_, frame_, attitude_frame_;
+  double velocity_, acceleration_, standoff_, station_radius_, adapt_radius_;
+  double max_translation_, max_rotation_, max_rms_, correspondence_, capture_timeout_;
+  double transit_budget_s_;
+  int capture_frames_, min_capture_frames_, min_points_;
+  double axial_half_band_, reference_margin_, observed_margin_;
+  bool use_attitude_, require_attitude_;
+  std::unique_ptr<tf2_ros::Buffer> tf_;
+  std::unique_ptr<tf2_ros::TransformListener> listener_;
+  std::unique_ptr<hb_perception::CroppedRGBDAcquisition> rgbd_;
+  std::unique_ptr<PlatformSupervisionClient> stability_;
+  std::map<std::string, planning_pipeline::PlanningPipelinePtr> pipelines_;
+  std::unique_ptr<PrivateScenePlanner> transit_planner_;
+  rclcpp::Subscription<geometry_msgs::msg::QuaternionStamped>::SharedPtr attitude_sub_;
+  mutable std::mutex attitude_mutex_;
+  std::optional<geometry_msgs::msg::QuaternionStamped> attitude_, reference_attitude_;
+  std::string attitude_reference_id_;
+  std::map<std::string,rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr> cloud_pubs_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
+};
+} // namespace hb_robot_skills

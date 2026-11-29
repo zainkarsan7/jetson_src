@@ -1,6 +1,7 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch_ros.substitutions import FindPackageShare
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.actions import Node
 
@@ -78,7 +79,9 @@ def generate_launch_description():
         # parameters = [moveit_config.robot_description,
         # moveit_config.robot_description_semantic,
         # moveit_config.robot_description_kinematics,
-        parameters = [moveit_config.to_dict(),{
+        parameters = [moveit_config.to_dict(),
+        PathJoinSubstitution([FindPackageShare("hb_robot_skills"), "config", "cut_relocalization.yaml"]),{
+        "relocalize_cut": ParameterValue(LaunchConfiguration("relocalize_cut"), value_type=bool),
         "skip_cutting_motion": False,
         "enable_cutting_process": True,
         "height.enable_voltage_tracking": True,
@@ -123,6 +126,8 @@ def generate_launch_description():
         ,
     )
     return LaunchDescription([
+        DeclareLaunchArgument("relocalize_cut", default_value="false",
+            description="Measure and adapt each independent cut at its shared inspection station; set the same argument on hb_robot_bt.launch.xml."),
         DeclareLaunchArgument(
             "cut_planning_mode",
             default_value="independent",

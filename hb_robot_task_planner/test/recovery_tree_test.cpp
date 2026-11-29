@@ -16,7 +16,7 @@ struct Scenario {
   BT::NodeStatus run(const char* file=TREE_FILE) {
     BT::BehaviorTreeFactory f;
     for(const std::string name:{"FaultActive","ReferenceExists","WorkpiecePoseValid",
-        "InspectProfile","AwaitPlanningReference","AwaitGeometry","RevalidateWorkpiece","CaptureCutEnvironment","PlanCut","ValidateTaskState",
+        "InspectProfile","AwaitPlanningReference","AwaitGeometry","WaitForStablePlatform","RevalidateWorkpiece","CaptureCutEnvironment","PlanCut","ValidateTaskState","CandidateVersionsMatch",
         "ExecuteCut","InspectKerf","ValidateKerf","KerfVerified","KerfInconclusive",
         "ResidualDetected","PlanRecut","ExecuteRecut","Escape"}) {
       auto tick=[&,name](BT::TreeNode&){
@@ -25,7 +25,8 @@ struct Scenario {
         if(name=="FaultActive") success=fault_active;
         if(name=="AwaitPlanningReference" && profile_restores_pose) confirmed=true;
         if(name=="WorkpiecePoseValid") success=confirmed;
-        if(name=="RevalidateWorkpiece") success=localized;
+        if(name=="RevalidateWorkpiece") {success=localized;if(success) confirmed=true;}
+        if(name=="CandidateVersionsMatch") success=versions_match;
         if(name=="ValidateTaskState") success=versions_match;
         if(name=="CaptureCutEnvironment") success=capture_ok;
         if(name=="ExecuteCut") success=execution_ok;
@@ -36,7 +37,7 @@ struct Scenario {
         return success?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
       };
       if(name=="FaultActive" || name=="ReferenceExists" || name=="WorkpiecePoseValid" ||
-         name=="ValidateTaskState" || name=="ValidateKerf" || name=="KerfVerified" ||
+         name=="ValidateTaskState" || name=="CandidateVersionsMatch" || name=="ValidateKerf" || name=="KerfVerified" ||
          name=="ResidualDetected" || name=="KerfInconclusive") f.registerSimpleCondition(name,tick);
       else f.registerSimpleAction(name,tick);
     }
@@ -64,10 +65,10 @@ TEST(RecoveryTree, InterruptedCutContainsFaultWithoutBlindRetry) {
   EXPECT_EQ(s.calls["ExecuteRecut"],0);EXPECT_EQ(s.calls["InspectKerf"],0);
 }
 
-TEST(Baseline, UnconfirmedPoseStillPlansButCannotExecuteWithoutFreshEvidence) {
+TEST(Baseline, FailedPoseConfirmationPreventsPlanningAfterBoundedRetries) {
   Scenario s;s.confirmed=false;s.localized=false;
   EXPECT_EQ(s.run(BASELINE_FILE),BT::NodeStatus::FAILURE);
-  EXPECT_EQ(s.calls["PlanCut"],1);EXPECT_EQ(s.calls["RevalidateWorkpiece"],1);
+  EXPECT_EQ(s.calls["PlanCut"],0);EXPECT_EQ(s.calls["RevalidateWorkpiece"],3);
   EXPECT_EQ(s.calls["ExecuteCut"],0);
 }
 TEST(Baseline, CorrectedPoseBlocksCandidateAndConfirmedSamePosePermitsIt) {

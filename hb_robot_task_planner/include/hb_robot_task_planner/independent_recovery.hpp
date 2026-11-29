@@ -29,9 +29,22 @@ inline bool markFeatureRecovered(const std::shared_ptr<Context>& context) {
     return false;
   for (auto& entry : context->feature_plans) {
     if (entry.feature_id != context->interrupted_feature_id) continue;
+    auto& feature = context->feature_recovery.at(entry.feature_id);
+    const bool before_cut=feature.localization_interrupted && !feature.original_executed;
+    if(before_cut && feature.localization_source_plan.empty()) return false;
     entry.status = Context::FeaturePlanEntry::Status::RecoveredPendingInspection;
     entry.message = "Recovery motion completed; cut outcome awaits inspection";
-    auto& feature = context->feature_recovery.at(entry.feature_id);
+    if(before_cut) {
+      entry.message="Pre-cut motion recovered at home; no cut was executed";
+      entry.status=feature.localization_rejected ? Context::FeaturePlanEntry::Status::Rejected : Context::FeaturePlanEntry::Status::Ready;
+      entry.plan_id=feature.localization_source_plan;
+      feature.original_plan_id=entry.plan_id;
+      feature.local_context_id.clear();
+      context->local_contexts.erase(entry.feature_id);
+      context->precut_returned_home=true;
+      context->execution_uncertain=false;
+    }
+    feature.localization_interrupted=false;feature.localization_rejected=false;
     feature.interrupted = false;
     feature.evidence = recovery::Evidence{};
     feature.verdict = {};
@@ -122,6 +135,7 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
   };
   const auto verdict=[=]() {
     auto* f=active();
+    if(f && f->evidence.local_context_id!=f->local_context_id) return recovery::Verdict{};
     return context->independent_batch?(f?recovery::evaluateFeature(f->evidence,context->snapshot(),
       context->cut_id,context->recovery_feature,f->last_motion_epoch):recovery::Verdict{}):
       recovery::evaluate(context->evidence,context->snapshot(),context->cut_id);
@@ -200,6 +214,9 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     if(context->independent_batch && (!featureReadyForInspection(context) || !f || ++f->inspection_attempts>12)) return false;
     if(!context->independent_batch && ++context->inspection_attempts>12) return false;
     {std::lock_guard<std::mutex> lock(context->mutex);goal.estimate=context->estimate;}
+    if(const auto local=context->local_contexts.find(context->recovery_feature);local!=context->local_contexts.end()) {
+      goal.local_context=local->second;goal.estimate=local->second.estimate;
+    }
     goal.cut_id=context->cut_id;
     goal.required_segments=context->independent_batch?std::vector<std::string>{context->recovery_feature}:context->required_segments;
     goal.geometry_version=state.geometry_version;goal.pose_version=state.pose_version;
@@ -239,6 +256,8 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
        !context->planMatches(context->snapshot())) return false;
     const auto& plan=result.feature_plans.front();
     if(plan.feature_id!=context->recovery_feature || plan.status!=hb_robot_interfaces::msg::CutFeaturePlan::READY || plan.plan_id.empty()) return false;
+    if(plan.relocalize_cut!=context->relocalize_cut) {context->last_error="Recut relocalization configuration mismatch";return false;}
+    if(plan.relocalize_cut) context->local_required_plans.insert(plan.plan_id);
     f->recut_plan_id=plan.plan_id;context->plan_id=plan.plan_id;return true;
   },context);
 
@@ -264,6 +283,10 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     }
     if(result.executed) f->last_motion_epoch=result.execution_version;
     f->interrupted=result.interrupted || (result.executed && (!result.success || result.completed_segments!=1));
+    if(result.interrupted && !result.executed) {
+      f->localization_interrupted=true;
+      f->localization_source_plan=submitted_plan;
+    }
     context->execution_uncertain=f->interrupted;context->batch_interrupted=f->interrupted;
     context->execution_version=result.execution_version;context->executed|=result.executed;
     if(f->interrupted) {

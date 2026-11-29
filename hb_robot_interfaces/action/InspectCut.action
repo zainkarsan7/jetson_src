@@ -9,6 +9,8 @@ uint64 execution_version
 float64 sample_spacing
 float64 camera_standoff
 uint32 samples_per_viewpoint
+# Empty context_id selects the existing independently sampled inspection route.
+CutLocalContext local_context
 ---
 # Success means acquisition completed, NEVER verified separation.
 bool success

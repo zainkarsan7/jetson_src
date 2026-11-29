@@ -13,3 +13,4 @@ sensor_msgs/Image depth
 sensor_msgs/CameraInfo camera_info
 # Current implementation uses TF only; no hidden ICP correction.
 bool registration_refined
+CutLocalContext local_context

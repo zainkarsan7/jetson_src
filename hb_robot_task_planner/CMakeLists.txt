@@ -37,6 +37,9 @@ install(PROGRAMS scripts/cut_recovery_debug_server DESTINATION lib/${PROJECT_NAM
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(local_cut_recovery_test test/local_cut_recovery_test.cpp)
+  ament_target_dependencies(local_cut_recovery_test rclcpp rclcpp_action std_srvs behaviortree_cpp_v3 hb_robot_interfaces)
+  target_compile_definitions(local_cut_recovery_test PRIVATE INDEPENDENT_TREE="${CMAKE_CURRENT_SOURCE_DIR}/behavior_trees/independent_recovery.xml")
   ament_add_gtest(recovery_tree_test test/recovery_tree_test.cpp)
   ament_target_dependencies(recovery_tree_test behaviortree_cpp_v3)
   target_compile_definitions(recovery_tree_test PRIVATE TREE_FILE="${CMAKE_CURRENT_SOURCE_DIR}/behavior_trees/full_bt.xml" BASELINE_FILE="${CMAKE_CURRENT_SOURCE_DIR}/behavior_trees/baseline.xml")

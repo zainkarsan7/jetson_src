@@ -19,7 +19,10 @@
         <SequenceStar name="ExecuteOneFeature">
           <SelectNextCutFeature/>
           <AwaitExecutionReady/>
+          <Fallback><CutLocalizationReady/><RelocalizeCut/></Fallback>
           <ExecuteCut/>
+          <!-- A localized cut ends at its station. Acquisition returns home. -->
+          <Fallback><LocalInspectionNotRequired/><InspectKerf/></Fallback>
         </SequenceStar>
       </ForEachPending>
       <!-- Rejected/unplannable/interrupted features never imply completed cuts. -->

@@ -124,11 +124,14 @@ struct FeatureRecoveryState {
   Verdict verdict;
   unsigned inspection_attempts = 0, recut_attempts = 0;
   bool original_executed = false, interrupted = false;
+  bool localization_interrupted = false, localization_rejected = false;
+  std::string localization_source_plan, local_context_id;
   Interval planned_interval;
   // Write ahead of submission: an uncertain result must never enable replay.
   std::vector<Interval> attempted;
   bool verified(const State& s, const std::string& cut, const std::string& feature) const {
-    return evaluateFeature(evidence, s, cut, feature, last_motion_epoch).status == State::VERIFIED;
+    return evidence.local_context_id==local_context_id &&
+        evaluateFeature(evidence, s, cut, feature, last_motion_epoch).status == State::VERIFIED;
   }
 };
 } // namespace hb_robot::recovery

@@ -17,7 +17,11 @@
           <SelectRecoveryFeature/>
           <Fallback>
             <FeatureReadyForInspection/>
-            <SequenceStar><AwaitExecutionReady/><ExecuteCut/></SequenceStar>
+            <SequenceStar>
+              <AwaitExecutionReady/>
+              <Fallback><CutLocalizationReady/><RelocalizeCut/></Fallback>
+              <ExecuteCut/>
+            </SequenceStar>
           </Fallback>
           <FeatureReadyForInspection/>
           <InspectKerf/>
@@ -28,6 +32,7 @@
               <ResidualDetected/>
               <PlanRecut/>
               <AwaitExecutionReady/>
+              <Fallback><CutLocalizationReady/><RelocalizeCut/></Fallback>
               <ExecuteRecut/>
               <InspectKerf/>
               <ValidateKerf/>

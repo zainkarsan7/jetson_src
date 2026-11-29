@@ -249,7 +249,7 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
 
         Plan plan;
 
-        if (group.plan(plan) !=
+        if ((options.request_plan ? options.request_plan(group,plan) : group.plan(plan)) !=
             moveit::core::MoveItErrorCode::SUCCESS)
         {
             return std::nullopt;
@@ -961,7 +961,7 @@ std::optional<MoveGroup::Plan> planTransit(
         const auto t0 = std::chrono::steady_clock::now();
 
         Plan candidate;
-        const auto result = group.plan(candidate);
+        const auto result = options.request_plan ? options.request_plan(group,candidate) : group.plan(candidate);
 
         const double elapsed_s =
             std::chrono::duration<double>(

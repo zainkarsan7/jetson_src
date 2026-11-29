@@ -191,6 +191,8 @@ target_link_libraries(revalidate_workpiece_server hb_robot_perception::hb_percep
 
 add_executable(cut_profile_server
 src/cut_profile_server.cpp src/cut_recovery.cpp)
+target_sources(cut_profile_server PRIVATE src/cut_relocalizer.cpp src/relocalize_cut_action.cpp)
+ament_target_dependencies(cut_profile_server moveit_ros_planning)
 
 ament_target_dependencies(cut_profile_server
   std_srvs
@@ -239,9 +241,16 @@ install(
 )
 
 install(PROGRAMS scripts/capture_cut_environment DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY config docs DESTINATION share/${PROJECT_NAME})
 install(FILES scripts/cut_environment_filter.py DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(inspect_cut_runtime_test test/inspect_cut_runtime_test.cpp)
+  ament_target_dependencies(inspect_cut_runtime_test rclcpp std_msgs hb_robot_interfaces)
+  set_tests_properties(inspect_cut_runtime_test PROPERTIES ENVIRONMENT "ROS_LOCALHOST_ONLY=1")
+  ament_add_gtest(local_cut_registration_test test/local_cut_registration_test.cpp)
+  ament_target_dependencies(local_cut_registration_test hb_robot_interfaces tf2_eigen moveit_ros_planning moveit_core)
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files

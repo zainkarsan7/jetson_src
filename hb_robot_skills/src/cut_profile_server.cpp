@@ -121,6 +121,17 @@ void checkPlanningCancellation() {
           "/cut_profile/execution_version",rclcpp::QoS(1).transient_local());
         supervision_timer_=create_wall_timer(20ms,[this]{
           superviseHeight();
+          if(localization_motion_active_) {
+            TaskState state;
+            if((!taskPermitsExecution(&state) || !hb_robot::recovery::sameVersions(state,execution_state_) ||
+                state.scene_id!=execution_state_.scene_id || state.cut_environment_id!=execution_state_.cut_environment_id ||
+                (process_enabled_ && !recoveryHardwareReady())) &&
+                latchObservedMotionStop("relocalization_hardware_or_authorization_lost")) {
+              if(move_group_) move_group_->stop();
+              if(torch_controller_) torch_controller_->requestOutputOff();
+              approval_cv_.notify_all();
+            }
+          }
           if(retreat_active_) {
 
             TaskState state;
@@ -162,9 +173,10 @@ void checkPlanningCancellation() {
                     task.state, execution_state_);
                 const bool environment_match = task.state.cut_environment_id ==
                     execution_state_.cut_environment_id;
+                const bool reference_match = task.state.scene_id == execution_state_.scene_id;
 
                 if ((!off_confirmed || !height_ready || !task.fresh ||
-                     !geometry_ok || !versions_match || !environment_match) &&
+                     !geometry_ok || !versions_match || !environment_match || !reference_match) &&
                     latchObservedMotionStop("recovery_hardware_or_authorization_lost")) {
                     // Latch once, then request the stop once. Further failing
                     // 20 ms ticks must not flood SetIO and MoveIt cancellation.
@@ -227,7 +239,9 @@ void checkPlanningCancellation() {
 
         const bool versions_match =
             hb_robot::recovery::sameVersions(
-                task.state, execution_state_);
+                task.state, execution_state_) &&
+            task.state.scene_id == execution_state_.scene_id &&
+            task.state.cut_environment_id == execution_state_.cut_environment_id;
 
         if (!permitted || !versions_match)
         {
@@ -366,6 +380,7 @@ void checkPlanningCancellation() {
                         reference_mutex_);
 
                     latest_reference_ = *msg;
+                    if(relocalizer_) relocalizer_->rememberReference(*msg);
                 });
         approval_service_ = this->create_service<hb_robot_interfaces::srv::ApproveMotion>(
             "approve_cut_motion",
@@ -647,6 +662,7 @@ void checkPlanningCancellation() {
         RCLCPP_INFO(get_logger(),"End-effector link %s",move_group_->getEndEffectorLink().c_str());
         RCLCPP_INFO(get_logger(),"Skipping Motion %s",skip_motion_?"yes":"no");
         
+        initializeRelocalization();
         RCLCPP_INFO(get_logger(),"CutProfileServer Initialized"); 
 
 
@@ -955,6 +971,14 @@ void checkPlanningCancellation() {
 
             result->success = false;
             result->interrupted = motion_active_;
+            const auto pending=stored_plans_.find(result->plan_id);
+            if(pending!=stored_plans_.end() && pending->second.localization_started) {
+                result->interrupted=true;
+                result->executed=pending->second.consumed;
+                result->execution_version=execution_version_;
+                result->completed_segments=completed_segments_;
+                result->active_segment=active_segment_;
+            }
 
             motion_active_ = false;
 
@@ -2570,7 +2594,7 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
             }
             ++completed_segments_;
             if (cut.transit_out) {
-                outcome = run(*cut.transit_out, "return home");
+                outcome = run(*cut.transit_out, relocalize_cut_ ? "return inspection station" : "return home");
                 if (outcome != MotionOutcome::SUCCESS) return outcome;
             }
             
@@ -3582,6 +3606,22 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
             // If you added StoredPlan::batch_id, assign it here.
             // stored.batch_id = batch_id;
 
+            if(relocalize_cut_) {
+                try {
+                    for(auto& cut:stored.executable.cuts) cut.parameters=cut_process_params_;
+                    stored.station=relocalizer_->planStation(stored.executable.cuts.front(),stored.geometry,
+                        estimate,planning_versions,goal->cut_id,id,scene_snapshot,
+                        [&]{return goal_handle->is_canceling() || stop_generation_.load()!=planning_stop_generation;});
+                } catch(const std::exception& error) {
+                    checkPlanningCancellation();
+                    for(auto& status:result->feature_plans) if(status.feature_id==stored.executable.cuts.front().name) {
+                        status.status=hb_robot_interfaces::msg::CutFeaturePlan::UNPLANNABLE;
+                        status.message=std::string("Pre-cut station: ")+error.what();status.plan_id.clear();
+                    }
+                    continue;
+                }
+            }
+
             const std::string feature_name =
                 independent
                     ? stored.executable.cuts.front().name
@@ -3616,6 +3656,7 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
                 }
 
                 status->plan_id = id;
+                status->relocalize_cut = relocalize_cut_;
 
                 RCLCPP_INFO(
                     get_logger(),
@@ -3637,6 +3678,32 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
         }
 
         result->success = true;
+        if(relocalize_cut_) {
+            TaskState live;
+            if(!taskPermitsExecution(&live) || !hb_robot::recovery::sameVersions(live,planning_versions) ||
+                live.scene_id!=planning_versions.scene_id || live.cut_environment_id!=planning_versions.cut_environment_id) {
+                fail(0,"Parent reference/scene changed while planning feature inspection stations");return;
+            }
+            moveit_msgs::msg::DisplayTrajectory complete;
+            complete.model_id=move_group_->getRobotModel()->getName();
+            const auto append=[&](const auto& p) {
+                if(complete.trajectory.empty()) complete.trajectory_start=p.start_state_;
+                complete.trajectory.push_back(p.trajectory_);
+            };
+            for(const auto& feature:result->feature_plans) {
+                if(feature.plan_id.empty()) continue;
+                const auto& stored=stored_plans_.at(feature.plan_id);
+                const auto& station=*stored.station;
+                const auto& cut=stored.executable.cuts.front();
+                append(station.to_station);append(station.station_to_entry);
+                append(cut.process.approach);append(cut.process.cut);append(cut.process.retract);
+                append(station.exit_to_station);
+                CutRelocalizer::Plan home;home.start_state_=station.context.home_start;
+                home.trajectory_=station.context.home_trajectory;append(home);
+            }
+            if(complete.trajectory.empty()) result->success=false;
+            else display_traj_pub_->publish(complete);
+        }
 
         std::ostringstream summary;
 
@@ -4565,6 +4632,8 @@ CutProfileServer::waitForRecoveryApproval(
             !task.state.scene_valid ||
             !hb_robot::recovery::sameVersions(
                 task.state, execution_state_) ||
+            task.state.scene_id != execution_state_.scene_id ||
+            task.state.cut_environment_id != execution_state_.cut_environment_id ||
             !torch_controller_ ||
             !torch_controller_->hasFreshIO() ||
             torch_controller_->hasFault())
@@ -4625,6 +4694,7 @@ void CutProfileServer::requestRecoveryStop()
                     !task.state.scene_valid ||
                     !hb_robot::recovery::sameVersions(
                         task.state, execution_state_) ||
+                    task.state.scene_id != execution_state_.scene_id ||
                     task.state.cut_environment_id != execution_state_.cut_environment_id ||
                     !torch_controller_ ||
                     !torch_controller_->hasFreshIO() ||
@@ -4643,6 +4713,17 @@ void CutProfileServer::requestRecoveryStop()
             auto feedback = std::make_shared<RecoverCut::Feedback>();
             feedback->stage = phase;
             goal->publish_feedback(feedback);
+
+            // A stationary recovery leg is a checked hold, not a controller goal
+            // with a degenerate time parameterization.
+            if(plan.trajectory_.joint_trajectory.points.size()==1) {
+                const auto actual=move_group_->getCurrentState(1.0);
+                const auto target=getFinalState(plan);
+                if(!actual || actual->distance(target,actual->getJointModelGroup(planning_group_))>0.005 ||
+                    !robotStationaryConfirmed(std::chrono::milliseconds(300)) || !safe() || cut_stop_requested_)
+                    return MotionOutcome::FAILED;
+                return MotionOutcome::SUCCESS;
+            }
 
             const auto outcome = move_group_->execute(plan);
 
@@ -4792,6 +4873,7 @@ bool CutProfileServer::armApprovedRecoveryMotion(
         !task.state.scene_valid ||
         !hb_robot::recovery::sameVersions(
             task.state, execution_state_) ||
+        task.state.scene_id != execution_state_.scene_id ||
         task.state.cut_environment_id != execution_state_.cut_environment_id ||
         !torch_controller_ ||
         !torch_controller_->hasFreshIO() ||
@@ -4878,10 +4960,10 @@ void CutProfileServer::finishRecoveryMotion()
                     return;
                 }
 
-                const auto& stored = it->second;
+                auto& stored = it->second;
 
                 if (stored.cut_id != request->cut_id ||
-                    !stored.consumed ||
+                    (!stored.consumed && !stored.localization_started) ||
                     stored.executable.cuts.size() != 1) {
                     fail("Invalid interrupted feature plan");
                     return;
@@ -4917,6 +4999,7 @@ void CutProfileServer::finishRecoveryMotion()
                         task.state) ||
                     !hb_robot::recovery::sameVersions(
                         task.state, stored.versions) ||
+                    task.state.scene_id != stored.versions.scene_id ||
                     task.state.cut_environment_id != stored.versions.cut_environment_id ||
                     !task.state.scene_valid) {
                     fail("TaskState is not valid for recovery");
@@ -4991,11 +5074,42 @@ void CutProfileServer::finishRecoveryMotion()
                     moveit::planning_interface::
                         MoveGroupInterface::Plan> to_home;
 
+                planning_scene::PlanningScenePtr recovery_parent;
+                {
+                    if(!planning_scene_monitor_->requestPlanningSceneState("/get_planning_scene")) {
+                        fail("Cannot refresh recovery parent scene");return;
+                    }
+                    planning_scene_monitor::LockedPlanningSceneRO locked(planning_scene_monitor_);
+                    recovery_parent=localCutScene(locked->diff(),CutLocalContext{});
+                }
+                const auto recovery_scene=localCutScene(recovery_parent,stored.local_context);
+                const auto local_canceled=[&] {
+                    TaskState live;
+                    return goal->is_canceling() || escape_busy_.load() ||
+                        stop_generation_.load()!=recovery_stop_generation || !taskPermitsExecution(&live) ||
+                        !hb_robot::recovery::sameVersions(live,stored.versions) ||
+                        live.scene_id!=stored.versions.scene_id || live.cut_environment_id!=stored.versions.cut_environment_id ||
+                        !recoveryHardwareReady();
+                };
+                const auto recovery_transit=[&](const auto& from,const auto& to) -> std::optional<CutRelocalizer::Plan> {
+                    if(!stored.station) return planToState(from,to);
+                    try {return relocalizer_->transit(from,to,recovery_scene,local_canceled);}
+                    catch(const std::exception& error) {RCLCPP_ERROR(get_logger(),"[LOCAL RECOVERY] %s",error.what());return {};}
+                };
+
 
 
                 if (request->prefer_retract_endpoint) {
-                    to_retract = planToState(
-                        *actual, retract_goal);
+                    // Before a cut, the shared station is the recovery waypoint;
+                    // after cutting, retain the executed plan's actual retract.
+                    auto waypoint=retract_goal;
+                    if(!stored.consumed && stored.station) {
+                        waypoint=*actual;
+                        const auto& joints=stored.station->context.station;
+                        for(size_t j=0;j<joints.name.size();++j) waypoint.setVariablePosition(joints.name[j],joints.position[j]);
+                        waypoint.update();
+                    }
+                    to_retract = recovery_transit(*actual,waypoint);
 
                     if (goal->is_canceling() || escape_busy_.load() ||
                         stop_generation_.load()!=recovery_stop_generation || !recoveryHardwareReady()) {
@@ -5003,7 +5117,7 @@ void CutProfileServer::finishRecoveryMotion()
                         return;
                     }
                     if (to_retract) {
-                        to_home = planToState(
+                        to_home = recovery_transit(
                             getFinalState(*to_retract), home);
                     }
                 }
@@ -5050,6 +5164,7 @@ void CutProfileServer::finishRecoveryMotion()
                 copy->decoupleParent();
                 scene = copy;
             }
+            if(stored.local_context.localized) scene=localCutScene(scene,stored.local_context);
             if (!prepareCuttingScene(scene)) {
                     fail("Recovery scene normalization failed");
                     return;
@@ -5063,7 +5178,8 @@ void CutProfileServer::finishRecoveryMotion()
             }
 
             if (!recoveryPathValid(*to_retract, scene, planning_group_) ||
-                !recoveryPathValid(*to_home, scene, planning_group_)) {
+                !recoveryPathValid(*to_home, scene, planning_group_) ||
+                (stored.station && !relocalizer_->pathValid(*to_home,recovery_parent,stored.local_context,true))) {
                 fail("Recovery trajectory collision/bounds validation failed");
                 return;
             }
@@ -5170,6 +5286,7 @@ void CutProfileServer::finishRecoveryMotion()
                 !refreshed.state.scene_valid ||
                 !hb_robot::recovery::sameVersions(
                     refreshed.state, execution_state_) ||
+                refreshed.state.scene_id != execution_state_.scene_id ||
                 refreshed.state.cut_environment_id != execution_state_.cut_environment_id) {
                 fail("TaskState changed after recovery approval");
                 return;
@@ -5192,11 +5309,14 @@ void CutProfileServer::finishRecoveryMotion()
                 scene = locked->diff();
                 scene->decoupleParent();
             }
+            const auto recovery_home_parent=scene;
+            if(stored.local_context.localized) scene=localCutScene(scene,stored.local_context);
             if (!prepareCuttingScene(scene) ||
                 !scene->getWorld()->hasObject("wk_workpiece_collision") ||
                 scene->getWorld()->hasObject("inspection_workpiece") ||
                 !recoveryPathValid(*to_retract, scene, planning_group_) ||
-                !recoveryPathValid(*to_home, scene, planning_group_)) {
+                !recoveryPathValid(*to_home, scene, planning_group_) ||
+                (stored.station && !relocalizer_->pathValid(*to_home,recovery_home_parent,stored.local_context,true))) {
                 fail("Recovery paths invalid after approval");
                 return;
             }
@@ -5282,6 +5402,7 @@ void CutProfileServer::finishRecoveryMotion()
                 !recoveryHardwareReady() || !final_task.fresh ||
                 !hb_robot::recovery::geometryPermitted(final_task.state) ||
                 !hb_robot::recovery::sameVersions(final_task.state,execution_state_) ||
+                final_task.state.scene_id!=execution_state_.scene_id ||
                 final_task.state.cut_environment_id!=execution_state_.cut_environment_id) {
                 requestRecoveryStop();
                 finishRecoveryMotion();
@@ -5289,7 +5410,16 @@ void CutProfileServer::finishRecoveryMotion()
                 return;
             }
             finishRecoveryMotion();
-
+            if(!stored.consumed && stored.localization_started) {
+                const auto source=stored.station ? stored.station->context.source_plan_id : request->interrupted_plan_id;
+                stored.localization_started=false;
+                if(source!=request->interrupted_plan_id) stored.superseded=true;
+                auto original=stored_plans_.find(source);
+                if(original!=stored_plans_.end() && !original->second.consumed) {
+                    original->second.superseded=false;original->second.localization_started=false;
+                    original->second.local_context=CutLocalContext{};
+                }
+            }
 
             //////////////////////////////////////////////////////
 

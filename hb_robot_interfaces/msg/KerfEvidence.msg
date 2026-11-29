@@ -3,6 +3,7 @@ string cut_id
 uint64 geometry_version
 uint64 pose_version
 uint64 execution_version
+string local_context_id
 bool registration_valid
 # Enumerates ALL required original features, including unobserved ones.
 string[] required_segments

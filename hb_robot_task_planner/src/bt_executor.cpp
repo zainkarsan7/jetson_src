@@ -17,6 +17,7 @@
 #include <hb_robot_interfaces/action/inspect_profile.hpp>
 #include <hb_robot_interfaces/action/inspect_cut.hpp>
 #include <hb_robot_interfaces/action/cut_profile.hpp>
+#include <hb_robot_interfaces/action/relocalize_cut.hpp>
 #include <hb_robot_interfaces/action/revalidate_workpiece.hpp>
 #include <hb_robot_interfaces/action/escape.hpp>
 #include <hb_robot_interfaces/msg/workpiece_reference.hpp>
@@ -44,6 +45,7 @@ namespace recovery = hb_robot::recovery;
 using Inspect = hb_robot_interfaces::action::InspectProfile;
 using Kerf = hb_robot_interfaces::action::InspectCut;
 using Cut = hb_robot_interfaces::action::CutProfile;
+using Relocalize = hb_robot_interfaces::action::RelocalizeCut;
 using Revalidate = hb_robot_interfaces::action::RevalidateWorkpiece;
 using Escape = hb_robot_interfaces::action::Escape;
 using Supervision = hb_robot_interfaces::msg::PlatformSupervision;
@@ -122,6 +124,9 @@ struct Context {
   std::vector<std::function<bool()>> cancellation_waiters;
   bool executed = false;
   bool preparing_candidate = false;
+  bool relocalize_cut = false, precut_returned_home = false;
+  std::set<std::string> local_required_plans, localized_plans;
+  std::map<std::string,hb_robot_interfaces::msg::CutLocalContext> local_contexts;
 
   recovery::State snapshot() {
     std::lock_guard<std::mutex> lock(mutex);
@@ -183,6 +188,7 @@ struct Context {
     plan_id.clear();
     batch_id.clear();
     feature_plans.clear();
+    local_contexts.clear();local_required_plans.clear();localized_plans.clear();precut_returned_home=false;
     independent_batch = false;
     batch_interrupted = false;
     captured_scene.reset();
@@ -331,8 +337,8 @@ class ActionNode : public BT::StatefulActionNode {
       result_handled_ = true;
 
       if (!wrapped.result) {
-          if constexpr (std::is_same_v<Action, Cut>)
-            if (registrationName()=="ExecuteCut" || registrationName()=="ExecuteRecut") {
+          if constexpr (std::is_same_v<Action, Cut> || std::is_same_v<Action, Relocalize>)
+            if (registrationName()=="ExecuteCut" || registrationName()=="ExecuteRecut" || registrationName()=="RelocalizeCut") {
               context_->execution_uncertain=true;
               if (context_->independent_batch) context_->batch_interrupted=true;
             }
@@ -385,7 +391,8 @@ class ActionNode : public BT::StatefulActionNode {
         auto result_future = result_;
         auto handle = handle_;
         auto finish = finish_;
-        const bool execution = registrationName()=="ExecuteCut" || registrationName()=="ExecuteRecut";
+        const bool execution = registrationName()=="ExecuteCut" || registrationName()=="ExecuteRecut" ||
+            registrationName()=="RelocalizeCut";
         if (execution) {
           context_->execution_uncertain=true;
           if (context_->independent_batch) context_->batch_interrupted=true;
@@ -401,7 +408,7 @@ class ActionNode : public BT::StatefulActionNode {
               if (result_future.wait_for(0s) != std::future_status::ready) return false;
               // Tick-thread drain: retain interrupted motion lineage even when
               // the action was halted before its terminal payload arrived.
-              if constexpr (std::is_same_v<Action, Cut>) {
+              if constexpr (std::is_same_v<Action, Cut> || std::is_same_v<Action, Relocalize>) {
                 if (execution) {
                   const auto wrapped = result_future.get();
                   if (wrapped.result) (void)finish(*wrapped.result);
@@ -954,7 +961,9 @@ void registerAction(
 
 
 #include <hb_robot_task_planner/independent_recovery.hpp>
+#include <hb_robot_task_planner/local_cut_nodes.hpp>
 
+#ifndef HB_ROBOT_BT_STATE_TEST
 int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
 
@@ -962,6 +971,7 @@ int main(int argc, char** argv) {
       std::make_shared<rclcpp::Node>("hb_bt_executor");
 
   auto context = std::make_shared<Context>();
+  context->relocalize_cut=node->declare_parameter<bool>("relocalize_cut",false);
   context->planning_action_timeout_s = node->declare_parameter<double>(
       "planning_action_timeout_s", 600.0);
   if (!std::isfinite(context->planning_action_timeout_s) || context->planning_action_timeout_s <= 0.0) {
@@ -1459,6 +1469,10 @@ int main(int argc, char** argv) {
         context->plan_id.clear();
         context->batch_id.clear();
         context->feature_plans.clear();
+        // Preserve feature measurements belonging to retained physical history.
+        // Their parent-identity check at InspectKerf still rejects a changed scene.
+        context->local_required_plans.clear();context->localized_plans.clear();
+        context->precut_returned_home=false;
         context->independent_batch = false;
         context->batch_interrupted = false;
 
@@ -1492,6 +1506,13 @@ int main(int argc, char** argv) {
                 entry.feature_id = feature.feature_id;
                 entry.plan_id = feature.plan_id;
                 entry.message = feature.message;
+
+                if(feature.status==hb_robot_interfaces::msg::CutFeaturePlan::READY) {
+                    if(feature.relocalize_cut!=context->relocalize_cut) {
+                        context->last_error="relocalize_cut differs between BT and cut_profile_server";return false;
+                    }
+                    if(feature.relocalize_cut) context->local_required_plans.insert(feature.plan_id);
+                }
 
                 if (feature.status ==
                         hb_robot_interfaces::msg::
@@ -1641,8 +1662,9 @@ int main(int argc, char** argv) {
         });
     factory.registerSimpleAction("MarkFeatureRecoveryPendingInspection",[=](BT::TreeNode&) {
         if (!markFeatureRecovered(context)) return BT::NodeStatus::FAILURE;
-        RCLCPP_WARN(node->get_logger(),"[CUT RECOVERY] feature=%s: RECOVERED_PENDING_INSPECTION",
-                    context->recovery_feature.c_str());
+        RCLCPP_WARN(node->get_logger(),"[CUT RECOVERY] feature=%s: %s",
+                    context->recovery_feature.c_str(),context->precut_returned_home ?
+                    "RECOVERED_PRECUT" : "RECOVERED_PENDING_INSPECTION");
         return BT::NodeStatus::SUCCESS;
     });
 
@@ -1817,6 +1839,17 @@ int main(int argc, char** argv) {
         feature.evidence=recovery::Evidence{};feature.verdict={};
       }
     }
+    if(context->independent_batch && result.interrupted && !result.executed) {
+      const auto entry=std::find_if(context->feature_plans.begin(),context->feature_plans.end(),
+          [&](const auto& f){return f.plan_id==result.plan_id;});
+      if(entry!=context->feature_plans.end()) {
+        auto& feature=context->feature_recovery[entry->feature_id];
+        feature.interrupted=true;feature.localization_interrupted=true;
+        feature.localization_rejected=result.approval_rejected;
+        const auto local=context->local_contexts.find(entry->feature_id);
+        if(local!=context->local_contexts.end()) feature.localization_source_plan=local->second.source_plan_id;
+      }
+    }
     context->execution_uncertain = result.interrupted ||
         (result.executed && (!result.success || (context->independent_batch && result.completed_segments!=1)));
     context->execution_version =
@@ -1858,7 +1891,7 @@ int main(int argc, char** argv) {
         const bool interrupted =
             !completed &&
             !rejected &&
-            result.executed;
+            (result.executed || result.interrupted);
 
         if (completed) {
             it->status =
@@ -1930,6 +1963,7 @@ int main(int argc, char** argv) {
 
   installRecovery(factory,node,context,standoff,pos_tol,ang_tol,
       planGoal,planResult,executeGoal,executeResult);
+  installLocalCutNodes(factory,node,context);
 
   registerAction<Escape>(
       factory, "Escape", node, "escape",
@@ -2128,13 +2162,15 @@ int main(int argc, char** argv) {
       }
       // Publish RECOVERED_PENDING_INSPECTION for a full iteration before
       // admitting the continuation; fault clearance alone never reaches here.
-      if (outcome=="RECOVERED_PENDING_INSPECTION") {
-        if (matching_geometry() && featureReadyForInspection(context)) {
+      if (outcome=="RECOVERED_PENDING_INSPECTION" || outcome=="RECOVERED_PRECUT") {
+        if (matching_geometry() && (featureReadyForInspection(context) || context->precut_returned_home)) {
           try {
             start_inspection();
             contained=false;
             outcome="RUNNING";
-            reason="Inspecting recovered feature before any remaining original cut";
+            reason=context->precut_returned_home ? "Pre-cut motion recovered; retrying or skipping the uncut feature" :
+                "Inspecting recovered feature before any remaining original cut";
+            context->precut_returned_home=false;
             context->last_error.clear();
             context->first_action_timeout.clear();
           } catch (const std::exception& error) {
@@ -2149,9 +2185,10 @@ int main(int argc, char** argv) {
           if (context->recovery_goal_sent) { outcome="RECOVERING"; contained=false; }
           if (status==BT::NodeStatus::SUCCESS) {
             context->recovery_admitted=false;
-            outcome="RECOVERED_PENDING_INSPECTION";
+            outcome=context->precut_returned_home ? "RECOVERED_PRECUT" : "RECOVERED_PENDING_INSPECTION";
             contained=true; // RecoverCut confirmed OFF, height HOME and stationary inspection_home.
-            reason="Recovery confirmed; cut outcome still requires inspection";
+            reason=context->precut_returned_home ? "Pre-cut recovery confirmed; original feature remains uncut" :
+                "Recovery confirmed; cut outcome still requires inspection";
           } else if (status==BT::NodeStatus::FAILURE) {
             reason=context->last_error.empty()?"Recovery failed; containing again":context->last_error;
             recovery_tree->haltTree();
@@ -2227,6 +2264,7 @@ int main(int argc, char** argv) {
           }
           contained = physical_containment;
           containment_pending = false;
+          if(contained) (void)markPendingLocalMotionInterrupted(context);
           outcome = !contained ? "FAULT_UNCONTAINED" : cancel_requested ? "CANCELED_SAFE" :
               knownInterruptedFeature(context) ? "RECOVERY_REQUIRED" :
               (context->execution_uncertain || context->batch_interrupted || inspection_pending()) ?
@@ -2267,7 +2305,8 @@ int main(int argc, char** argv) {
           const auto& ledger=context->feature_recovery[feature.feature_id];
           status.feature_execution_epochs.push_back(ledger.last_motion_epoch);
           status.feature_evidence_epochs.push_back(ledger.evidence.execution_version);
-          status.feature_kerf_status.push_back(recovery::evaluateFeature(ledger.evidence,context->snapshot(),
+          status.feature_kerf_status.push_back(ledger.evidence.local_context_id!=ledger.local_context_id ?
+            recovery::State::INVALID_OBSERVATION : recovery::evaluateFeature(ledger.evidence,context->snapshot(),
             context->cut_id,feature.feature_id,ledger.last_motion_epoch).status);
           status.feature_original_plan_ids.push_back(ledger.original_plan_id);
           status.feature_recut_plan_ids.push_back(ledger.recut_plan_id);
@@ -2290,3 +2329,4 @@ int main(int argc, char** argv) {
   rclcpp::shutdown();
   return code;
 }
+#endif
