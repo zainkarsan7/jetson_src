@@ -122,11 +122,9 @@ void checkPlanningCancellation() {
         supervision_timer_=create_wall_timer(20ms,[this]{
           superviseHeight();
           if(localization_motion_active_) {
-            TaskState state;
-            if((!taskPermitsExecution(&state) || !hb_robot::recovery::sameVersions(state,execution_state_) ||
-                state.scene_id!=execution_state_.scene_id || state.cut_environment_id!=execution_state_.cut_environment_id ||
-                (process_enabled_ && !recoveryHardwareReady())) &&
-                latchObservedMotionStop("relocalization_hardware_or_authorization_lost")) {
+            const auto failure=relocalizationMotionFailure(execution_state_);
+            if(!failure.empty() && latchObservedMotionStop("relocalization_hardware_or_authorization_lost")) {
+              RCLCPP_ERROR(get_logger(),"[RELOCALIZE GUARD FAILED] stage=active_station_motion %s",failure.c_str());
               if(move_group_) move_group_->stop();
               if(torch_controller_) torch_controller_->requestOutputOff();
               approval_cv_.notify_all();
@@ -646,6 +644,8 @@ void checkPlanningCancellation() {
             publishCollisionDebug(event);
         });
         const auto trajectory_qos = rclcpp::QoS(1).transient_local().reliable();
+        batch_traj_pub_ = create_publisher<moveit_msgs::msg::DisplayTrajectory>(
+            "/cut_profile/batch_preview",trajectory_qos);
 
         display_traj_pub_ = create_publisher<moveit_msgs::msg::DisplayTrajectory>("/display_planned_path",
         trajectory_qos
@@ -3145,8 +3145,12 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
                executed_feature==parent->second.executable.cuts.end()) {
               fail(0,"Residual feature not in original planned path");return;
             }
-            for(const auto& used:attempted_[goal->cut_id])
-              if(hb_robot::recovery::overlaps(interval,used)) {fail(0,"Residual region already attempted");return;}
+            const auto previous=std::count_if(attempted_[goal->cut_id].begin(),attempted_[goal->cut_id].end(),
+                [&](const auto& used){return hb_robot::recovery::overlaps(interval,used);});
+            RCLCPP_INFO(get_logger(),
+                "[RECUT INTERVAL] stage=planning parent=%s feature=%s s0=%.6f s1=%.6f overlapping_attempts=%zu allowed=1",
+                goal->parent_plan_id.c_str(),interval.segment_id.c_str(),interval.s0,interval.s1,
+                static_cast<std::size_t>(previous));
             auto part=*feature;
             if(part.type==hb_perception::ProfileCutFeatureType::Web) {
               const Eigen::Vector2f tangent=(part.end-part.start).normalized();
@@ -3476,6 +3480,7 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
         }
 
         display_traj_pub_->publish(display_msg);
+        if(!relocalize_cut_) batch_traj_pub_->publish(display_msg);
 
         RCLCPP_INFO(
             get_logger(),
@@ -3614,6 +3619,8 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
                         [&]{return goal_handle->is_canceling() || stop_generation_.load()!=planning_stop_generation;});
                 } catch(const std::exception& error) {
                     checkPlanningCancellation();
+                    RCLCPP_ERROR(get_logger(),"[CUT STATION FAILED] feature=%s nominal_cut_planned=1 reason=%s",
+                        stored.executable.cuts.front().name.c_str(),error.what());
                     for(auto& status:result->feature_plans) if(status.feature_id==stored.executable.cuts.front().name) {
                         status.status=hb_robot_interfaces::msg::CutFeaturePlan::UNPLANNABLE;
                         status.message=std::string("Pre-cut station: ")+error.what();status.plan_id.clear();
@@ -3702,7 +3709,12 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
                 home.trajectory_=station.context.home_trajectory;append(home);
             }
             if(complete.trajectory.empty()) result->success=false;
-            else display_traj_pub_->publish(complete);
+            else {
+                batch_traj_pub_->publish(complete);
+                display_traj_pub_->publish(complete);
+                RCLCPP_INFO(get_logger(),"[CUT PREVIEW] batch=/cut_profile/batch_preview phases=%zu; active approval=/display_planned_path",
+                    complete.trajectory.size());
+            }
         }
 
         std::ostringstream summary;

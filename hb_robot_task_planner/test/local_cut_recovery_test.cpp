@@ -3,6 +3,55 @@
 #include "../src/bt_executor.cpp"
 #include <gtest/gtest.h>
 
+TEST(RecutPermission, RepeatedAndPartiallyOverlappingResidualsRemainEligible) {
+  recovery::Interval previous;previous.segment_id="web";previous.s0=.2;previous.s1=.4;
+  const std::vector<recovery::Interval> history(5,previous);
+  auto selected=selectRecutInterval({previous},history);
+  ASSERT_TRUE(selected);EXPECT_DOUBLE_EQ(selected->s0,.2);EXPECT_DOUBLE_EQ(selected->s1,.4);
+  auto shifted=previous;shifted.s0=.3;shifted.s1=.5;
+  selected=selectRecutInterval({shifted},history);
+  ASSERT_TRUE(selected);EXPECT_DOUBLE_EQ(selected->s0,.3);EXPECT_DOUBLE_EQ(selected->s1,.5);
+  EXPECT_EQ(history.size(),5u); // Selection never clears physical history.
+}
+
+TEST(RecutPermission, PreferUnattemptedMaterialWithoutBridgingObservedGaps) {
+  recovery::Interval old;old.segment_id="web";old.s0=0;old.s1=.2;
+  auto fresh=old;fresh.s0=.6;fresh.s1=.8;
+  auto selected=selectRecutInterval({old,fresh},{old});
+  ASSERT_TRUE(selected);EXPECT_DOUBLE_EQ(selected->s0,.6);EXPECT_DOUBLE_EQ(selected->s1,.8);
+  EXPECT_FALSE(selectRecutInterval({}, {old}));
+}
+
+static std::shared_ptr<Context> liveAdmission() {
+  auto c=std::make_shared<Context>();c->received=c->supervision_received=c->task_callback_received=Clock::now();
+  c->state.scene_valid=c->state.workpiece_pose_valid=c->state.supervision_valid=c->state.imu_stable=true;
+  c->supervision_received_any=true;c->supervision.supervision_valid=c->supervision.imu_stable=true;
+  c->supervision.state=Supervision::STABLE;return c;
+}
+TEST(GoalAdmission, TaskGraceDoesNotRelaxPlatformSupervision) {
+  auto c=liveAdmission();c->received=Clock::now()-1000ms;
+  EXPECT_TRUE(c->admitGoal("InspectKerf"));
+  c->supervision_received=Clock::now()-1000ms;
+  EXPECT_FALSE(c->admitGoal("InspectKerf"));EXPECT_TRUE(c->goal_retryable);
+  EXPECT_NE(c->last_error.find("platform_fresh"),std::string::npos);
+}
+TEST(GoalAdmission, StaleTaskCanWaitButKnownPoseInvalidationCannot) {
+  auto c=liveAdmission();c->received=Clock::now()-1600ms;
+  EXPECT_FALSE(c->admitGoal("RelocalizeCut"));EXPECT_TRUE(c->goal_retryable);
+  EXPECT_NE(c->last_error.find("task_fresh"),std::string::npos);
+  c->state.workpiece_pose_valid=false;
+  EXPECT_FALSE(c->admitGoal("RelocalizeCut"));EXPECT_FALSE(c->goal_retryable);
+  EXPECT_NE(c->last_error.find("pose_valid"),std::string::npos);
+}
+TEST(GoalAdmission, DeferralRetainsLedgerWithoutBlockingUncutFeatures) {
+  auto c=liveAdmission();c->independent_batch=true;c->recovery_feature="top";c->execution_uncertain=true;
+  c->feature_plans.push_back({"top","old",Context::FeaturePlanEntry::Status::RecoveredPendingInspection,""});
+  c->feature_recovery["top"].original_executed=true;c->feature_recovery["top"].last_motion_epoch=42;
+  EXPECT_TRUE(deferInspectionFeature(c));EXPECT_FALSE(c->execution_uncertain);
+  EXPECT_EQ(c->feature_recovery["top"].last_motion_epoch,42u);
+  EXPECT_EQ(c->feature_plans.front().status,Context::FeaturePlanEntry::Status::Deferred);
+}
+
 static std::shared_ptr<Context> interruptedLocalFeature(bool cut_executed=false) {
   auto c=std::make_shared<Context>();
   c->independent_batch=true;c->batch_interrupted=true;
@@ -128,4 +177,20 @@ TEST(LocalCutTree, OptionalMeasurementPrecedesOriginalAndRecutAndFailurePrevents
     EXPECT_EQ(std::count(calls.begin(),calls.end(),"RelocalizeCut"),enabled?(successful?2:1):0);
     if(enabled && !successful) { EXPECT_FALSE(executed); }
   }
+}
+
+TEST(ProfileInspectionPolicy, SuccessfulBudgetLimitedFitIsAccepted) {
+  Inspect::Result r;r.success=true;r.rms_error=0.012;r.inlier_fraction=0.25;r.coverage=0.15;
+  EXPECT_TRUE(usableProfileInspectionResult(r));
+  r.success=false;EXPECT_FALSE(usableProfileInspectionResult(r));
+  r.success=true;r.rms_error=std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(usableProfileInspectionResult(r));
+}
+TEST(ProfileInspectionPolicy, GoalParametersRejectInvalidCountsAndRanges) {
+  EXPECT_TRUE(validProfileInspectionSettings(5,4,0.75,0.4));
+  EXPECT_FALSE(validProfileInspectionSettings(0,3,0.75,0.4));
+  EXPECT_FALSE(validProfileInspectionSettings(3,-1,0.75,0.4));
+  EXPECT_FALSE(validProfileInspectionSettings(int64_t{1}<<32,3,0.75,0.4));
+  EXPECT_FALSE(validProfileInspectionSettings(3,3,0.0,0.4));
+  EXPECT_FALSE(validProfileInspectionSettings(3,3,0.75,std::numeric_limits<double>::infinity()));
 }

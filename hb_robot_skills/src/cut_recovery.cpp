@@ -504,7 +504,7 @@ void CutProfileServer::executeStored(
   /////////////////////////////////////////////
   }
   
-  stage = "recut_overlap";
+  stage = "recut_lineage";
   // A planned-only parent is valid: [0,1] may intentionally cut an uncut feature.
   if(!stored.intervals.empty() && stored.parent_id.empty()) {
     finish("Recut has no original parent lineage"); return;
@@ -515,16 +515,13 @@ void CutProfileServer::executeStored(
          interval.segment_id!=stored.executable.cuts.front().name) {
         finish("Independent recut interval belongs to another feature"); return;
       }
-  for(const auto& interval : stored.intervals)
-    for(const auto& attempted : attempted_[stored.cut_id])
-      if(hb_robot::recovery::overlaps(interval, attempted)) {
-        std::ostringstream os;
-        os << "segment=" << interval.segment_id
-           << " requested=[" << interval.s0 << "," << interval.s1 << "]"
-           << " previous=[" << attempted.s0 << "," << attempted.s1 << "]";
-        finish(os.str());
-        return;
-      }
+  for(const auto& interval : stored.intervals) {
+    const auto previous=std::count_if(attempted_[stored.cut_id].begin(),attempted_[stored.cut_id].end(),
+        [&](const auto& old){return hb_robot::recovery::overlaps(interval,old);});
+    RCLCPP_INFO(get_logger(),
+        "[RECUT INTERVAL] stage=execution plan=%s feature=%s s0=%.6f s1=%.6f overlapping_attempts=%zu allowed=1",
+        id.c_str(),interval.segment_id.c_str(),interval.s0,interval.s1,static_cast<std::size_t>(previous));
+  }
 
   stage = "final_task_state";
   TaskState immediately_before;

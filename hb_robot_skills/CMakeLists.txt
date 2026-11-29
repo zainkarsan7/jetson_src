@@ -246,6 +246,8 @@ install(FILES scripts/cut_environment_filter.py DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(profile_view_policy_test test/profile_view_policy_test.cpp)
+  ament_target_dependencies(profile_view_policy_test moveit_core moveit_msgs)
   ament_add_gtest(inspect_cut_runtime_test test/inspect_cut_runtime_test.cpp)
   ament_target_dependencies(inspect_cut_runtime_test rclcpp std_msgs hb_robot_interfaces)
   set_tests_properties(inspect_cut_runtime_test PROPERTIES ENVIRONMENT "ROS_LOCALHOST_ONLY=1")

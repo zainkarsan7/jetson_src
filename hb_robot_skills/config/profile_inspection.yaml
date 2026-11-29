@@ -1,0 +1,31 @@
+inspect_profile_server:
+  ros__parameters:
+    # Leave empty for identification. Set IPN_160 only when the stock size is known.
+    expected_profile: ""
+    # Early-stop targets only; the last usable fit is returned at the view limit.
+    profile_min_distinct_views: 3
+    profile_min_model_margin_m: 0.00075
+    profile_min_model_relative_margin: 0.15
+    rms_target: 0.004
+    inlier_fraction_target: 0.6
+    coverage_target: 0.4
+    exploration_weight_: 100.0
+    motion_weight_: 0.5
+    inspection_pos_tol: 0.03
+    inspection_ang_tol: 0.1
+    nbv:
+      # Fixed at SRDF inspection_home, never re-centered on the latest station.
+      max_orbit_rad: 0.5235987756
+      min_view_separation_rad: 0.2617993878
+      max_home_distance_m: 0.35
+      max_home_joint_delta_rad: 1.2
+      max_home_joint_total_rad: 3.0
+      max_step_joint_delta_rad: 1.0
+      max_step_joint_total_rad: 3.0
+      roll_tolerance_rad: 0.35
+      diversity_weight: 8.0
+      # +X-forward camera-body frustum; tune to the cropped camera field of view.
+      horizontal_fov_rad: 1.3962634016
+      vertical_fov_rad: 1.0471975512
+      novelty_angle_rad: 0.5235987756
+      min_information_gain: 0.01

@@ -96,9 +96,12 @@ inline void installLocalCutNodes(BT::BehaviorTreeFactory& factory,
   });
   registerAction<Relocalize>(factory,"RelocalizeCut",node,"relocalize_cut",[=](auto& goal) {
     const auto state=context->snapshot();
-    if(!context->independent_batch || context->plan_id.empty() || context->batch_interrupted ||
-        !context->authorized(state) || !context->planMatches(state) ||
-        !context->local_required_plans.count(context->plan_id)) return false;
+    if(!context->independent_batch) return context->rejectGoal("RelocalizeCut","independent_batch");
+    if(context->plan_id.empty()) return context->rejectGoal("RelocalizeCut","selected_plan");
+    if(context->batch_interrupted) return context->rejectGoal("RelocalizeCut","no_interrupted_batch");
+    if(!context->planMatches(state)) return context->rejectGoal("RelocalizeCut","plan_versions_match");
+    if(!context->local_required_plans.count(context->plan_id)) return context->rejectGoal("RelocalizeCut","local_required_plan");
+    if(!context->admitGoal("RelocalizeCut")) return false;
     goal.cut_id=context->cut_id;goal.plan_id=context->plan_id;
     return true;
   },[=](const auto& result) {return applyLocalCutResult(context,result);},context);

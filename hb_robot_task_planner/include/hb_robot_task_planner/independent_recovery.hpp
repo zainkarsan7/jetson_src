@@ -1,6 +1,42 @@
 #pragma once
 // Included after Context and registerAction in bt_executor.cpp.
 
+inline std::string recoveryIntervalSummary(const std::vector<recovery::Interval>& intervals) {
+  std::ostringstream out;
+  out.setf(std::ios::fixed);out.precision(6);
+  for(std::size_t i=0;i<intervals.size();++i) {
+    if(i) out << ", ";
+    const auto& interval=intervals[i];
+    out << interval.segment_id << ":[" << interval.s0 << ',' << interval.s1 << ']';
+  }
+  return intervals.empty()?"none":out.str();
+}
+
+inline const char* recoveryVerdictName(uint8_t status) {
+  switch(status) {
+    case recovery::State::VERIFIED: return "VERIFIED";
+    case recovery::State::RESIDUAL_MATERIAL: return "RESIDUAL_MATERIAL";
+    case recovery::State::INCONCLUSIVE: return "INCONCLUSIVE";
+    case recovery::State::INVALID_OBSERVATION: return "INVALID_OBSERVATION";
+    default: return "UNKNOWN";
+  }
+}
+
+// Attempts are history, not exclusions. Prefer a residual with fewer previous
+// overlapping attempts, but allow every interval supported by fresh evidence.
+inline std::optional<recovery::Interval> selectRecutInterval(
+    const std::vector<recovery::Interval>& residuals,
+    const std::vector<recovery::Interval>& attempted) {
+  const auto intervals=recovery::repairIntervals(residuals);
+  if(intervals.empty()) return std::nullopt;
+  const auto count=[&](const auto& interval) {
+    return std::count_if(attempted.begin(),attempted.end(),
+        [&](const auto& old){return recovery::overlaps(interval,old);});
+  };
+  return *std::min_element(intervals.begin(),intervals.end(),
+      [&](const auto& a,const auto& b){return count(a)<count(b);});
+}
+
 inline bool knownInterruptedFeature(const std::shared_ptr<Context>& context) {
   using Status = Context::FeaturePlanEntry::Status;
   if (!context->independent_batch || !context->batch_interrupted ||
@@ -121,6 +157,10 @@ inline bool deferInspectionFeature(const std::shared_ptr<Context>& context) {
   context->plan_id.clear();
   context->preparing_candidate=false;
   context->recovery_feature.clear();
+  // Physical containment is required by the caller. Deferral keeps the feature
+  // unverified in its ledger; it must not leave a global uncertainty latch that
+  // prevents every remaining, unexecuted feature from being admitted.
+  context->execution_uncertain=false;
   return true;
 }
 
@@ -145,9 +185,35 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
       return predicate()?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
     });
   };
+  // Reactive ticks may revisit this condition. Log each new observation/verdict
+  // once, rather than adding logging load on every tick.
+  const auto last_kerf_report=std::make_shared<std::string>();
   condition("ValidateKerf",[=] {
     context->verdict=verdict();
     if(auto* f=active()) f->verdict=context->verdict;
+    const auto* f=active();
+    const auto& evidence=(context->independent_batch && f)?f->evidence:context->evidence;
+    const auto& v=context->verdict;
+    const auto intervals=v.status==recovery::State::RESIDUAL_MATERIAL?
+        recovery::repairIntervals(v.residuals):std::vector<recovery::Interval>{};
+    const auto summary=recoveryIntervalSummary(intervals);
+    const auto key=context->cut_id+"/"+context->recovery_feature+"/"+
+        evidence.local_context_id+"/"+std::to_string(evidence.execution_version)+"/"+
+        std::to_string(evidence.header.stamp.sec)+"/"+std::to_string(evidence.header.stamp.nanosec)+"/"+
+        std::to_string(v.status)+"/"+summary;
+    if(*last_kerf_report!=key) {
+      *last_kerf_report=key;
+      RCLCPP_INFO(node->get_logger(),
+          "[KERF VERDICT] cut=%s feature=%s execution=%llu status=%s observed=%.3f open=%.3f unknown=%.3f residual_bins=%zu repair_intervals={%s}",
+          context->cut_id.c_str(),context->recovery_feature.c_str(),
+          static_cast<unsigned long long>(evidence.execution_version),recoveryVerdictName(v.status),
+          evidence.observed_fraction,evidence.open_fraction,evidence.unknown_fraction,
+          v.residuals.size(),summary.c_str());
+      for(const auto& interval:intervals)
+        RCLCPP_INFO(node->get_logger(),
+            "[KERF RESIDUAL] feature=%s s0=%.6f s1=%.6f span_pct=%.3f coordinates=original_feature",
+            interval.segment_id.c_str(),interval.s0,interval.s1,100.0*(interval.s1-interval.s0));
+    }
     // Only new, valid geometric evidence resolves an interrupted cut outcome.
     if (featureReadyForInspection(context) && !context->batch_interrupted &&
         (context->verdict.status==recovery::State::VERIFIED ||
@@ -208,11 +274,13 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
 
   registerAction<Kerf>(factory,"InspectKerf",node,"inspect_cut",[=](auto& goal) {
     const auto state=context->snapshot();
-    // authorized() includes the live PlatformSupervision uncertainty gate.
-    if(!context->authorized(state)) return false;
     auto* f=active();
-    if(context->independent_batch && (!featureReadyForInspection(context) || !f || ++f->inspection_attempts>12)) return false;
-    if(!context->independent_batch && ++context->inspection_attempts>12) return false;
+    if(context->independent_batch && (!featureReadyForInspection(context) || !f))
+      return context->rejectGoal("InspectKerf","feature_ready_for_inspection feature="+context->recovery_feature);
+    if((context->independent_batch ? f->inspection_attempts : context->inspection_attempts)>=12)
+      return context->rejectGoal("InspectKerf","inspection_attempt_limit");
+    if(!context->admitGoal("InspectKerf")) return false;
+    if(context->independent_batch) ++f->inspection_attempts;else ++context->inspection_attempts;
     {std::lock_guard<std::mutex> lock(context->mutex);goal.estimate=context->estimate;}
     if(const auto local=context->local_contexts.find(context->recovery_feature);local!=context->local_contexts.end()) {
       goal.local_context=local->second;goal.estimate=local->second.estimate;
@@ -233,20 +301,27 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
   registerAction<Cut>(factory,"PlanRecut",node,"cut_profile",[=](auto& goal) {
     if(!context->independent_batch) return old_plan_goal(goal,true);
     auto* f=active();const auto state=context->snapshot();const auto v=verdict();
-    if(!featureReadyForInspection(context) || !f || f->original_plan_id.empty() || f->recut_attempts>=4 ||
+    if(!featureReadyForInspection(context) || !f || f->original_plan_id.empty() ||
        v.status!=recovery::State::RESIDUAL_MATERIAL || !context->authorized(state) ||
        !context->captured_scene ||
        !recovery::sameVersions(state,*context->captured_scene) ||
        state.cut_environment_id!=context->captured_scene->cut_environment_id) return false;
-    const auto intervals=recovery::repairIntervals(v.residuals);
-    const auto it=std::find_if(intervals.begin(),intervals.end(),[&](const auto& i) {
-      return std::none_of(f->attempted.begin(),f->attempted.end(),[&](const auto& used){return recovery::overlaps(i,used);});
-    });
-    if(it==intervals.end()) {context->last_error="All residual intervals overlap previous attempts";return false;}
+    const auto it=selectRecutInterval(v.residuals,f->attempted);
+    if(!it) {context->last_error="No residual interval in current evidence";return false;}
+    const auto previous=std::count_if(f->attempted.begin(),f->attempted.end(),
+        [&](const auto& used){return recovery::overlaps(*it,used);});
+    RCLCPP_INFO(node->get_logger(),
+        "[RECUT PERMISSION] feature=%s s0=%.6f s1=%.6f overlapping_attempts=%zu allowed=1 policy=fresh_plan_and_approval history={%s}",
+        it->segment_id.c_str(),it->s0,it->s1,static_cast<std::size_t>(previous),
+        recoveryIntervalSummary(f->attempted).c_str());
     f->planned_interval=*it;f->recut_plan_id.clear();
     goal.execute=false;goal.cut_id=context->cut_id;goal.parent_plan_id=f->original_plan_id;goal.intervals={*it};
     goal.geometry_version=state.geometry_version;goal.pose_version=state.pose_version;goal.scene_version=state.scene_version;
     goal.standoff=static_cast<float>(standoff);goal.pos_tol=static_cast<float>(pos_tol);goal.ang_tol=static_cast<float>(ang_tol);
+    RCLCPP_INFO(node->get_logger(),
+        "[RECUT SELECT] cut=%s parent=%s feature=%s s0=%.6f s1=%.6f span_pct=%.3f next_attempt=%u",
+        context->cut_id.c_str(),goal.parent_plan_id.c_str(),it->segment_id.c_str(),
+        it->s0,it->s1,100.0*(it->s1-it->s0),f->recut_attempts+1);
     context->requested_plan_state=state;context->preparing_candidate=true;return true;
   },[=](const auto& result) {
     if(!context->independent_batch) return old_plan_result(result);
@@ -258,7 +333,12 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     if(plan.feature_id!=context->recovery_feature || plan.status!=hb_robot_interfaces::msg::CutFeaturePlan::READY || plan.plan_id.empty()) return false;
     if(plan.relocalize_cut!=context->relocalize_cut) {context->last_error="Recut relocalization configuration mismatch";return false;}
     if(plan.relocalize_cut) context->local_required_plans.insert(plan.plan_id);
-    f->recut_plan_id=plan.plan_id;context->plan_id=plan.plan_id;return true;
+    f->recut_plan_id=plan.plan_id;context->plan_id=plan.plan_id;
+    RCLCPP_INFO(node->get_logger(),
+        "[RECUT PLANNED] plan=%s parent=%s feature=%s s0=%.6f s1=%.6f relocalize=%d",
+        plan.plan_id.c_str(),f->original_plan_id.c_str(),f->planned_interval.segment_id.c_str(),
+        f->planned_interval.s0,f->planned_interval.s1,plan.relocalize_cut);
+    return true;
   },context);
 
   registerAction<Cut>(factory,"ExecuteRecut",node,"cut_profile",[=](auto& goal) {
@@ -270,12 +350,21 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     goal.execute=true;goal.plan_id=f->recut_plan_id;goal.cut_id=context->cut_id;
     goal.standoff=static_cast<float>(standoff);goal.pos_tol=static_cast<float>(pos_tol);goal.ang_tol=static_cast<float>(ang_tol);
     f->attempted.push_back(f->planned_interval);++f->recut_attempts;
+    RCLCPP_INFO(node->get_logger(),
+        "[RECUT DISPATCH] plan=%s feature=%s s0=%.6f s1=%.6f attempt=%u reserved_before_execution=1",
+        goal.plan_id.c_str(),f->planned_interval.segment_id.c_str(),
+        f->planned_interval.s0,f->planned_interval.s1,f->recut_attempts);
     f->recut_plan_id.clear();f->evidence=recovery::Evidence{};f->verdict={};
     context->preparing_candidate=false;return true;
   },[=](const auto& result) {
     if(!context->independent_batch) return old_execute_result(result);
     auto* f=active();const auto submitted_plan=context->plan_id;context->plan_id.clear();
     if(!f) return false;
+    RCLCPP_INFO(node->get_logger(),
+        "[RECUT RESULT] plan=%s feature=%s s0=%.6f s1=%.6f success=%d executed=%d interrupted=%d completed_segments=%u execution=%llu",
+        result.plan_id.c_str(),f->planned_interval.segment_id.c_str(),
+        f->planned_interval.s0,f->planned_interval.s1,result.success,result.executed,
+        result.interrupted,result.completed_segments,static_cast<unsigned long long>(result.execution_version));
     if (result.cut_id!=context->cut_id || result.plan_id!=submitted_plan) {
       context->execution_uncertain=true;context->batch_interrupted=true;
       context->last_error="Recut result identity mismatch; physical outcome unknown";

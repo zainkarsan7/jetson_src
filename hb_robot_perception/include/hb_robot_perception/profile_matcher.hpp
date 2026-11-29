@@ -13,6 +13,7 @@ namespace hb_perception{
 
             struct Parameters{
                 float pi = 3.141592653589f;
+                bool reduce_symmetric_seeds = true;
                 float inlier_tolerance = 0.005f;
                 // i dont now what truncation dist does, like a threshold error
                 float truncation_distance = 0.02f;
@@ -43,7 +44,7 @@ namespace hb_perception{
                 private:
 
           std::vector<Eigen::Isometry2f> canonicalTransforms(
-        const SectionModel& section) const;
+        const SectionModel& section, const ProfileModel& profile) const;
 
         float transformCost(
     const SectionModel& section,

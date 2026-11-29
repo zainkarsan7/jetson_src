@@ -1,6 +1,7 @@
 #pragma once
 #include <Eigen/Geometry>
 #include <moveit/robot_state/robot_state.h>
+#include <moveit_msgs/msg/constraints.hpp>
 #include <vector>
 #include <cstddef>
 namespace hb_robot_skills::motion{
@@ -39,14 +40,31 @@ namespace hb_robot_skills::motion{
         Eigen::Isometry3d current_camera_pose= Eigen::Isometry3d::Identity();
         Eigen::Isometry3d reference_camera_pose= Eigen::Isometry3d::Identity();
 
+        // All NBV bounds are relative to the named inspection_home, never
+        // recentered on the latest viewpoint. +X is the camera body forward.
+        std::vector<double> home_joints;
+        std::vector<Eigen::Isometry3d> visited_camera_poses;
+        double max_orbit_rad = 0.5235987756; // +/-30 degrees, front side only
+        double min_view_separation_rad = 0.2617993878; // 15 degrees
+        double max_home_distance_m = 0.35;
+        double max_home_joint_delta = 1.2;
+        double max_home_joint_total = 3.0;
+        double max_step_joint_delta = 1.0;
+        double max_step_joint_total = 3.0;
+        double diversity_weight = 8.0;
+        double horizontal_fov_rad = 1.3962634016; // Configurable camera-body frustum.
+        double vertical_fov_rad = 1.0471975512;
+        double depth_range = 0.75;
+        double novelty_angle_rad = 0.5235987756;
+        double roll_tol = 0.35;
         double cam_dist = 0.5;
         
 
-        double min_information_gain = 0.05;
+        double min_information_gain = 0.01;
         double max_motion_cost = 3.0;
 
         double exploration_weight = 100.0;
-        double motion_weight = 0.001;
+        double motion_weight = 0.5;
 
         double pos_tol{0.1};
         double ang_tol{0.3};
@@ -54,7 +72,7 @@ namespace hb_robot_skills::motion{
         std::size_t num_samples{25};
 
         std::size_t num_candidates{12};
-        double ik_timeout{0.02};
+        double ik_timeout{0.05};
         double joint_delta{1.2};
 
     };

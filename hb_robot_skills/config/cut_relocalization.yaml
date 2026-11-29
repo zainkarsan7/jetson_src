@@ -1,5 +1,8 @@
 cut_profile_server:
   ros__parameters:
+    # One surface-normal displacement; preserves nominal TCP orientation and
+    # tangential coordinates. False restores the bounded six-DOF ICP mode.
+    relocalization.depth_only: true
     relocalization.camera_link: camera_visor
     relocalization.rgbd_topic: /k4a/rgbd
     relocalization.platform_frame: HB_carriage
@@ -8,6 +11,12 @@ cut_profile_server:
     relocalization.require_attitude_prior: false
     relocalization.camera_standoff_m: 0.30
     relocalization.station_joint_radius_rad: 1.0
+    # Try actual cut midpoint/approach/retract joints first. Then use bounded
+    # position and oblique-view alternatives, retaining the same joint radius.
+    relocalization.station_position_tolerance_m: 0.05
+    relocalization.station_view_tilt_rad: 0.35
+    relocalization.station_samples: 16
+    relocalization.station_ik_timeout_s: 0.05
     relocalization.adaptation_joint_radius_rad: 0.35
     # First-trial envelope; adapted paths still require validation and approval.
     relocalization.max_translation_m: 0.05
@@ -15,11 +24,14 @@ cut_profile_server:
     relocalization.max_rms_m: 0.004
     relocalization.correspondence_distance_m: 0.03
     relocalization.capture_frames: 8
-    # Preferred batch above; a timeout may retain a smaller valid batch.
+    # Minimum for an explicitly time-bounded partial batch (timeout > 0).
     relocalization.min_capture_frames: 3
     relocalization.min_points: 100
     relocalization.axial_half_band_m: 0.05
     relocalization.reference_margin_m: 0.015
     relocalization.observed_margin_m: 0.05
-    relocalization.capture_timeout_s: 15.0
+    # Default matches InspectProfile: retry delivery until capture_frames have
+    # been integrated or the action is canceled/platform authorization is lost.
+    # Positive values explicitly opt into a bounded, potentially partial batch.
+    relocalization.capture_timeout_s: 0.0
     relocalization.transit_planning_timeout_s: 20.0

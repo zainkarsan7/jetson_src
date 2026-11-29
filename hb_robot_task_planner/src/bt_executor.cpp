@@ -1,5 +1,6 @@
 #include <hb_robot_task_planner/for_each_pending.hpp>
 #include <hb_robot_interfaces/msg/task_session_status.hpp>
+#include <hb_robot_interfaces/msg/scheduling_diagnostics.hpp>
 #include <hb_robot_interfaces/supervision_policy.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
@@ -32,10 +33,12 @@
 #include <filesystem>
 #include <future>
 #include <map>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -53,9 +56,32 @@ using Supervision = hb_robot_interfaces::msg::PlatformSupervision;
 using RecoverCut = hb_robot_interfaces::action::RecoverCut;
 using Clock = std::chrono::steady_clock;
 
+inline bool validProfileInspectionSettings(int64_t views,int64_t samples,double range,double standoff) {
+  return views>0 && samples>0 &&
+      static_cast<uint64_t>(views)<=std::numeric_limits<uint32_t>::max() &&
+      static_cast<uint64_t>(samples)<=std::numeric_limits<uint32_t>::max() &&
+      std::isfinite(range) && range>0 && std::isfinite(standoff) && standoff>0;
+}
+
+inline bool usableProfileInspectionResult(const Inspect::Result& result) {
+  // InspectProfile owns its early-stop policy. A successful committed best fit
+  // must not be rejected here by a second set of fit-quality thresholds.
+  return result.success && std::isfinite(result.rms_error) && result.rms_error>=0 &&
+      std::isfinite(result.inlier_fraction) && result.inlier_fraction>=0 && result.inlier_fraction<=1 &&
+      std::isfinite(result.coverage) && result.coverage>=0 && result.coverage<=1;
+}
+
 struct Context {
   std::mutex mutex;
-  const int max_age_ms_ = 750;
+  int task_state_timeout_ms = 1500;
+  const int platform_timeout_ms = 750;
+  double goal_admission_wait_s = 5.0;
+  bool goal_retryable=false, admission_paused=false;
+  Clock::time_point task_callback_received{};
+  double task_source_age_ms=0, task_max_callback_gap_ms=0;
+  uint64_t task_rx_count=0, task_rejected_count=0;
+  std::atomic<uint64_t> task_arrivals{0};
+  hb_robot_interfaces::msg::SchedulingDiagnostics task_timing;
   recovery::State state;
   recovery::State requested_plan_state;
   hb_robot_interfaces::msg::ProfileEstimate estimate;
@@ -132,7 +158,7 @@ struct Context {
     std::lock_guard<std::mutex> lock(mutex);
     auto result = state;
 
-    if (Clock::now() - received > std::chrono::milliseconds(max_age_ms_)) {
+    if (Clock::now() - received > std::chrono::milliseconds(task_state_timeout_ms)) {
       result.supervision_valid = false;
       result.imu_stable = false;
       // A transport gap revokes authorization, not the cached geometry.
@@ -145,7 +171,7 @@ struct Context {
     std::lock_guard<std::mutex> lock(mutex);
 
     if (!supervision_received_any ||
-        Clock::now() - supervision_received > std::chrono::milliseconds(max_age_ms_))
+        Clock::now() - supervision_received > std::chrono::milliseconds(platform_timeout_ms))
       return false;
 
     hb_robot::supervision::Evidence e;
@@ -161,7 +187,7 @@ struct Context {
     std::lock_guard<std::mutex> lock(mutex);
 
     if (!supervision_received_any ||
-        Clock::now() - supervision_received > std::chrono::milliseconds(max_age_ms_))
+        Clock::now() - supervision_received > std::chrono::milliseconds(platform_timeout_ms))
       return "Platform supervision heartbeat stale";
 
     return supervision.reason;
@@ -170,6 +196,42 @@ struct Context {
   bool authorized(const recovery::State& s) {
     return platformStable() &&
            recovery::geometryPermitted(s);
+  }
+
+  bool rejectGoal(const std::string& action,const std::string& predicate,bool retryable=false) {
+    goal_retryable=retryable;
+    last_error=action+": predicate="+predicate;
+    return false;
+  }
+
+  bool admitGoal(const std::string& action) {
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto now=Clock::now();
+    const auto age=[&](Clock::time_point t){return t==Clock::time_point{} ? -1.0 :
+        std::chrono::duration<double,std::milli>(now-t).count();};
+    const double task_age=age(received), platform_age=age(supervision_received);
+    std::string failure;
+    const auto add=[&](const char* reason){if(!failure.empty()) failure+=",";failure+=reason;};
+    // Explicit invalid geometry/faults are not converted into a heartbeat retry.
+    if(!state.scene_valid) add("scene_valid");
+    if(!state.workpiece_pose_valid) add("pose_valid");
+    if(state.motion_fault_active) add("no_motion_fault");
+    if(state.process_fault_active) add("no_process_fault");
+    if(supervision_received_any && supervision.hard_motion_detected) add("no_hard_motion");
+    const bool terminal=!failure.empty() && received!=Clock::time_point{};
+    if(task_age<0 || task_age>task_state_timeout_ms) add("task_fresh");
+    if(!supervision_received_any || platform_age<0 || platform_age>platform_timeout_ms) add("platform_fresh");
+    if(!state.supervision_valid || !state.imu_stable) add("task_authorized");
+    if(!supervision.supervision_valid || !supervision.imu_stable || supervision.state!=Supervision::STABLE)
+      add("platform_stable");
+    if(failure.empty()) return true;
+    std::ostringstream detail;
+    detail<<failure<<" task_age_ms="<<task_age<<" task_limit_ms="<<task_state_timeout_ms
+      <<" callback_age_ms="<<age(task_callback_received)<<" source_age_at_rx_ms="<<task_source_age_ms
+      <<" max_callback_gap_ms="<<task_max_callback_gap_ms<<" rx="<<task_rx_count<<" rejected="<<task_rejected_count
+      <<" platform_age_ms="<<platform_age<<" platform_limit_ms="<<platform_timeout_ms
+      <<" platform_state="<<unsigned(supervision.state);
+    return rejectGoal(action,detail.str(),!terminal);
   }
 
   
@@ -244,6 +306,8 @@ class ActionNode : public BT::StatefulActionNode {
       started_ = Clock::now();
       context_->last_action = registrationName();
       context_->last_error.clear();
+      context_->goal_retryable=false;
+      context_->admission_paused=false;
       return BT::NodeStatus::RUNNING;
     }
 
@@ -280,13 +344,23 @@ class ActionNode : public BT::StatefulActionNode {
 
         typename Action::Goal goal;
 
+        context_->goal_retryable=false;
+        context_->last_error.clear();
         if (!build_(goal)){
-          context_->last_error = registrationName() + ": goal preconditions not satisfied";
+          if(context_->last_error.empty()) context_->last_error = registrationName() + ": goal preconditions not satisfied";
+          if(context_->goal_retryable && elapsed<std::chrono::duration<double>(context_->goal_admission_wait_s)) {
+            if(last_admission_log_==Clock::time_point{} || Clock::now()-last_admission_log_>=1s) {
+              RCLCPP_WARN(rclcpp::get_logger("bt_executor"),"[GOAL ADMISSION WAIT] %s; no goal dispatched",
+                  context_->last_error.c_str());last_admission_log_=Clock::now();
+            }
+            return BT::NodeStatus::RUNNING;
+          }
+          context_->admission_paused=context_->goal_retryable;
 
           RCLCPP_ERROR(
           rclcpp::get_logger("bt_executor"),
-          "Action '%s': goal construction rejected",
-          registrationName().c_str());
+          "Action '%s': goal construction rejected: %s",
+          registrationName().c_str(),context_->last_error.c_str());
           return BT::NodeStatus::FAILURE;
           }
 
@@ -448,6 +522,7 @@ class ActionNode : public BT::StatefulActionNode {
     bool cancellation_registered_ = false;
     bool result_handled_ = false;
     Clock::time_point started_{};
+    Clock::time_point last_admission_log_{};
   };
 
 class WaitForStablePlatform : public BT::StatefulActionNode {
@@ -971,6 +1046,11 @@ int main(int argc, char** argv) {
       std::make_shared<rclcpp::Node>("hb_bt_executor");
 
   auto context = std::make_shared<Context>();
+  context->task_state_timeout_ms=node->declare_parameter<int>("task_state_timeout_ms",1500);
+  context->goal_admission_wait_s=node->declare_parameter<double>("goal_admission_wait_s",5.0);
+  if(context->task_state_timeout_ms<=0 || !std::isfinite(context->goal_admission_wait_s) ||
+      context->goal_admission_wait_s<=0 || context->goal_admission_wait_s>8.0)
+    throw std::invalid_argument("Invalid TaskState timeout or goal admission wait (0,8] seconds");
   context->relocalize_cut=node->declare_parameter<bool>("relocalize_cut",false);
   context->planning_action_timeout_s = node->declare_parameter<double>(
       "planning_action_timeout_s", 600.0);
@@ -986,6 +1066,17 @@ int main(int argc, char** argv) {
           "cut_" +
               std::to_string(node->now().nanoseconds()));
 
+  const auto inspect_max_views=node->declare_parameter<int64_t>("inspect_profile_max_views",3);
+  const auto inspect_samples=node->declare_parameter<int64_t>("inspect_profile_samples_per_view",3);
+  const auto inspect_range=node->declare_parameter<double>("inspect_profile_depth_range",0.75);
+  const auto inspect_standoff=node->declare_parameter<double>("inspect_profile_camera_standoff",0.4);
+  if (!validProfileInspectionSettings(inspect_max_views,inspect_samples,inspect_range,inspect_standoff)) {
+    RCLCPP_FATAL(node->get_logger(),"InspectProfile settings: counts must be positive uint32 values; depth_range and camera_standoff must be finite and positive");
+    rclcpp::shutdown();return 1;
+  }
+  RCLCPP_INFO(node->get_logger(),"[INSPECTION GOAL] max_views=%lld samples_per_view=%lld depth_range=%.3f camera_standoff=%.3f",
+      static_cast<long long>(inspect_max_views),static_cast<long long>(inspect_samples),inspect_range,inspect_standoff);
+
   const double standoff =
       node->declare_parameter("standoff", 0.01);
   const double pos_tol =
@@ -999,14 +1090,40 @@ int main(int argc, char** argv) {
           "/task_state",
           rclcpp::QoS(1).transient_local(),
           [context, node](recovery::State::ConstSharedPtr m) {
+            const auto entry=Clock::now();
             std::lock_guard<std::mutex> lock(
                 context->mutex);
+            const auto callback=Clock::now();
+            auto& timing=context->task_timing;
+            timing.state_lock_wait_ms=std::chrono::duration<double,std::milli>(callback-entry).count();
+            timing.max_state_lock_wait_ms=std::max(timing.max_state_lock_wait_ms,timing.state_lock_wait_ms);
+            if(context->task_callback_received!=Clock::time_point{})
+              timing.callback_gap_ms=std::chrono::duration<double,std::milli>(entry-context->task_callback_received).count();
+            if(context->task_callback_received!=Clock::time_point{})
+              context->task_max_callback_gap_ms=std::max(context->task_max_callback_gap_ms,
+                  std::chrono::duration<double,std::milli>(callback-context->task_callback_received).count());
+            context->task_callback_received=entry;++context->task_rx_count;
+            if(m->header.stamp.sec<0 || m->header.stamp.nanosec>=1000000000u) {++context->task_rejected_count;return;}
             const double age = (node->now() - rclcpp::Time(m->header.stamp)).seconds();
-            if (age < -0.005 || age > 5.0) return;
+            context->task_source_age_ms=age*1000;
+            if (age < -0.005 || age > 5.0) {++context->task_rejected_count;return;}
             context->state = *m;
             context->received = Clock::now() - std::chrono::duration_cast<Clock::duration>(
                 std::chrono::duration<double>(std::max(0.0, age)));
+            timing.callback_duration_ms=std::chrono::duration<double,std::milli>(Clock::now()-entry).count();
+            timing.max_callback_duration_ms=std::max(timing.max_callback_duration_ms,timing.callback_duration_ms);
           });
+  state_sub->set_on_new_message_callback([context](size_t n){context->task_arrivals.fetch_add(n,std::memory_order_relaxed);});
+  auto task_timing_pub=node->create_publisher<hb_robot_interfaces::msg::SchedulingDiagnostics>(
+      "/bt_executor/task_state_timing",rclcpp::QoS(1).best_effort());
+  auto task_timing_timer=node->create_wall_timer(1s,[context,node,task_timing_pub] {
+    hb_robot_interfaces::msg::SchedulingDiagnostics sample;
+    {std::lock_guard<std::mutex> lock(context->mutex);
+      sample=context->task_timing;sample.callbacks=context->task_rx_count;sample.rejected=context->task_rejected_count;
+      sample.max_callback_gap_ms=context->task_max_callback_gap_ms;sample.source_age_at_entry_ms=context->task_source_age_ms;}
+    sample.header.stamp=node->now();sample.role="bt_task_state_consumer";
+    sample.middleware_arrivals=context->task_arrivals.load(std::memory_order_relaxed);task_timing_pub->publish(sample);
+  });
 
   auto supervision_sub =
       node->create_subscription<Supervision>(
@@ -1175,7 +1292,7 @@ int main(int argc, char** argv) {
   condition("ReferenceExists", [=] {
     std::lock_guard<std::mutex> lock(context->mutex);
 
-    return Clock::now() - context->received <= std::chrono::milliseconds(context->max_age_ms_) &&
+    return Clock::now() - context->received <= std::chrono::milliseconds(context->task_state_timeout_ms) &&
            context->state.scene_valid &&
            !context->estimate.profile_name.empty() &&
            context->state.scene_id ==
@@ -1294,15 +1411,15 @@ int main(int argc, char** argv) {
   registerAction<Inspect>(
       factory, "InspectProfile", node,
       "inspect_profile",
-      [](auto& goal) {
-        goal.max_views = 3;
-        goal.samples_per_view = 3;
-        goal.depth_range = 0.75;
-        goal.camera_standoff = 0.4;
+      [=](auto& goal) {
+        goal.max_views = static_cast<uint32_t>(inspect_max_views);
+        goal.samples_per_view = static_cast<uint32_t>(inspect_samples);
+        goal.depth_range = inspect_range;
+        goal.camera_standoff = inspect_standoff;
         return true;
       },
       [=](const auto& result) {
-        if (!result.success)
+        if (!usableProfileInspectionResult(result))
           return false;
 
         context->inspection_reference_id =
@@ -1311,10 +1428,8 @@ int main(int argc, char** argv) {
                     result.profile_pose.header.stamp)
                     .nanoseconds());
 
-        return std::isfinite(result.rms_error) &&
-               result.rms_error < 0.01 &&
-               result.inlier_fraction > 0.3 &&
-               result.coverage > 0.2;
+        RCLCPP_INFO(node->get_logger(),"InspectProfile result: %s",result.message.c_str());
+        return true;
       }, context);
 
   registerAction<Revalidate>(
@@ -2142,7 +2257,7 @@ int main(int argc, char** argv) {
           } catch (const std::exception& error) { reason=error.what(); }
         } else reason="Deferral denied: requires NEEDS_INSPECTION, confirmed containment, recovered feature and matching live geometry";
       } else if (requested == 1) {
-        if (outcome == "PAUSED" && contained && checkpointed && !context->execution_uncertain &&
+        if (outcome == "PAUSED" && contained && checkpointed && (!context->execution_uncertain || context->admission_paused) &&
             !context->batch_interrupted && !cancel_requested) {
           const auto current = context->snapshot();
           const bool obtaining_geometry = context->plan_id.empty() &&
@@ -2267,6 +2382,7 @@ int main(int argc, char** argv) {
           if(contained) (void)markPendingLocalMotionInterrupted(context);
           outcome = !contained ? "FAULT_UNCONTAINED" : cancel_requested ? "CANCELED_SAFE" :
               knownInterruptedFeature(context) ? "RECOVERY_REQUIRED" :
+              context->admission_paused ? "PAUSED" :
               (context->execution_uncertain || context->batch_interrupted || inspection_pending()) ?
                   "NEEDS_INSPECTION" : "PAUSED";
         } else if (Clock::now() - containment_started > 15s) {

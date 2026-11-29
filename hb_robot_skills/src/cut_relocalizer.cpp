@@ -1,5 +1,6 @@
 #include "hb_robot_skills/cut_relocalizer.hpp"
 #include "hb_robot_skills/local_cut_registration.hpp"
+#include "hb_robot_skills/motion/trajectory_splice.hpp"
 #include "hb_robot_skills/local_cut_capture.hpp"
 #include "hb_robot_skills/kerf_observation.hpp"
 #include "hb_robot_skills/motion/cut_inspection.hpp"
@@ -39,6 +40,9 @@ hb_perception::PointCloud::Ptr voxel(const hb_perception::PointCloud::Ptr& input
   filter.setInputCloud(input);filter.setLeafSize(0.002f,0.002f,0.002f);filter.filter(*output);
   return output;
 }
+CutRelocalizer::Plan joinStationPlans(const CutRelocalizer::Plan& a,const CutRelocalizer::Plan& b) {
+  auto out=a;out.trajectory_=motion::spliceStoppedTrajectories(a.trajectory_,b.trajectory_);return out;
+}
 } // namespace
 
 CutRelocalizer::CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group,
@@ -59,7 +63,12 @@ CutRelocalizer::CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group
   max_rotation_=positive("max_rotation_rad",0.08);
   max_rms_=positive("max_rms_m",0.004);
   correspondence_=positive("correspondence_distance_m",0.02);
-  capture_timeout_=positive("capture_timeout_s",15.0);
+  // Zero follows InspectProfile: integrate the requested number of frames,
+  // retrying sparse camera delivery until cancellation. A positive value is an
+  // explicit opt-in to the old bounded/partial-batch acquisition policy.
+  capture_timeout_=parameter<double>(node_,"relocalization.capture_timeout_s",0.0);
+  if(!std::isfinite(capture_timeout_) || capture_timeout_<0)
+    throw std::invalid_argument("capture_timeout_s must be finite and nonnegative");
   transit_budget_s_=positive("transit_planning_timeout_s",20.0);
   transit_planner_=std::make_unique<PrivateScenePlanner>(node_);
   capture_frames_=parameter<int>(node_,"relocalization.capture_frames",8);
@@ -78,12 +87,16 @@ CutRelocalizer::CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group
   status_pub_=node_->create_publisher<std_msgs::msg::String>("/cut_profile/relocalization/status",preview_qos);
   use_attitude_=parameter<bool>(node_,"relocalization.use_attitude_prior",true);
   require_attitude_=parameter<bool>(node_,"relocalization.require_attitude_prior",false);
+  depth_only_=parameter<bool>(node_,"relocalization.depth_only",true);
+  RCLCPP_INFO(node_->get_logger(),"[RELOCALIZE MODE] depth_only=%d rotation=%s attitude_prior=%s",
+      depth_only_,depth_only_?"locked":"ICP",depth_only_?"disabled in depth-only mode":(use_attitude_?"enabled":"disabled"));
   tf_=std::make_unique<tf2_ros::Buffer>(node_->get_clock());
   listener_=std::make_unique<tf2_ros::TransformListener>(*tf_);
   rgbd_=std::make_unique<hb_perception::CroppedRGBDAcquisition>(node_.get(),tf_.get(),frame_,
       hb_perception::CroppedRGBDAcquisition::Mode::CaptureWindow,
       parameter<std::string>(node_,"relocalization.rgbd_topic","/k4a/rgbd"));
-  stability_=std::make_unique<PlatformSupervisionClient>(*node_);
+  platform_receiver_=std::make_unique<IsolatedCallbackNode>(*node_,"_relocalization_platform");
+  platform_monitor_=std::make_unique<StationaryPlatformMonitor>(platform_receiver_->node());
   attitude_sub_=node_->create_subscription<geometry_msgs::msg::QuaternionStamped>(
       parameter<std::string>(node_,"relocalization.attitude_topic","/awp_attitude/imu_1/orientation"),
       rclcpp::SensorDataQoS().keep_last(1),[this](geometry_msgs::msg::QuaternionStamped::ConstSharedPtr msg) {
@@ -94,6 +107,44 @@ CutRelocalizer::CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group
         if(!std::isfinite(n) || std::abs(n-1)>1e-3) return;
         std::lock_guard<std::mutex> lock(attitude_mutex_);attitude_=*msg;
       });
+  platform_receiver_->start();
+  RCLCPP_INFO(node_->get_logger(),"[RELOCALIZE PLATFORM] isolated receiver=%s receive_limit_ms=750; stationary gaps retry acquisition; motion watchdogs unchanged",
+      platform_receiver_->node().get_fully_qualified_name());
+}
+
+CutRelocalizer::~CutRelocalizer() {
+  // Stop callbacks before their monitor and mutex are destroyed.
+  if(platform_receiver_) platform_receiver_->stop();
+}
+
+CutRelocalizer::MeasurementToken CutRelocalizer::stationarySession() const {
+  return platform_monitor_->snapshot().token;
+}
+
+void CutRelocalizer::checkStationarySupervision(const MeasurementToken& token,const char* stage) const {
+  StationaryPlatformHistory::check(token,platform_monitor_->snapshot(),stage);
+}
+
+void CutRelocalizer::awaitStationarySupervision(MeasurementToken& token,const std::function<bool()>& canceled) {
+  bool waiting=false;
+  while(rclcpp::ok()) {
+    check(canceled);
+    const auto state=platform_monitor_->snapshot();
+    // Never let a later STABLE report erase observed movement from this session.
+    if(state.token.motion!=token.motion || StationaryPlatformHistory::reportedMotion(state.message))
+      StationaryPlatformHistory::check(token,state,"stationary_wait");
+    if(state.stable) {
+      token.continuity=state.token.continuity;
+      if(waiting) RCLCPP_INFO(node_->get_logger(),"[RELOCALIZE PLATFORM RESUMED] %s; acquiring a new frame batch",state.detail().c_str());
+      return;
+    }
+    if(!waiting) publishStatus("WAITING_FOR_PLATFORM accepted=0 "+state.detail());
+    waiting=true;
+    RCLCPP_WARN_THROTTLE(node_->get_logger(),*node_->get_clock(),5000,
+        "[RELOCALIZE PLATFORM WAIT] %s; robot stationary, cancellation remains available",state.detail().c_str());
+    platform_monitor_->waitForUpdate();
+  }
+  check(canceled);
 }
 
 void CutRelocalizer::publishStatus(const std::string& text) {
@@ -217,12 +268,31 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
     const hb_robot::recovery::State& baseline,const std::string& cut_id,const std::string& plan_id,
     const planning_scene::PlanningSceneConstPtr& scene,const std::function<bool()>& canceled) {
   check(canceled);
-  auto calibration=rgbd_->acquireAfter(node_->now(),3s);
-  if(!calibration || !calibration->rgb_camera_info) throw std::runtime_error("No RGB-D calibration for local station planning");
+  // Planning consumes intrinsics, not a new surface measurement. The persistent
+  // receiver already validates the CameraInfo in latest(). Reuse it across
+  // features/sweeps; a missed next frame cannot invalidate a solved cut.
+  auto calibration=rgbd_->latest();
+  const bool retained=calibration && calibration->rgb_camera_info;
+  const rclcpp::Time any_valid_stamp(0,0,node_->get_clock()->get_clock_type());
+  while(!calibration || !calibration->rgb_camera_info) {
+    check(canceled);
+    const auto rx=rgbd_->diagnostics();
+    RCLCPP_INFO_THROTTLE(node_->get_logger(),*node_->get_clock(),5000,
+        "[CUT STATION WAIT] feature=%s waiting_for=first_valid_camera_calibration policy=retry_until_received_or_canceled received=%zu resolved=%zu invalid=%zu matched_publishers=%zu",
+        cut.name.c_str(),rx.received,rx.resolved,rx.invalid,rx.matched_publishers);
+    calibration=rgbd_->acquireAfter(any_valid_stamp,500ms);
+  }
+  check(canceled);
   const auto& info=*calibration->rgb_camera_info;
   const auto optical=info.header.frame_id;
+  // This is the fixed camera-link/optical-frame extrinsic, NOT world-to-camera.
+  // Do not require historical TF at an arbitrarily old calibration timestamp.
   const Eigen::Isometry3d link_from_optical=tf2::transformToEigen(tf_->lookupTransform(camera_,optical,
-      calibration->stamp,rclcpp::Duration::from_seconds(1.0)));
+      any_valid_stamp,rclcpp::Duration::from_seconds(1.0)));
+  RCLCPP_INFO(node_->get_logger(),
+      "[CUT STATION CALIBRATION] feature=%s source=%s frame=%s size=%ux%u fx=%.3f fy=%.3f observation_age_ms=%.1f freshness_required=0 purpose=planning_intrinsics",
+      cut.name.c_str(),retained?"retained_valid_observation":"first_valid_observation",optical.c_str(),
+      info.width,info.height,info.k[0],info.k[4],(node_->now()-calibration->stamp).seconds()*1000.0);
   const auto entry=first(cut.process.approach), exit=last(cut.process.retract), home=first(cut.transit_in);
   const auto* jmg=home.getJointModelGroup(group_name_);
   const auto& names=jmg->getDefaultStateNames();
@@ -236,62 +306,201 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
       [&](const auto& f){return f.name!=cut.name;}),feature.cut_features.end());
   Eigen::Isometry3d world_from_cut;tf2::fromMsg(estimate.pose,world_from_cut);
   const auto stations=motion::inspectionStations(feature,world_from_cut,0.025,standoff_,
-      (home.getGlobalLinkTransform(camera_)*link_from_optical).linear(),true);
+      (entry.getGlobalLinkTransform(camera_)*link_from_optical).linear(),true);
   if(stations.size()!=1) throw std::runtime_error("Expected exactly one feature inspection station");
+  const Eigen::Vector3d target=stations.front().target;
+  const auto& material=feature.cut_features.front();
+  const Eigen::Vector3d outward=world_from_cut.linear()*
+      Eigen::Vector3d(material.outward_normal.x(),material.outward_normal.y(),0).normalized();
+  const auto position_tolerance=parameter<double>(node_,"relocalization.station_position_tolerance_m",0.05);
+  const auto view_tilt=parameter<double>(node_,"relocalization.station_view_tilt_rad",0.35);
+  const auto sample_count=parameter<int>(node_,"relocalization.station_samples",16);
+  const auto ik_timeout=parameter<double>(node_,"relocalization.station_ik_timeout_s",0.05);
+  if(!std::isfinite(position_tolerance) || position_tolerance<0 || position_tolerance>0.15 ||
+      !std::isfinite(view_tilt) || view_tilt<0 || view_tilt>0.52 || sample_count<1 || sample_count>64 ||
+      !std::isfinite(ik_timeout) || ik_timeout<0.001 || ik_timeout>0.2)
+    throw std::runtime_error("Invalid bounded station sampling settings");
   motion::ExplorationRequest request;
-  request.pos_tol=0.025;request.roll_tol=1.57;request.num_candidates=32;request.ik_timeout=0.05;
+  request.pos_tol=position_tolerance;request.roll_tol=1.57;
+  request.num_candidates=sample_count;request.ik_timeout=ik_timeout;
   request.joint_delta=station_radius_;request.link_from_view=link_from_optical;
   request.roll_axis=Eigen::Vector3d::UnitZ();
   motion::ExplorationPlanner explorer(group_.getRobotModel(),group_name_,camera_);
-  const auto sampled=explorer.sampleViews({entry,exit},stations.front().camera_poses.front(),request,scene,6,
-      [&](const Eigen::Isometry3d& pose) {
-        const Eigen::Vector3d p=pose.inverse()*stations.front().target;
-        if(p.z()<=0.05) return false;
-        const double u=info.k[0]*p.x()/p.z()+info.k[2],v=info.k[4]*p.y()/p.z()+info.k[5];
-        return u>=4 && v>=4 && u+4<info.width && v+4<info.height;
-      },canceled);
-  for(const auto& view:sampled.views) {
+  const auto viewFailure=[&](const Eigen::Isometry3d& pose) -> std::string {
+    const Eigen::Vector3d p=pose.inverse()*target;
+    if(!p.allFinite() || p.z()<=0.05) return "target_behind_camera_or_too_close";
+    if(p.norm()>1.2) return "target_outside_depth_range";
+    if((pose.translation()-target).dot(outward)<=0.005) return "camera_behind_selected_surface";
+    const double u=info.k[0]*p.x()/p.z()+info.k[2],v=info.k[4]*p.y()/p.z()+info.k[5];
+    if(u<4 || v<4 || u+4>=info.width || v+4>=info.height) return "target_outside_image";
+    return {};
+  };
+  const auto visible=[&](const Eigen::Isometry3d& pose){return viewFailure(pose).empty();};
+  size_t attempts=0,ik_failed=0,collision_rejected=0,view_rejected=0,near_rejected=0;
+  size_t route_rejected=0,checked=0,duplicates=0;
+  std::string last_failure="no_visible_collision_free_IK_inside_joint_bounds";
+  std::vector<State> tried;
+  const auto tryStation=[&](const State& state,const std::string& origin) -> std::optional<StationPlan> {
     check(canceled);
-    if(jointMax(view.robot_state,entry,jmg)>station_radius_ || jointMax(view.robot_state,exit,jmg)>station_radius_) continue;
+    if(std::any_of(tried.begin(),tried.end(),[&](const auto& old){return jointMax(old,state,jmg)<1e-4;})) {
+      ++duplicates;return {};
+    }
+    tried.push_back(state);++checked;
+    const auto optical_pose=state.getGlobalLinkTransform(camera_)*link_from_optical;
+    const Eigen::Vector3d p=optical_pose.inverse()*target;
+    const double entry_dq=jointMax(state,entry,jmg),exit_dq=jointMax(state,exit,jmg);
+    std::string failed;
+    if(!state.satisfiesBounds(jmg)) {failed="joint_limits";++near_rejected;}
+    else if(entry_dq>station_radius_ || exit_dq>station_radius_) {failed="cut_joint_envelope";++near_rejected;}
+    else if(scene->isStateColliding(state,group_name_)) {failed="collision";++collision_rejected;}
+    else if(!(failed=viewFailure(optical_pose)).empty()) ++view_rejected;
+    RCLCPP_INFO(node_->get_logger(),
+        "[CUT STATION CANDIDATE] feature=%s origin=%s candidate=%zu entry_dq=%.3f exit_dq=%.3f radius=%.3f target_in_camera=[%.3f %.3f %.3f] result=%s",
+        cut.name.c_str(),origin.c_str(),checked,entry_dq,exit_dq,station_radius_,p.x(),p.y(),p.z(),
+        failed.empty()?"checking_connectors":failed.c_str());
+    if(!failed.empty()) {last_failure="origin="+origin+" predicate="+failed;return {};}
+    std::string stage="station_to_entry";
     try {
       StationPlan result;
-      result.to_station=transit(home,view.robot_state,scene,canceled);
-      result.station_to_entry=transit(view.robot_state,entry,scene,canceled);
-      result.exit_to_station=transit(exit,view.robot_state,scene,canceled);
-      const auto to_home=transit(view.robot_state,home,scene,canceled);
+      result.station_to_entry=transit(state,entry,scene,canceled);
+      stage="exit_to_station";
+      result.exit_to_station=transit(exit,state,scene,canceled);
+      stage="entry_to_station";
+      const auto entry_to_station=transit(entry,state,scene,canceled);
+      stage="station_to_exit";
+      const auto station_to_exit=transit(state,exit,scene,canceled);
+      stage="reuse_nominal_home_routes";
+      if(!cut.transit_out) throw std::runtime_error("Nominal return-home path missing");
+      result.to_station=joinStationPlans(cut.transit_in,entry_to_station);
+      const auto to_home=joinStationPlans(station_to_exit,*cut.transit_out);
+      if(!scene->isPathValid(result.to_station.start_state_,result.to_station.trajectory_,group_name_) ||
+          !scene->isPathValid(to_home.start_state_,to_home.trajectory_,group_name_))
+        throw std::runtime_error("Reused home route is invalid in station scene");
       auto& c=result.context;
       c.header.frame_id=frame_;c.header.stamp=node_->now();c.source_plan_id=plan_id;
       c.context_id=plan_id+"/station";c.cut_id=cut_id;c.feature_id=cut.name;c.baseline=baseline;
       c.estimate=estimate;c.camera_link=camera_;c.optical_frame=optical;c.correction.rotation.w=1;
-      c.station.name=jmg->getVariableNames();view.robot_state.copyJointGroupPositions(jmg,c.station.position);
-      c.optical_pose=tf2::toMsg(view.robot_state.getGlobalLinkTransform(camera_)*link_from_optical);
+      c.station.name=jmg->getVariableNames();state.copyJointGroupPositions(jmg,c.station.position);
+      c.optical_pose=tf2::toMsg(optical_pose);
       c.home_start=to_home.start_state_;c.home_trajectory=to_home.trajectory_;
       {
         std::lock_guard<std::mutex> lock(attitude_mutex_);
         if(attitude_reference_id_==baseline.scene_id) result.baseline_attitude=reference_attitude_;
       }
-      RCLCPP_INFO(node_->get_logger(),"[CUT STATION] feature=%s context=%s entry_dq=%.3f exit_dq=%.3f attitude_baseline=%d",
-          cut.name.c_str(),c.context_id.c_str(),jointMax(view.robot_state,entry,jmg),jointMax(view.robot_state,exit,jmg),bool(result.baseline_attitude));
+      RCLCPP_INFO(node_->get_logger(),
+          "[CUT STATION] feature=%s context=%s origin=%s entry_dq=%.3f exit_dq=%.3f checked=%zu IK=%zu ik_failed=%zu route_rejected=%zu attitude_baseline=%d",
+          cut.name.c_str(),c.context_id.c_str(),origin.c_str(),entry_dq,exit_dq,checked,attempts,ik_failed,
+          route_rejected,bool(result.baseline_attitude));
       return result;
-    } catch(const std::exception& error) { check(canceled);RCLCPP_WARN(node_->get_logger(),"[CUT STATION] candidate rejected: %s",error.what()); }
+    } catch(const std::exception& error) {
+      check(canceled);++route_rejected;last_failure="origin="+origin+" stage="+stage+" "+error.what();
+      RCLCPP_WARN(node_->get_logger(),"[CUT STATION ROUTE] feature=%s rejected: %s",cut.name.c_str(),last_failure.c_str());
+      return {};
+    }
+  };
+  // First try the existing cut branch directly, including its midpoint. No IK
+  // is needed if the camera already has a usable feature view at those joints.
+  std::vector<double> entry_q,exit_q;
+  entry.copyJointGroupPositions(jmg,entry_q);exit.copyJointGroupPositions(jmg,exit_q);
+  const auto direct=cutStationJointSamples(entry_q,exit_q);
+  auto middle=entry;middle.setJointGroupPositions(jmg,direct.front().positions);middle.update();
+  for(const auto& candidate:direct) {
+    auto state=entry;state.setJointGroupPositions(jmg,candidate.positions);state.update();
+    if(auto result=tryStation(state,"cut_"+candidate.name)) return *result;
   }
-  throw std::runtime_error("No nearby inspection station with checked home/cut connections");
+  const Eigen::Isometry3d middle_optical=middle.getGlobalLinkTransform(camera_)*link_from_optical;
+  std::vector<std::pair<std::string,Eigen::Isometry3d>> nominal;
+  const auto add=[&](const std::string& name,const Eigen::Isometry3d& pose) {
+    if(std::none_of(nominal.begin(),nominal.end(),[&](const auto& old){return old.second.matrix().isApprox(pose.matrix(),1e-6);}))
+      nominal.emplace_back(name,pose);
+  };
+  if((middle_optical.translation()-target).norm()>0.05)
+    add("aim_from_midpoint",cutStationLookAt(middle_optical.translation(),target,middle_optical.linear()));
+  for(const auto& seed:std::vector<std::pair<const char*,const State*>>{
+      {"normal_approach",&entry},{"normal_retract",&exit},{"normal_home_roll",&home}}) {
+    const auto oriented=motion::inspectionStations(feature,world_from_cut,0.025,standoff_,
+        (seed.second->getGlobalLinkTransform(camera_)*link_from_optical).linear(),true);
+    add(seed.first,oriented.front().camera_poses.front());
+  }
+  const Eigen::Vector2d tangent2=(material.end-material.start).cast<double>().normalized();
+  const Eigen::Vector3d tangent=world_from_cut.linear()*Eigen::Vector3d(tangent2.x(),tangent2.y(),0);
+  // Bounded oblique views change pitch/yaw as well as roll, while continuing to
+  // aim optical +Z at the same feature center. Joint proximity is never relaxed.
+  for(const auto& axis:std::vector<std::pair<const char*,Eigen::Vector3d>>{
+      {"tangent",tangent},{"axial",world_from_cut.linear().col(2)}})
+    for(const double sign:{-1.0,1.0}) {
+      const Eigen::Vector3d position=target+standoff_*(Eigen::AngleAxisd(sign*view_tilt,axis.second)*outward);
+      add(std::string("oblique_")+axis.first+(sign<0?"_minus":"_plus"),
+          cutStationLookAt(position,target,middle_optical.linear()));
+    }
+  const std::vector<State> seeds{middle,entry,exit};
+  for(const auto& branch:nominal) {
+    check(canceled);
+    const auto began=std::chrono::steady_clock::now();
+    // Do not fill a six-solution quota before applying the TWO cut-endpoint
+    // joint envelopes. Retain this finite sample set, then filter/sort it here.
+    const auto sampled=explorer.sampleViews(seeds,branch.second,request,scene,
+        seeds.size()*(request.num_candidates+1),visible,canceled);
+    if(sampled.stopped) check(canceled);
+    attempts+=sampled.ik_attempts;ik_failed+=sampled.ik_failed;
+    collision_rejected+=sampled.collision_rejected;view_rejected+=sampled.view_rejected;
+    const Eigen::Quaterniond q(branch.second.linear());
+    RCLCPP_INFO(node_->get_logger(),
+        "[CUT STATION IK] feature=%s branch=%s candidates=%zu seeds=%zu IK=%zu failed=%zu collision=%zu visibility=%zu solutions=%zu duplicates=%zu pos_tol=%.3f roll_tol=%.3f joint_radius=%.3f ik_timeout_s=%.3f elapsed_ms=%.1f camera_xyz=[%.3f %.3f %.3f] q_xyzw=[%.4f %.4f %.4f %.4f]",
+        cut.name.c_str(),branch.first.c_str(),sampled.candidates,seeds.size(),sampled.ik_attempts,sampled.ik_failed,
+        sampled.collision_rejected,sampled.view_rejected,sampled.views.size(),sampled.duplicates,
+        request.pos_tol,request.roll_tol,station_radius_,request.ik_timeout,
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count(),
+        branch.second.translation().x(),branch.second.translation().y(),branch.second.translation().z(),q.x(),q.y(),q.z(),q.w());
+    auto views=sampled.views;
+    std::sort(views.begin(),views.end(),[&](const auto& a,const auto& b) {
+      return jointMax(a.robot_state,entry,jmg)+jointMax(a.robot_state,exit,jmg)<
+             jointMax(b.robot_state,entry,jmg)+jointMax(b.robot_state,exit,jmg);
+    });
+    for(const auto& view:views) if(auto result=tryStation(view.robot_state,branch.first)) return *result;
+  }
+  // Distinguish a tight seed-consistency failure from a generally unreachable
+  // nominal view. This finite probe widens only the solver search; acceptance
+  // still enforces the original radius relative to BOTH cut endpoints.
+  auto probe=request;probe.num_candidates=0;probe.joint_delta=3.141592653589793;
+  probe.ik_timeout=std::max(0.1,request.ik_timeout);
+  const auto probed=explorer.sampleViews(seeds,stations.front().camera_poses.front(),probe,scene,
+      seeds.size(),visible,canceled);
+  attempts+=probed.ik_attempts;ik_failed+=probed.ik_failed;
+  collision_rejected+=probed.collision_rejected;view_rejected+=probed.view_rejected;
+  RCLCPP_INFO(node_->get_logger(),
+      "[CUT STATION IK PROBE] feature=%s IK=%zu failed=%zu collision=%zu visibility=%zu solutions=%zu solver_seed_radius=%.3f acceptance_radius=%.3f",
+      cut.name.c_str(),probed.ik_attempts,probed.ik_failed,probed.collision_rejected,probed.view_rejected,
+      probed.views.size(),probe.joint_delta,station_radius_);
+  for(const auto& view:probed.views) if(auto result=tryStation(view.robot_state,"solver_consistency_probe")) return *result;
+  RCLCPP_ERROR(node_->get_logger(),
+      "[CUT STATION EXHAUSTED] feature=%s direct=%zu branches=%zu checked=%zu IK=%zu ik_failed=%zu collision=%zu visibility=%zu joint_bound=%zu route_rejected=%zu duplicates=%zu last=%s",
+      cut.name.c_str(),direct.size(),nominal.size(),checked,attempts,ik_failed,collision_rejected,view_rejected,
+      near_rejected,route_rejected,duplicates,last_failure.c_str());
+  throw std::runtime_error("No nearby inspection station: feature="+cut.name+" IK="+std::to_string(attempts)+
+      " ik_failed="+std::to_string(ik_failed)+" collision="+std::to_string(collision_rejected)+
+      " visibility="+std::to_string(view_rejected)+" joint_bound="+std::to_string(near_rejected)+
+      " route_rejected="+std::to_string(route_rejected)+" last="+last_failure);
 }
 
 CutLocalContext CutRelocalizer::measure(const StationPlan& station,
     const hb_robot_interfaces::msg::WorkpieceReference& reference,const hb_perception::ProfileModel& geometry,
-    const std::function<bool()>& canceled) {
+    const MeasurementToken& token,const std::function<bool()>& canceled) {
   auto context=station.context;
   const auto empty=std::make_shared<hb_perception::PointCloud>();
   for(const auto& entry:cloud_pubs_) publishCloud(entry.first,empty,node_->now());
   publishStatus("BEGIN feature="+context.feature_id+" plan="+context.source_plan_id+" accepted=0");
-  if(!stability_->waitForStable(10s,canceled)) throw std::runtime_error("Platform not settled for local measurement");
+  const auto check_measurement=[&](const char* stage) {
+    check(canceled);
+    checkStationarySupervision(token,stage);
+  };
+  check_measurement("reference_processing");
   if(reference.cloud.header.frame_id!=frame_ || reference.estimate.header.frame_id!=frame_ ||
       workpiece::referenceId(reference)!=context.baseline.scene_id)
     throw std::runtime_error("Local reference identity/frame mismatch");
   Eigen::Isometry3d correction=Eigen::Isometry3d::Identity();
   const auto current_attitude=attitude();
-  if(use_attitude_ && station.baseline_attitude && current_attitude) {
+  if(!depth_only_ && use_attitude_ && station.baseline_attitude && current_attitude) {
     const auto quaternion=[](const auto& q){return Eigen::Quaterniond(q.w,q.x,q.y,q.z);};
     const Eigen::Isometry3d planning_from_platform=tf2::transformToEigen(tf_->lookupTransform(frame_,attitude_frame_,
         tf2::TimePointZero));
@@ -303,7 +512,7 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
     correction.translation()=planning_from_platform.translation()-
         correction.linear()*planning_from_platform.translation();
     context.attitude_prior_used=true;
-  } else if(require_attitude_) throw std::runtime_error("Fresh reference/station attitude prior unavailable");
+  } else if(!depth_only_ && require_attitude_) throw std::runtime_error("Fresh reference/station attitude prior unavailable");
   // Zero translation is an INITIAL GUESS, never a known bending pivot. ICP may
   // update observable translation; unobservable directions remain explicitly reported.
   if(Eigen::AngleAxisd(correction.linear()).angle()>max_rotation_) throw std::runtime_error("Attitude change exceeds local rotation bound");
@@ -348,18 +557,28 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
   const auto before_rx=rgbd_->diagnostics();
   int frames=0,acquire_timeouts=0;size_t raw_points=0;
   double acquisition_ms=0,processing_ms=0;
-  while(frames<capture_frames_ && std::chrono::steady_clock::now()<deadline) {
-    check(canceled);
-    if(!stability_->stable()) throw std::runtime_error("Platform moved during local acquisition");
+  RCLCPP_INFO(node_->get_logger(),
+      "[CUT LOCAL ACQUIRE] feature=%s required_frames=%d completion=%s timeout_s=%.1f; fresh observations after station arrival only",
+      context.feature_id.c_str(),capture_frames_,capture_timeout_>0?"frame_count_or_explicit_timeout":"frame_count",capture_timeout_);
+  while(frames<capture_frames_ && (capture_timeout_==0 || std::chrono::steady_clock::now()<deadline)) {
+    check_measurement("acquisition");
     const auto acquisition_start=std::chrono::steady_clock::now();
     auto observation=rgbd_->acquireAfter(boundary,500ms);
     const auto processing_start=std::chrono::steady_clock::now();
     acquisition_ms+=std::chrono::duration<double,std::milli>(processing_start-acquisition_start).count();
-    if(!observation) {++acquire_timeouts;continue;}
+    if(!observation) {
+      ++acquire_timeouts;
+      RCLCPP_INFO_THROTTLE(node_->get_logger(),*node_->get_clock(),5000,
+          "[CUT LOCAL WAIT] feature=%s frames=%d/%d acquisition_timeouts=%d; retrying camera delivery",
+          context.feature_id.c_str(),frames,capture_frames_,acquire_timeouts);
+      continue;
+    }
     boundary=observation->stamp;
     if(!observation->rgb_camera_info || observation->rgb_camera_info->header.frame_id!=context.optical_frame ||
         observation->camera_pose.header.frame_id!=frame_) throw std::runtime_error("Local camera frame changed");
+    check_measurement("depth_conversion");
     const auto raw=kerfObservationCloud(*observation,1.2);
+    check_measurement("depth_conversion_complete");
     raw_points+=raw->size();
     const Eigen::Isometry3d camera=tf2::transformToEigen(observation->camera_pose);
     Eigen::Isometry3d expected;tf2::fromMsg(context.optical_pose,expected);
@@ -367,7 +586,9 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
         Eigen::AngleAxisd(camera.linear().transpose()*expected.linear()).angle()>0.05)
       throw std::runtime_error("Robot left the stored inspection station");
     const Eigen::Isometry3d local_from_camera=prior_local_from_world*camera;
+    size_t checked_points=0;
     for(auto p:*raw) {
+      if((checked_points++ % 4096)==0) check_measurement("cloud_crop");
       if(!pcl::isFinite(p)) continue;
       const Eigen::Vector3d point=p.getVector3fMap().cast<double>();
       if(!patch.contains(local_from_camera*point,observed_margin_)) continue;
@@ -377,7 +598,10 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
     ++frames;
     last_raw=raw;last_camera=camera;
     processing_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-processing_start).count();
+    RCLCPP_INFO(node_->get_logger(),"[CUT LOCAL SAMPLE] feature=%s frames=%d/%d relevant_returns=%zu",
+        context.feature_id.c_str(),frames,capture_frames_,target->size());
   }
+  check_measurement("cloud_downsample");
   const size_t observed_patch_points=target->size();
   target=voxel(target);
   // Publish the camera observation independently of the fitting crop. An empty
@@ -410,12 +634,66 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
   if(frames<capture_frames_) RCLCPP_WARN(node_->get_logger(),
       "[CUT LOCAL CAPTURE] partial frame batch accepted: %d/%d preferred, minimum=%d; ICP quality gates still apply",
       frames,capture_frames_,min_capture_frames_);
+  double rms=0,overlap=0;unsigned rank=0;
+  if(depth_only_) {
+    check_measurement("depth_offset");
+    const Eigen::Vector2d normal2=selected->outward_normal.cast<double>().normalized();
+    const Eigen::Vector3d normal=nominal.linear()*Eigen::Vector3d(normal2.x(),normal2.y(),0);
+    std::vector<double> depths;
+    auto interior=std::make_shared<hb_perception::PointCloud>();
+    for(const auto& p:*target) {
+      const Eigen::Vector3d local=nominal_from_world*p.getVector3fMap().cast<double>();
+      const double s=patch.coordinate(local);
+      // Keep the central feature surface, excluding flange/web transitions.
+      if(s<0.08 || s>0.92) continue;
+      depths.push_back(normal2.dot(local.head<2>()-a));interior->push_back(p);
+    }
+    if(depths.size()<size_t(min_points_))
+      throw std::runtime_error("Depth fit rejected: predicate=interior_points points="+std::to_string(depths.size())+
+          " minimum="+std::to_string(min_points_));
+    const auto fit=local_registration::fitDepthOffset(depths,max_rms_);
+    // A depth-only fit has exactly one observed degree of freedom.
+    correction=Eigen::Isometry3d::Identity();correction.translation()=fit.offset*normal;
+    rms=fit.rms;rank=1;
+    pcl::KdTreeFLANN<hb_perception::PointT> depth_tree;depth_tree.setInputCloud(interior);
+    std::vector<int> index(1);std::vector<float> distance(1);
+    size_t eligible=0,matched=0;
+    const double support_distance=std::min(correspondence_,std::max(0.006,2*max_rms_));
+    for(const auto& p:*source) {
+      const Eigen::Vector3d local=nominal_from_world*p.getVector3fMap().cast<double>();
+      const double s=patch.coordinate(local);if(s<0.08 || s>0.92) continue;
+      ++eligible;hb_perception::PointT query;
+      query.getVector3fMap()=(correction*p.getVector3fMap().cast<double>()).cast<float>();
+      if(depth_tree.nearestKSearch(query,1,index,distance)==1 && distance[0]<=support_distance*support_distance) ++matched;
+    }
+    overlap=eligible?double(matched)/eligible:0;
+    std::string failed;
+    const auto add=[&](const char* p){if(!failed.empty()) failed+=",";failed+=p;};
+    if(fit.inliers<size_t(min_points_)) add("inlier_count");
+    if(fit.inlier_fraction<0.5) add("inlier_fraction");
+    if(std::abs(fit.offset)>max_translation_) add("depth_bound");
+    if(rms>max_rms_) add("final_rms");
+    if(matched<size_t(min_points_) || overlap<0.5) add("surface_coverage");
+    std::ostringstream detail;
+    detail<<"mode=depth_only rotation=locked feature="<<context.feature_id<<" offset_m="<<fit.offset
+      <<" limit_m="<<max_translation_<<" interior_points="<<depths.size()<<" inliers="<<fit.inliers
+      <<" inlier_fraction="<<fit.inlier_fraction<<" rms_m="<<rms<<" rms_limit_m="<<max_rms_
+      <<" matched="<<matched<<" eligible="<<eligible<<" overlap="<<overlap<<" min_overlap=0.5";
+    publishCloud("aligned_cloud",transformed(source,correction),boundary);
+    if(!failed.empty()) {
+      const auto reason="Depth fit rejected: failed="+failed+" "+detail.str();
+      publishStatus("FIT_REJECTED accepted=0 "+reason);
+      RCLCPP_ERROR(node_->get_logger(),"[CUT LOCAL FIT] %s",reason.c_str());
+      throw std::runtime_error(reason);
+    }
+    RCLCPP_INFO(node_->get_logger(),"[CUT LOCAL DEPTH] %s",detail.str().c_str());
+  } else {
+  check_measurement("normal_estimation");
   pcl::NormalEstimation<hb_perception::PointT,pcl::Normal> normals;
   normals.setInputCloud(target);normals.setKSearch(15);
   pcl::PointCloud<pcl::Normal> normal;normals.compute(normal);
   pcl::KdTreeFLANN<hb_perception::PointT> tree;tree.setInputCloud(target);
   std::vector<int> index(1);std::vector<float> distance(1);
-  double rms=0,overlap=0;unsigned rank=0;
   const auto fit_failure=[&](const std::string& reason,size_t matched) {
     std::ostringstream detail;
     detail << "Local fit rejected: failed=" << reason << " feature=" << context.feature_id
@@ -431,7 +709,7 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
     return std::runtime_error(detail.str());
   };
   for(int iteration=0;iteration<30;++iteration) {
-    check(canceled);
+    check_measurement("icp");
     local_registration::Matrix6 h=local_registration::Matrix6::Zero();
     local_registration::Vector6 gradient=local_registration::Vector6::Zero();
     const Eigen::Vector3d center=correction*nominal.translation();
@@ -462,6 +740,7 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
         Eigen::AngleAxisd(correction.linear()).angle()>max_rotation_) throw fit_failure("correction_bounds",matched);
     if(step.delta.norm()<1e-5) break;
   }
+  check_measurement("icp_final_evaluation");
   // Evaluate the FINAL transform, not the residual preceding the last update.
   double final_sum=0;size_t final_matches=0;
   for(const auto& p:*source) {
@@ -479,6 +758,8 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
   if(final_matches<size_t(min_points_)) throw fit_failure("final_correspondence_count",final_matches);
   if(rms>max_rms_) throw fit_failure("final_rms",final_matches);
   if(overlap<0.5) throw fit_failure("final_overlap",final_matches);
+  }
+  check_measurement("measurement_complete");
   context.context_id=context.source_plan_id+"/local_"+std::to_string(node_->now().nanoseconds());
   context.header.stamp=node_->now();context.localized=true;context.observable_rank=rank;
   context.rms_m=rms;context.overlap=overlap;context.correction=tf2::eigenToTransform(correction).transform;

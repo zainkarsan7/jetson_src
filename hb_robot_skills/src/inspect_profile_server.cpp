@@ -1,3 +1,6 @@
+#include "hb_robot_skills/motion/profile_view_policy.hpp"
+#include "hb_robot_perception/profile_selection.hpp"
+#include <sstream>
 
 #include "hb_robot_skills/inspect_profile_server.hpp"
 
@@ -121,11 +124,11 @@ InspectProfileServer::InspectProfileServer(
 
     rms_target_ =
         declare_parameter<double>(
-            "rms_target", 0.01);
+            "rms_target", 0.004);
 
     inlier_fraction_target_ =
         declare_parameter<double>(
-            "inlier_fraction_target", 0.4);
+            "inlier_fraction_target", 0.6);
 
     coverage_target_ =
         declare_parameter<double>(
@@ -137,14 +140,50 @@ InspectProfileServer::InspectProfileServer(
 
     motion_weight_ =
         declare_parameter<double>(
-            "motion_weight_", 0.001);
+            "motion_weight_", 0.5);
 
     inspection_pos_tol_ =
         declare_parameter<double>(
             "inspection_pos_tol", 0.03);
-    inspection_ang_tol_ =
-        declare_parameter<double>(
-            "inspection_ang_tol_", 0.1);
+    const auto legacy_ang_tol = declare_parameter<double>("inspection_ang_tol_", 0.1);
+    inspection_ang_tol_ = declare_parameter<double>("inspection_ang_tol", legacy_ang_tol);
+    min_distinct_views_ = declare_parameter<int>("profile_min_distinct_views", 3);
+    min_model_margin_m_ = declare_parameter<double>("profile_min_model_margin_m", 0.00075);
+    min_model_relative_margin_ = declare_parameter<double>("profile_min_model_relative_margin", 0.15);
+    expected_profile_ = declare_parameter<std::string>("expected_profile", "");
+    if (!expected_profile_.empty()) {
+        const auto library=hb_perception::ProfileLibrary::ipnProfiles();
+        if (std::none_of(library.begin(),library.end(),[&](const auto& p){return p.name==expected_profile_;}))
+            throw std::invalid_argument("expected_profile not found in section library: "+expected_profile_);
+    }
+    nbv_policy_.max_orbit_rad = declare_parameter<double>("nbv.max_orbit_rad", 0.5235987756);
+    nbv_policy_.min_view_separation_rad = declare_parameter<double>("nbv.min_view_separation_rad", 0.2617993878);
+    nbv_policy_.max_home_distance_m = declare_parameter<double>("nbv.max_home_distance_m", 0.35);
+    nbv_policy_.max_home_joint_delta = declare_parameter<double>("nbv.max_home_joint_delta_rad", 1.2);
+    nbv_policy_.max_home_joint_total = declare_parameter<double>("nbv.max_home_joint_total_rad", 3.0);
+    nbv_policy_.max_step_joint_delta = declare_parameter<double>("nbv.max_step_joint_delta_rad", 1.0);
+    nbv_policy_.max_step_joint_total = declare_parameter<double>("nbv.max_step_joint_total_rad", 3.0);
+    nbv_policy_.diversity_weight = declare_parameter<double>("nbv.diversity_weight", 8.0);
+    nbv_policy_.horizontal_fov_rad = declare_parameter<double>("nbv.horizontal_fov_rad",1.3962634016);
+    nbv_policy_.vertical_fov_rad = declare_parameter<double>("nbv.vertical_fov_rad",1.0471975512);
+    nbv_policy_.novelty_angle_rad = declare_parameter<double>("nbv.novelty_angle_rad",0.5235987756);
+    nbv_policy_.min_information_gain = declare_parameter<double>("nbv.min_information_gain",0.01);
+    nbv_policy_.roll_tol = declare_parameter<double>("nbv.roll_tolerance_rad", 0.35);
+    for (const double v : {min_model_margin_m_,min_model_relative_margin_,
+            nbv_policy_.max_orbit_rad,nbv_policy_.min_view_separation_rad,nbv_policy_.max_home_distance_m,
+            nbv_policy_.max_home_joint_delta,nbv_policy_.max_home_joint_total,
+            nbv_policy_.max_step_joint_delta,nbv_policy_.max_step_joint_total,nbv_policy_.roll_tol,
+            nbv_policy_.horizontal_fov_rad,nbv_policy_.vertical_fov_rad,nbv_policy_.novelty_angle_rad,
+            nbv_policy_.min_information_gain})
+        if (!std::isfinite(v) || v<=0) throw std::invalid_argument("Profile/NBV bounds must be finite and positive");
+    if (min_distinct_views_<1 || nbv_policy_.max_orbit_rad>=M_PI/2 ||
+        nbv_policy_.min_view_separation_rad>nbv_policy_.max_orbit_rad ||
+        nbv_policy_.roll_tol>M_PI/2 || min_model_relative_margin_>1 ||
+        nbv_policy_.horizontal_fov_rad>=M_PI || nbv_policy_.vertical_fov_rad>=M_PI ||
+        nbv_policy_.novelty_angle_rad>M_PI || nbv_policy_.min_information_gain>1 ||
+        !std::isfinite(nbv_policy_.diversity_weight) || nbv_policy_.diversity_weight<0)
+        throw std::invalid_argument("Invalid profile view policy");
+    selection_pub_=create_publisher<std_msgs::msg::String>("/profile_inspection/selection",rclcpp::QoS(1).transient_local());
 
 
     if (planning_time_ <= 0.0 ||
@@ -518,7 +557,8 @@ std::optional<
 InspectProfileServer::planToState(
     const moveit::core::RobotState& start,
     const moveit::core::RobotState& target,
-    const bool home_return)
+    const bool home_return,
+    const motion::ProfileInspectionRequest* view_policy)
 {
     using Plan =
         moveit::planning_interface::
@@ -526,8 +566,8 @@ InspectProfileServer::planToState(
 
     // Conservative inspection-transit limits.
     
-     double max_joint_travel_rad = 1.5;
-     const double max_total_travel_rad = 4.0;
+     const double max_joint_travel_rad = view_policy ? view_policy->max_step_joint_delta : 1.5;
+     const double max_total_travel_rad = view_policy ? view_policy->max_step_joint_total : 4.0;
      double max_step_rad = 0.25;
 
     const motion::TransitValidator validator =
@@ -542,6 +582,25 @@ InspectProfileServer::planToState(
             return false;
         }
 
+        if (view_policy) {
+            moveit::core::RobotState waypoint(start);
+            const auto* group=waypoint.getJointModelGroup(planning_group_);
+            for (const auto& point : jt.points) {
+                if (point.positions.size()!=jt.joint_names.size()) return false;
+                for (std::size_t j=0;j<jt.joint_names.size();++j) {
+                    if (!std::isfinite(point.positions[j])) return false;
+                    waypoint.setVariablePosition(jt.joint_names[j],point.positions[j]);
+                }
+                waypoint.update();
+                std::vector<double> q; waypoint.copyJointGroupPositions(group,q);
+                if (!motion::withinJointEnvelope(q,view_policy->home_joints,
+                        view_policy->max_home_joint_delta,view_policy->max_home_joint_total) ||
+                    !motion::withinProfileViewEnvelope(*view_policy,waypoint.getGlobalLinkTransform(camera_link_))) {
+                    RCLCPP_WARN(get_logger(),"NBV transit leaves inspection_home joint/camera envelope");
+                    return false;
+                }
+            }
+        }
         double total_travel = 0.0;
         double maximum_joint_travel = 0.0;
         double maximum_step = 0.0;
@@ -673,9 +732,6 @@ bool InspectProfileServer::acquireSamples(
     if (!rgbd_acquisition_ || count == 0)
         return false;
 
-    const auto deadline =
-        std::chrono::steady_clock::now() + 20s;
-
     uint32_t integrated = 0;
     uint32_t received = 0;
     uint32_t rejected = 0;
@@ -685,7 +741,7 @@ bool InspectProfileServer::acquireSamples(
     rclcpp::Time boundary = now();
 
     while (rclcpp::ok() &&
-            integrated == 0 &&
+            integrated < count &&
            !canceled())
     {
         
@@ -773,7 +829,7 @@ bool InspectProfileServer::acquireSamples(
         rgbd_acquisition_->logCaptureFailure(
             boundary);
 
-    return integrated>0;
+    return integrated >= count;
 }
 
 void InspectProfileServer::publishSceneCloud()
@@ -831,8 +887,11 @@ InspectProfileServer::estimateProfile()
         return std::nullopt;
     }
 
-    const auto profiles =
-        hb_perception::ProfileLibrary::ipnProfiles();
+    auto profiles = hb_perception::ProfileLibrary::ipnProfiles();
+    if (!expected_profile_.empty())
+        profiles.erase(std::remove_if(profiles.begin(),profiles.end(),[&](const auto& p) {
+            return p.name!=expected_profile_;
+        }),profiles.end());
 
     const auto matches =
         matcher_.match(*section, profiles);
@@ -860,6 +919,9 @@ InspectProfileServer::estimateProfile()
         std::move(*section);
 
     estimate.match = best;
+    estimate.ranked = matches;
+    estimate.identity_separated = hb_perception::profileIdentitySeparated(matches,
+        min_model_margin_m_, min_model_relative_margin_);
 
     estimate.coverage =
         observation_model_.coverageFraction();
@@ -875,29 +937,36 @@ InspectProfileServer::estimateProfile()
         return std::nullopt;
     }
 
-    estimate.sufficient =
+    estimate.sufficient = estimate.identity_separated &&
         best.rms_dist < rms_target_ &&
         best.inlier_fraction >
             inlier_fraction_target_ &&
         estimate.coverage > coverage_target_;
-
+    std::ostringstream policy;
+    policy << "best=" << best.profile.name << " rms_mm=" << 1000*best.rms_dist
+           << " rms_limit_mm=" << 1000*rms_target_ << " inliers=" << best.inlier_fraction
+           << " inliers_min=" << inlier_fraction_target_ << " coverage=" << estimate.coverage
+           << " coverage_min=" << coverage_target_ << " identity_separated=" << estimate.identity_separated;
+    if (matches.size()>1)
+        policy << " runner_up=" << matches[1].profile.name << " runner_up_rms_mm=" << 1000*matches[1].rms_dist
+               << " margin_mm=" << 1000*(matches[1].rms_dist-best.rms_dist)
+               << " required_margin_mm=" << 1000*std::max(min_model_margin_m_,min_model_relative_margin_*matches[1].rms_dist);
+    else policy << " expected_profile=" << expected_profile_;
+    estimate.selection_reason=policy.str();
     return estimate;
 }
 
 void InspectProfileServer::publishProfile(
     const ProfileEstimate& estimate)
 {
-    const std::vector<
-        hb_perception::ProfileMatch> matches{
-            estimate.match
-        };
+    const auto& matches = estimate.ranked;
 
     auto markers =
         matcher_.getVisualization(
             estimate.section,
             matches,
             scene_frame_,
-            1);
+            2);
 
     const auto stamp = now();
 
@@ -988,12 +1057,13 @@ motion::ProfileInspectionRequest
 InspectProfileServer::makeProfileInspectionRequest(
     const InspectProfile::Goal& goal) const
 {
-    motion::ProfileInspectionRequest request;
+    motion::ProfileInspectionRequest request=nbv_policy_;
 
     request.cam_dist = goal.camera_standoff;
     request.pos_tol = inspection_pos_tol_;
     request.ang_tol = inspection_ang_tol_;
-    request.num_candidates = 8;
+    request.num_candidates = 9;
+    request.depth_range = goal.depth_range;
     request.exploration_weight = exploration_weight_;
     request.motion_weight = motion_weight_;
 
@@ -1379,6 +1449,7 @@ void InspectProfileServer::execute(
     };
 
     std::optional<ProfileEstimate> estimate;
+    bool latest_fit_usable = false;
 
     const auto initial =
         move_group_->getCurrentState(2.0);
@@ -1393,8 +1464,17 @@ void InspectProfileServer::execute(
 
     initial->update();
 
-    const Eigen::Isometry3d reference_camera =
-        initial->getGlobalLinkTransform(camera_link_);
+    moveit::core::RobotState reference_home(*initial);
+    if (!reference_home.setToDefaultValues(planning_group_,"inspection_home")) {
+        fail(InspectProfile::Result::PLANNING_FAILED,"Missing inspection_home for bounded NBV"); return;
+    }
+    reference_home.update();
+    const Eigen::Isometry3d reference_camera = reference_home.getGlobalLinkTransform(camera_link_);
+    std::vector<double> home_joints;
+    reference_home.copyJointGroupPositions(planning_group_,home_joints);
+    std::vector<Eigen::Isometry3d> captured_camera_poses;
+    std::size_t distinct_views=0;
+    std::string view_limit_reason="View budget exhausted";
 
     for (uint32_t view = 0;
          view < goal->max_views;
@@ -1437,11 +1517,21 @@ void InspectProfileServer::execute(
         }
 
         ++result->viewpoints_captured;
+        const auto captured_state=move_group_->getCurrentState(2.0);
+        if (!captured_state) {
+            fail(InspectProfile::Result::ACQUISITION_FAILED,"Cannot establish acquired viewpoint pose"); return;
+        }
+        captured_state->update();
+        captured_camera_poses.push_back(captured_state->getGlobalLinkTransform(camera_link_));
 
         scene_model_->downsample(0.005f);
         publishSceneCloud();
 
-        estimate = estimateProfile();
+        auto updated_estimate = estimateProfile();
+        latest_fit_usable = updated_estimate.has_value();
+        if (updated_estimate) estimate = std::move(updated_estimate);
+        else if (estimate)
+            RCLCPP_WARN(get_logger(),"[PROFILE FIT] No usable updated fit; retaining the last usable estimate");
 
         if (estimate)
         {
@@ -1486,8 +1576,21 @@ void InspectProfileServer::execute(
                 inliers.data,
                 coverage.data);
 
-            if (estimate->sufficient)
+            auto history=makeProfileInspectionRequest(*goal);
+            history.target_world=estimate->world_from_member.translation();
+            for (const auto& pose:captured_camera_poses)
+                if (motion::nearestViewSeparation(history,pose)>=history.min_view_separation_rad)
+                    history.visited_camera_poses.push_back(pose);
+            distinct_views=history.visited_camera_poses.size();
+            std_msgs::msg::String status;
+            status.data=estimate->selection_reason+" updated_fit="+std::to_string(latest_fit_usable)+" distinct_views="+std::to_string(distinct_views)+
+                " early_stop_target_views="+std::to_string(min_distinct_views_);
+            selection_pub_->publish(status);
+            RCLCPP_INFO(get_logger(),"[PROFILE SELECTION] %s",status.data.c_str());
+            if (latest_fit_usable && estimate->sufficient && distinct_views>=static_cast<std::size_t>(min_distinct_views_)) {
+                view_limit_reason="Fit and view-diversity targets reached";
                 break;
+            }
         }
 
         if (view + 1 >= goal->max_views)
@@ -1529,8 +1632,9 @@ void InspectProfileServer::execute(
             start->getGlobalLinkTransform(
                 camera_link_);
 
-        request.reference_camera_pose =
-            reference_camera;
+        request.reference_camera_pose = reference_camera;
+        request.home_joints=home_joints;
+        request.visited_camera_poses=captured_camera_poses;
 
         const auto candidates =
             nbv_planner_->debugCandidates(
@@ -1581,11 +1685,9 @@ void InspectProfileServer::execute(
 
         if (!next_view)
         {
-            fail(
-                InspectProfile::Result::
-                    NO_REACHABLE_VIEW,
-                "No reachable next viewpoint");
-            return;
+            view_limit_reason="No distinct reachable viewpoint inside inspection_home joint/camera bounds";
+            RCLCPP_WARN(get_logger(),"%s; returning home before selection result",view_limit_reason.c_str());
+            break;
         }
 
         publishCameraPose(
@@ -1597,15 +1699,13 @@ void InspectProfileServer::execute(
         auto plan =
             planToState(
                 *start,
-                next_view->robot_state, false);
+                next_view->robot_state, false, &request);
 
         if (!plan)
         {
-            fail(
-                InspectProfile::Result::
-                    PLANNING_FAILED,
-                "Cannot plan to next viewpoint");
-            return;
+            view_limit_reason="No validated bounded transit to next viewpoint";
+            RCLCPP_WARN(get_logger(),"%s; returning home before selection result",view_limit_reason.c_str());
+            break;
         }
 
         const auto outcome =
@@ -1643,13 +1743,8 @@ void InspectProfileServer::execute(
         return;
     }
 
-    // Preserve the original inspection policy:
-    // quality is reported, but a fitted estimate
-    // may be returned at the view budget limit.
-    //
-    // The commit coordinator decides whether the
-    // reference can become authoritative.
-
+    // Quality targets terminate exploration early; they are not admission
+    // thresholds. Commit the best available usable fit after approved home return.
     const auto home_start =
         move_group_->getCurrentState(2.0);
 
@@ -1719,6 +1814,17 @@ void InspectProfileServer::execute(
         return;
     }
 
+    const bool targets_met=latest_fit_usable && estimate->sufficient &&
+        distinct_views>=static_cast<std::size_t>(min_distinct_views_);
+    const std::string selection_summary=std::string("mode=")+(targets_met?"target_reached":"best_available")+
+        " stop_reason='"+view_limit_reason+"' "+estimate->selection_reason+
+        " distinct_views="+std::to_string(distinct_views)+" target_views="+std::to_string(min_distinct_views_);
+    std_msgs::msg::String selection_status;
+    selection_status.data=selection_summary;
+    selection_pub_->publish(selection_status);
+    if (targets_met) RCLCPP_INFO(get_logger(),"[PROFILE COMPLETE] %s",selection_summary.c_str());
+    else RCLCPP_WARN(get_logger(),"[PROFILE BEST AVAILABLE] %s",selection_summary.c_str());
+
     hb_robot_interfaces::msg::WorkpieceReference
         committed;
 
@@ -1759,8 +1865,7 @@ void InspectProfileServer::execute(
         InspectProfile::Result::SUCCESS;
 
     result->message =
-        "Profile inspection completed; "
-        "workpiece committed by TaskState";
+        "Profile inspection completed; workpiece committed by TaskState; "+selection_summary;
 
     handle->succeed(result);
 }

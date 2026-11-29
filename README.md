@@ -368,3 +368,5 @@ ros2 action send_goal \
 
 
   dummy commit -- changing architecture to cut per feature 
+
+  ros2 launch hb_robot_bringup hb_robot_bt.launch.xml   relocalize_cut:=true   inspect_profile_max_views:=3   inspect_profile_samples_per_view:=3   inspect_profile_depth_range:=0.75   inspect_profile_camera_standoff:=0.4

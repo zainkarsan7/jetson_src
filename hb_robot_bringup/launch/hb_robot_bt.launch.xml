@@ -1,15 +1,26 @@
 <?xml version = "1.0"?>
 <launch>
     <arg name="relocalize_cut" default="false"/>
+    <arg name="task_state_timeout_ms" default="1500"/>
+    <arg name="goal_admission_wait_s" default="5.0"/>
+    <arg name="inspect_profile_max_views" default="3"/>
+    <arg name="inspect_profile_samples_per_view" default="3"/>
+    <arg name="inspect_profile_depth_range" default="0.75"/>
+    <arg name="inspect_profile_camera_standoff" default="0.4"/>
     <node  pkg="hb_robot_task_planner"
     exec = "bt_executor"
     name="bt_executor"
-    output="screen"
-    on_exit="shutdown">
+    output="screen">
     <!-- <param name="color_format" value="jpeg"/> -->
     <param name="tree_file" value="$(find-pkg-share hb_robot_task_planner)/behavior_trees/independent_recovery.xml"/>
     <param name="standoff" value = "0.01"/>
     <param name="ang_tol" value = "0.5"/>
     <param name="relocalize_cut" value="$(var relocalize_cut)" type="bool"/>
+    <param name="task_state_timeout_ms" value="$(var task_state_timeout_ms)" type="int"/>
+    <param name="goal_admission_wait_s" value="$(var goal_admission_wait_s)" type="float"/>
+    <param name="inspect_profile_max_views" value="$(var inspect_profile_max_views)" type="int"/>
+    <param name="inspect_profile_samples_per_view" value="$(var inspect_profile_samples_per_view)" type="int"/>
+    <param name="inspect_profile_depth_range" value="$(var inspect_profile_depth_range)" type="float"/>
+    <param name="inspect_profile_camera_standoff" value="$(var inspect_profile_camera_standoff)" type="float"/>
     </node>
 </launch>

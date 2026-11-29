@@ -6,8 +6,50 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#include <utility>
 
 namespace hb_robot_skills {
+struct CutStationJointSample {
+  std::string name;
+  std::vector<double> positions;
+};
+// Interpolate the actual, unwrapped joint branch. A midpoint is only a
+// candidate: collision, visibility and both connecting paths are checked later.
+inline std::vector<CutStationJointSample> cutStationJointSamples(
+    const std::vector<double>& approach,const std::vector<double>& retract) {
+  if(approach.empty() || approach.size()!=retract.size())
+    throw std::invalid_argument("Invalid station endpoint joints");
+  std::vector<CutStationJointSample> samples;
+  for(const auto& item:std::vector<std::pair<const char*,double>>{
+      {"midpoint",.5},{"approach",0.0},{"retract",1.0},{"quarter",.25},{"three_quarter",.75}}) {
+    CutStationJointSample sample{item.first,{}};
+    for(size_t j=0;j<approach.size();++j) {
+      if(!std::isfinite(approach[j]) || !std::isfinite(retract[j]))
+        throw std::invalid_argument("Nonfinite station endpoint joint");
+      sample.positions.push_back(approach[j]+item.second*(retract[j]-approach[j]));
+    }
+    samples.push_back(std::move(sample));
+  }
+  return samples;
+}
+
+inline Eigen::Isometry3d cutStationLookAt(const Eigen::Vector3d& camera,
+    const Eigen::Vector3d& target,const Eigen::Matrix3d& reference) {
+  if(!camera.allFinite() || !target.allFinite() || (target-camera).norm()<1e-6 ||
+      !reference.allFinite() || !(reference.transpose()*reference).isApprox(Eigen::Matrix3d::Identity(),1e-6) ||
+      std::abs(reference.determinant()-1)>1e-6)
+    throw std::invalid_argument("Invalid station viewing frame");
+  const Eigen::Vector3d z=(target-camera).normalized();
+  Eigen::Vector3d y=reference.col(1)-reference.col(1).dot(z)*z;
+  Eigen::Vector3d x;
+  if(y.norm()>1e-6) {y.normalize();x=y.cross(z).normalized();}
+  else {x=reference.col(0)-reference.col(0).dot(z)*z;x.normalize();}
+  Eigen::Isometry3d pose=Eigen::Isometry3d::Identity();pose.translation()=camera;
+  pose.linear().col(0)=x;pose.linear().col(1)=z.cross(x).normalized();pose.linear().col(2)=z;
+  return pose;
+}
+
 // Coordinates are already in the nominal feature frame. Invert transforms once
 // per frame, not once per RGB-D point.
 struct LocalFeaturePatch {

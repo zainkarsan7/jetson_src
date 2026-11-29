@@ -211,6 +211,7 @@ bool latchObservedMotionStop(const char* reason);
         rclcpp::Publisher<CutLocalContext>::SharedPtr local_context_pub_;
         void initializeRelocalization();
         void relocalizeCut(const std::shared_ptr<RelocalizeHandle>& handle);
+        std::string relocalizationMotionFailure(const TaskState& expected) const;
         std::unordered_map<std::string, std::vector<hb_robot::recovery::Interval>> attempted_;
         uint64_t next_plan_=0, execution_version_=0;
         uint32_t completed_segments_=0;
@@ -357,6 +358,7 @@ bool latchObservedMotionStop(const char* reason);
         mutable std::mutex estimate_mutex_;
         rclcpp::Subscription<hb_robot_interfaces::msg::ProfileEstimate>::SharedPtr profile_estimate_sub_;
         rclcpp::Publisher<moveit_msgs::msg::DisplayTrajectory>::SharedPtr display_traj_pub_ ;
+        rclcpp::Publisher<moveit_msgs::msg::DisplayTrajectory>::SharedPtr batch_traj_pub_;
         rclcpp::Publisher<moveit_msgs::msg::DisplayRobotState>::SharedPtr debug_robot_pub_;
         rclcpp::Publisher<hb_robot_interfaces::msg::CutInspectionSeeds>::SharedPtr inspection_seeds_pub_;
         rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr

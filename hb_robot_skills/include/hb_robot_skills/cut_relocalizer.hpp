@@ -3,7 +3,8 @@
 #include <hb_robot_interfaces/msg/workpiece_reference.hpp>
 #include "hb_robot_skills/motion/cut_planner.hpp"
 #include "hb_robot_perception/cropped_rgbd_acquisition.hpp"
-#include "hb_robot_skills/platform_supervision_client.hpp"
+#include "hb_robot_skills/isolated_callback_node.hpp"
+#include "hb_robot_skills/stationary_platform_guard.hpp"
 #include "hb_robot_skills/private_scene_planner.hpp"
 #include <geometry_msgs/msg/quaternion_stamped.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -28,6 +29,11 @@ public:
   };
   CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group,
                 double velocity, double acceleration);
+  ~CutRelocalizer();
+  using MeasurementToken = StationaryPlatformHistory::Token;
+  MeasurementToken stationarySession() const;
+  void awaitStationarySupervision(MeasurementToken&, const std::function<bool()>& canceled);
+  void checkStationarySupervision(const MeasurementToken&, const char* stage) const;
   StationPlan planStation(const motion::ExecutableCut& cut,
       const hb_perception::ProfileModel& geometry,
       const hb_robot_interfaces::msg::ProfileEstimate& estimate,
@@ -36,7 +42,8 @@ public:
       const std::function<bool()>& canceled);
   CutLocalContext measure(const StationPlan& station,
       const hb_robot_interfaces::msg::WorkpieceReference& reference,
-      const hb_perception::ProfileModel& geometry, const std::function<bool()>& canceled);
+      const hb_perception::ProfileModel& geometry, const MeasurementToken& token,
+      const std::function<bool()>& canceled);
   motion::ExecutableCut adapt(const motion::ExecutableCut& nominal,
       const CutLocalContext& context, const planning_scene::PlanningSceneConstPtr& scene,
       const std::function<bool()>& canceled);
@@ -64,11 +71,12 @@ private:
   double transit_budget_s_;
   int capture_frames_, min_capture_frames_, min_points_;
   double axial_half_band_, reference_margin_, observed_margin_;
-  bool use_attitude_, require_attitude_;
+  bool use_attitude_, require_attitude_, depth_only_;
   std::unique_ptr<tf2_ros::Buffer> tf_;
   std::unique_ptr<tf2_ros::TransformListener> listener_;
   std::unique_ptr<hb_perception::CroppedRGBDAcquisition> rgbd_;
-  std::unique_ptr<PlatformSupervisionClient> stability_;
+  std::unique_ptr<IsolatedCallbackNode> platform_receiver_;
+  std::unique_ptr<StationaryPlatformMonitor> platform_monitor_;
   std::map<std::string, planning_pipeline::PlanningPipelinePtr> pipelines_;
   std::unique_ptr<PrivateScenePlanner> transit_planner_;
   rclcpp::Subscription<geometry_msgs::msg::QuaternionStamped>::SharedPtr attitude_sub_;

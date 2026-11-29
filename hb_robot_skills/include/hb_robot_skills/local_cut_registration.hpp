@@ -11,6 +11,34 @@ using Vector6 = Eigen::Matrix<double,6,1>;
 using Matrix6 = Eigen::Matrix<double,6,6>;
 struct Step { Vector6 delta = Vector6::Zero(); unsigned rank = 0; };
 
+struct DepthFit {
+  double offset=0, rms=0, inlier_fraction=0;
+  size_t inliers=0;
+};
+// A one-dimensional surface offset. Outliers do not create a rotation or a
+// tangential translation. RMS is evaluated after fitting the retained samples.
+inline DepthFit fitDepthOffset(std::vector<double> offsets,double rms_limit) {
+  offsets.erase(std::remove_if(offsets.begin(),offsets.end(),[](double x){return !std::isfinite(x);}),offsets.end());
+  if(offsets.empty() || !std::isfinite(rms_limit) || rms_limit<=0)
+    throw std::invalid_argument("No finite surface depths or invalid RMS limit");
+  const auto median=[](std::vector<double> x) {
+    std::sort(x.begin(),x.end());const size_t n=x.size();
+    return n%2 ? x[n/2] : .5*(x[n/2-1]+x[n/2]);
+  };
+  const double center=median(offsets);
+  std::vector<double> deviation;deviation.reserve(offsets.size());
+  for(double x:offsets) deviation.push_back(std::abs(x-center));
+  const double band=std::clamp(3*1.4826*median(deviation),0.001,std::max(0.001,2*rms_limit));
+  DepthFit fit;
+  for(double x:offsets) if(std::abs(x-center)<=band) {fit.offset+=x;++fit.inliers;}
+  if(!fit.inliers) throw std::runtime_error("Depth fit rejected: no dominant surface depth layer");
+  fit.offset/=fit.inliers;
+  for(double x:offsets) if(std::abs(x-center)<=band) fit.rms+=(x-fit.offset)*(x-fit.offset);
+  fit.rms=std::sqrt(fit.rms/fit.inliers);
+  fit.inlier_fraction=double(fit.inliers)/offsets.size();
+  return fit;
+}
+
 // Point-to-plane ICP normal equations. Discard unobservable directions instead
 // of letting a planar patch invent lateral translation/yaw. Those directions
 // retain the supplied attitude/nominal prior. Rotation columns use metres.

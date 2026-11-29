@@ -2,12 +2,64 @@
 #include "hb_robot_skills/local_cut_registration.hpp"
 #include "hb_robot_skills/local_cut_capture.hpp"
 #include "hb_robot_skills/local_cut_scene.hpp"
+#include "hb_robot_skills/motion/trajectory_splice.hpp"
 #include <urdf_parser/urdf_parser.h>
 #include <srdfdom/model.h>
 #include <geometric_shapes/shapes.h>
 
 using namespace hb_robot_skills;
 using namespace hb_robot_skills::local_registration;
+
+TEST(LocalStation, MidpointPreservesTheSolvedUnwrappedJointBranch) {
+  const auto samples=cutStationJointSamples({6.0,-1.0},{6.2,-.6});
+  ASSERT_EQ(samples.size(),5u);EXPECT_EQ(samples.front().name,"midpoint");
+  EXPECT_NEAR(samples.front().positions[0],6.1,1e-12);
+  EXPECT_NEAR(samples.front().positions[1],-.8,1e-12);
+  EXPECT_EQ(samples[1].positions,(std::vector<double>{6.,-1.}));
+  EXPECT_EQ(samples[2].positions,(std::vector<double>{6.2,-.6}));
+  EXPECT_THROW(cutStationJointSamples({1.},{1.,2.}),std::invalid_argument);
+}
+
+TEST(LocalStation, ObliqueViewKeepsOpticalAxisOnFeatureAndPreservesRoll) {
+  const Eigen::Vector3d camera(.12,.3,.04),target(0,0,0);
+  const Eigen::Matrix3d roll=Eigen::AngleAxisd(.7,Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  const auto pose=cutStationLookAt(camera,target,roll);
+  const Eigen::Vector3d image=pose.inverse()*target;
+  EXPECT_NEAR(image.x(),0,1e-12);EXPECT_NEAR(image.y(),0,1e-12);EXPECT_GT(image.z(),0);
+  EXPECT_NEAR(pose.linear().determinant(),1,1e-12);
+  EXPECT_GT(pose.linear().col(1).dot(roll.col(1)),0);
+  const auto singular=cutStationLookAt({0,1,0},{0,0,0},Eigen::Matrix3d::Identity());
+  EXPECT_TRUE(singular.matrix().allFinite());EXPECT_NEAR(singular.linear().determinant(),1,1e-12);
+}
+
+TEST(LocalDepth, RobustOffsetPreservesSurfaceSignWithBackgroundOutliers) {
+  std::vector<double> samples(120,.012);samples.insert(samples.end(),30,.045);
+  const auto fit=fitDepthOffset(samples,.004);
+  EXPECT_NEAR(fit.offset,.012,1e-12);EXPECT_NEAR(fit.rms,0,1e-12);
+  EXPECT_EQ(fit.inliers,120u);EXPECT_NEAR(fit.inlier_fraction,.8,1e-12);
+  std::fill(samples.begin(),samples.end(),-.009);
+  EXPECT_NEAR(fitDepthOffset(samples,.004).offset,-.009,1e-12);
+}
+TEST(LocalDepth, TiltIsResidualNotAnInventedRotation) {
+  std::vector<double> samples;
+  for(int i=-50;i<=50;++i) samples.push_back(.01+i*.00015);
+  const auto fit=fitDepthOffset(samples,.004);
+  EXPECT_NEAR(fit.offset,.01,1e-12);EXPECT_GT(fit.rms,.004);
+  EXPECT_THROW(fitDepthOffset({},.004),std::invalid_argument);
+}
+TEST(LocalStation, ReusedLegSpliceKeepsAllPointsAndStrictTimes) {
+  moveit_msgs::msg::RobotTrajectory a,b;a.joint_trajectory.joint_names={"j"};b.joint_trajectory.joint_names={"j"};
+  trajectory_msgs::msg::JointTrajectoryPoint p;p.positions={0};p.velocities={0};
+  a.joint_trajectory.points.push_back(p);p.positions={1};p.time_from_start.sec=2;a.joint_trajectory.points.push_back(p);
+  p.time_from_start.sec=0;b.joint_trajectory.points.push_back(p);p.positions={2};p.time_from_start.sec=3;b.joint_trajectory.points.push_back(p);
+  const auto joined=motion::spliceStoppedTrajectories(a,b);
+  ASSERT_EQ(joined.joint_trajectory.points.size(),3u);
+  EXPECT_EQ(joined.joint_trajectory.points.back().time_from_start.sec,5);
+  b.joint_trajectory.points.front().positions={1.1};
+  EXPECT_THROW(motion::spliceStoppedTrajectories(a,b),std::runtime_error);
+  b.joint_trajectory.points.front().positions={1};b.joint_trajectory.points.front().velocities={.1};
+  EXPECT_THROW(motion::spliceStoppedTrajectories(a,b),std::runtime_error);
+}
 
 TEST(LocalCapture, OneFeaturePatchDoesNotRequireOtherFlangesOrWebs) {
   LocalFeaturePatch top({-.041,.090},{.041,.090},.05);

@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sstream>
 
 namespace hb_robot_skills {
 
@@ -105,6 +106,27 @@ public:
     }
 
     return latest_.reason;
+  }
+
+  // Diagnose the same predicate as stable(), from one locked snapshot.
+  std::string failureReason() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto checked = Clock::now();
+    const char* failed = !received_any_ ? "platform_received" :
+        !freshLocked(checked) ? "platform_fresh" :
+        latest_.hard_motion_detected ? "platform_no_hard_motion" :
+        latest_.state != Message::STABLE ? "platform_state_stable" :
+        !latest_.supervision_valid ? "platform_supervision_valid" :
+        !latest_.imu_stable ? "platform_imu_stable" : nullptr;
+    if (!failed) return {};
+    std::ostringstream text;
+    text << "predicate=" << failed << " platform_age_ms="
+         << (received_any_ ? std::chrono::duration<double,std::milli>(checked-received_).count() : -1.0)
+         << " platform_limit_ms=" << max_age_.count()
+         << " state=" << int(latest_.state) << " supervision=" << latest_.supervision_valid
+         << " imu=" << latest_.imu_stable << " hard_motion=" << latest_.hard_motion_detected
+         << " reason='" << latest_.reason << "'";
+    return text.str();
   }
 
 private:

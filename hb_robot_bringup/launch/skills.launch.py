@@ -50,18 +50,11 @@ def generate_launch_description():
         parameters = [moveit_config.robot_description,
         moveit_config.robot_description_semantic,
         moveit_config.robot_description_kinematics,
+        PathJoinSubstitution([FindPackageShare("hb_robot_skills"), "config", "profile_inspection.yaml"]),
         {"skip_inspection_motion": False,
         "platform_imu_topic": LaunchConfiguration("platform_imu_topic"),
         "platform_imu_2_topic": ParameterValue(LaunchConfiguration("platform_imu_2_topic"), value_type=str),
         "require_plan_approval": True,
-        "exploration_weight_": 100.0,
-        "motion_weight_": 0.001,
-        "inspection_pos_tol": .03,
-        "inspection_ang_tol": 0.1,
-        "rms_target": 0.01,
-        "inlier_fraction_target": 0.4,
-        "coverage_target": 0.4
-        
          },
         ],
     )

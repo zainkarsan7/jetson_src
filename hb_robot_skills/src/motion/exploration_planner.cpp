@@ -1,3 +1,5 @@
+#include "hb_robot_skills/motion/profile_view_policy.hpp"
+#include "hb_robot_skills/motion/profile_visibility.hpp"
 #include "hb_robot_skills/motion/trajectory_validator.hpp"
 #include "hb_robot_skills/motion/exploration_planner.hpp"
 #include "hb_robot_skills/motion/exploration_types.hpp"
@@ -508,8 +510,11 @@ NBVPlanner::debugCandidates(
 
         const Eigen::Vector3d tangent = member_axis.cross(radial).normalized();
 
-        constexpr std::array<double,7> angles{
-            0.0,-M_PI/12.0,M_PI/12.0,-M_PI /6.0, M_PI/6.0, -M_PI/3.0, M_PI/3.0
+        const std::array<double,9> angles{
+            0.0, -request.max_orbit_rad, request.max_orbit_rad,
+            -request.max_orbit_rad*.75, request.max_orbit_rad*.75,
+            -request.max_orbit_rad*.5, request.max_orbit_rad*.5,
+            -request.max_orbit_rad*.25, request.max_orbit_rad*.25
         };
 
         for (double theta: angles){
@@ -535,6 +540,9 @@ NBVPlanner::debugCandidates(
             ProfileViewCandidate candidate;
             candidate.nominal_cam_pose.linear() = R;
             candidate.nominal_cam_pose.translation() = camera_position;
+            if (!withinProfileViewEnvelope(request,candidate.nominal_cam_pose) ||
+                nearestViewSeparation(request,candidate.nominal_cam_pose)<request.min_view_separation_rad)
+                continue;
             candidate.view_constraints = makePoseConstraints(request,candidate);
             result.push_back(candidate);
             if(static_cast<std::size_t>(result.size())>= request.num_candidates) break;
@@ -554,6 +562,19 @@ double NBVPlanner::predictedCoverageGain(
 
         const auto& samples = observation.coverage();
         if (samples.empty()) return gain;
+        SectionEdges edges;
+        for(const auto& primitive:observation.match().profile.boundary) {
+            if(const auto* line=std::get_if<hb_perception::LineSegment2D>(&primitive))
+                edges.emplace_back(line->a.cast<double>(),line->b.cast<double>());
+            else return 0.0; // Do not claim visibility for unsupported curved sections.
+        }
+        const auto visible=[&](const Eigen::Isometry3d& pose,const Eigen::Vector3d& point,
+                               const Eigen::Vector3d& normal,const Eigen::Vector2d& local) {
+            if(!profileInFrustum(pose,point,request.horizontal_fov_rad,request.vertical_fov_rad,request.depth_range)) return false;
+            if(normal.dot(pose.translation()-point)<=0) return false;
+            const Eigen::Vector3d camera_local=request.world_from_member.inverse()*pose.translation();
+            return profileRayVisible(camera_local.head<2>(),local,edges);
+        };
         const Eigen::Vector3d& camera = camera_pose.translation();
         for (const auto& sample: samples){
 
@@ -569,6 +590,7 @@ double NBVPlanner::predictedCoverageGain(
                 continue;
             }
             n_world.normalize();
+            if(!visible(camera_pose,p_world,n_world,p_local.head<2>())) continue;
 
             Eigen::Vector3d toward_cam = camera - p_world;
 
@@ -582,7 +604,15 @@ double NBVPlanner::predictedCoverageGain(
 
 
             const double missing = 1.0 - std::clamp(static_cast<double>(sample.support),0.0,1.0);
-            gain += missing * facing;
+            double novelty=1.0;
+            for(const auto& previous:request.visited_camera_poses) {
+                if(!visible(previous,p_world,n_world,p_local.head<2>())) continue;
+                const auto old_ray=(previous.translation()-p_world).normalized();
+                const double angle=std::acos(std::clamp(old_ray.dot(toward_cam),-1.0,1.0));
+                const double fraction=std::clamp(angle/request.novelty_angle_rad,0.0,1.0);
+                novelty=std::min(novelty,fraction*fraction);
+            }
+            gain += missing * facing * novelty;
 
 
         }
@@ -643,8 +673,8 @@ std::optional<ProfileViewSolution> NBVPlanner::plan(
         -std::numeric_limits<double>::infinity();
 
     // Initial conservative limits for inspection.
-    constexpr double max_joint_delta_rad = 1.0;
-    constexpr double max_total_joint_delta_rad = 3.0;
+    const double max_joint_delta_rad = request.max_step_joint_delta;
+    const double max_total_joint_delta_rad = request.max_step_joint_total;
 
     double gain_weight = request.exploration_weight;
     double motion_weight = request.motion_weight;
@@ -726,6 +756,11 @@ std::optional<ProfileViewSolution> NBVPlanner::plan(
 
         if (!std::isfinite(gain))
             continue;
+        if(gain<request.min_information_gain) {
+            RCLCPP_INFO(rclcpp::get_logger("NBVPlanner"),
+                "[NBV GAIN REJECT] visible_novel_gain=%.4f minimum=%.4f",gain,request.min_information_gain);
+            continue;
+        }
 
         // Same basic philosophy as transit_planner:
         // discourage concentration of motion
@@ -744,9 +779,12 @@ std::optional<ProfileViewSolution> NBVPlanner::plan(
             2.0 * maximum_joint_travel +
             excess_weight * excess * excess;
 
-        const double score =
-            gain_weight * gain -
-            motion_weight * motion_cost;
+        const double separation = nearestViewSeparation(request,solution->candidate.actual_cam_pose);
+        double home_cost=0.0;
+        for (std::size_t i=0; i<q_target.size(); ++i)
+            home_cost+=std::abs(q_target[i]-request.home_joints[i]);
+        const double score = gain_weight*gain + request.diversity_weight*separation -
+            motion_weight*(motion_cost+0.5*home_cost);
 
         solution->candidate.predicted_gain = gain;
         solution->candidate.motion_cost = motion_cost;
@@ -756,12 +794,12 @@ std::optional<ProfileViewSolution> NBVPlanner::plan(
             rclcpp::get_logger("NBVPlanner"),
             "NBV candidate: gain=%.4f "
             "joint_total=%.3f joint_max=%.3f "
-            "cost=%.3f score=%.3f",
+            "cost=%.3f score=%.3f separation_deg=%.1f home_total=%.3f",
             gain,
             total_travel,
             maximum_joint_travel,
             motion_cost,
-            score);
+            score, separation*180.0/M_PI, home_cost);
 
         if (score > best_score)
         {
@@ -775,7 +813,7 @@ std::optional<ProfileViewSolution> NBVPlanner::plan(
         RCLCPP_WARN(
             rclcpp::get_logger("NBVPlanner"),
             "No NBV candidate satisfies "
-            "joint-motion limits");
+            "home/step/orbit/diversity limits or IK/collision checks");
     }
 
     return best;
@@ -788,7 +826,7 @@ double NBVPlanner::predictedInformationGain(
         const hb_perception::ProfileObservationModel& observation
     )const{
 
-        return predictedCoverageGain(request,solution.candidate.nominal_cam_pose,observation);
+        return predictedCoverageGain(request,solution.candidate.actual_cam_pose,observation);
         
 
     }
@@ -837,7 +875,7 @@ moveit_msgs::msg::Constraints NBVPlanner::makePoseConstraints(
             orn_constraint.orientation.z = q.z();
             orn_constraint.orientation.w = q.w();
 
-            orn_constraint.absolute_x_axis_tolerance = M_PI;
+            orn_constraint.absolute_x_axis_tolerance = request.roll_tol;
             orn_constraint.absolute_y_axis_tolerance = request.ang_tol;
             orn_constraint.absolute_z_axis_tolerance = request.ang_tol;
 
@@ -905,8 +943,8 @@ bool NBVPlanner::sampleConstraint(const moveit_msgs::msg::Constraints& constrain
                     cand_pose.linear() = cand_orn.toRotationMatrix();
                     moveit::core::RobotState ik_candidate(clean_reference);
                     std::vector<double> consistency_limits(joint_model_group_->getVariableCount(),
-                    2.0);
-                    if(!ik_candidate.setFromIK(joint_model_group_,cand_pose,camera_link_,consistency_limits,0.05)){
+                    request.max_step_joint_delta);
+                    if(!ik_candidate.setFromIK(joint_model_group_,cand_pose,camera_link_,consistency_limits,request.ik_timeout)){
                         // std::cerr<<"ik failed for sample "<<i<<std::endl;
                         continue;
                     }
@@ -917,6 +955,14 @@ bool NBVPlanner::sampleConstraint(const moveit_msgs::msg::Constraints& constrain
                     if(!p_scene->isStateConstrained(ik_candidate,constraints)) continue;
 
 
+                    std::vector<double> q, previous;
+                    ik_candidate.copyJointGroupPositions(joint_model_group_,q);
+                    clean_reference.copyJointGroupPositions(joint_model_group_,previous);
+                    if (!withinJointEnvelope(q,request.home_joints,request.max_home_joint_delta,request.max_home_joint_total) ||
+                        !withinJointEnvelope(q,previous,request.max_step_joint_delta,request.max_step_joint_total)) continue;
+                    const auto& actual=ik_candidate.getGlobalLinkTransform(camera_link_);
+                    if (!withinProfileViewEnvelope(request,actual) ||
+                        nearestViewSeparation(request,actual)<request.min_view_separation_rad) continue;
                     double cost = dq_cost(clean_reference, ik_candidate, joint_model_group_);
                     if (cost<best_cost){
                         best_cost = cost;

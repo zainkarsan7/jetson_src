@@ -223,6 +223,12 @@ ament_export_dependencies(
 )
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  # Exhaustive reflected/quarter-turn search is intentionally slow on the Jetson.
+  ament_add_gtest(profile_selection_test test/profile_selection_test.cpp TIMEOUT 600)
+  target_link_libraries(profile_selection_test hb_perception)
+  ament_add_gtest(profile_pose_test test/profile_pose_test.cpp)
+  target_link_libraries(profile_pose_test hb_perception)
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files

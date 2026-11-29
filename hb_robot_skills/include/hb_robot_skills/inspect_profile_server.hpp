@@ -30,6 +30,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <std_msgs/msg/float64.hpp>
+#include <std_msgs/msg/string.hpp>
 
 #include <hb_robot_interfaces/action/inspect_profile.hpp>
 #include <hb_robot_interfaces/srv/approve_motion.hpp>
@@ -88,6 +89,9 @@ private:
 
         float coverage = 0.0f;
         bool sufficient = false;
+        bool identity_separated = false;
+        std::vector<hb_perception::ProfileMatch> ranked;
+        std::string selection_reason;
     };
 
     rclcpp_action::GoalResponse handleGoal(
@@ -121,7 +125,8 @@ private:
     planToState(
         const moveit::core::RobotState& start,
         const moveit::core::RobotState& target,
-        const bool return_home = false
+        const bool return_home = false,
+        const motion::ProfileInspectionRequest* view_policy = nullptr
     );
 
     motion::ProfileInspectionRequest
@@ -243,13 +248,19 @@ private:
     double acquisition_timeout_ = 5.0;
     double commit_timeout_ = 10.0;
 
-    float rms_target_ = 0.01f;
-    float inlier_fraction_target_ = 0.4f;
+    float rms_target_ = 0.004f;
+    float inlier_fraction_target_ = 0.6f;
     float coverage_target_ = 0.4f;
 
+    motion::ProfileInspectionRequest nbv_policy_;
+    int min_distinct_views_ = 3;
+    double min_model_margin_m_ = 0.00075;
+    double min_model_relative_margin_ = 0.15;
+    std::string expected_profile_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr selection_pub_;
     double exploration_weight_ = 100.0;
 
-    double motion_weight_ = 0.001;
+    double motion_weight_ = 0.5;
     double inspection_pos_tol_ = 0.03;
     double inspection_ang_tol_ = 0.1;
         

@@ -360,7 +360,7 @@ float ProfileMatcher::transformCost(
 }
 std::vector<Eigen::Isometry2f>
 ProfileMatcher::canonicalTransforms(
-    const SectionModel& section) const
+    const SectionModel& section, const ProfileModel& profile) const
 {
     std::vector<Eigen::Isometry2f> transforms;
 
@@ -482,7 +482,39 @@ ProfileMatcher::canonicalTransforms(
     }
 
 
-    return transforms;
+    if (!params_.reduce_symmetric_seeds) return transforms;
+    // Only discard a seed when its complete line boundary is identical to an
+    // earlier seed. Endpoint order is immaterial; arc/unknown geometry keeps
+    // the original hypotheses. IPN retains 0 and 90 degrees (8 -> 2 seeds).
+    const auto equivalent = [&](const Eigen::Matrix2f& a, const Eigen::Matrix2f& b) {
+        if (profile.boundary.empty()) return false;
+        std::vector<bool> used(profile.boundary.size(), false);
+        for (const auto& primitive : profile.boundary) {
+            const auto* line = std::get_if<LineSegment2D>(&primitive);
+            if (!line) return false;
+            bool found = false;
+            for (std::size_t j=0; j<profile.boundary.size(); ++j) {
+                const auto* other = std::get_if<LineSegment2D>(&profile.boundary[j]);
+                if (!other || used[j]) continue;
+                const auto close = [](const Eigen::Vector2f& p, const Eigen::Vector2f& q) {
+                    return (p-q).norm() < 1e-6f;
+                };
+                if ((close(a*line->a,b*other->a) && close(a*line->b,b*other->b)) ||
+                    (close(a*line->a,b*other->b) && close(a*line->b,b*other->a))) {
+                    found=true; used[j]=true; break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    };
+    std::vector<Eigen::Isometry2f> unique;
+    for (const auto& seed : transforms) {
+        if (std::none_of(unique.begin(), unique.end(), [&](const auto& previous) {
+                return equivalent(seed.linear(), previous.linear());
+            })) unique.push_back(seed);
+    }
+    return unique;
 }
 
 ProfileMatch ProfileMatcher::fitCand(const SectionModel& section, 
@@ -494,7 +526,7 @@ ProfileMatch ProfileMatcher::fitCand(const SectionModel& section,
 
 
     const auto seeds =
-        canonicalTransforms(section);
+        canonicalTransforms(section, profile);
 
     if (seeds.empty()) {
         return best;
@@ -658,6 +690,41 @@ ProfileMatch ProfileMatcher::fitCand(const SectionModel& section,
             }
         }
     }
+
+    // The old 5 mm / 2 degree grid leaves quantization error comparable to
+    // the differences between nearby section sizes. Refine the winning basin
+    // to sub-millimetre resolution; the full coarse search still runs first.
+    const auto refine = [&](const Eigen::Isometry2f& origin) {
+        auto local_best=origin;
+        float local_cost=transformCost(section,profile,local_best);
+        float translation_step=params_.translation_step*0.5f;
+        float rotation_step=params_.rotation_step*0.5f;
+        for (int level=0; level<4; ++level) {
+            for (int iteration=0; iteration<12; ++iteration) {
+                auto next=local_best;
+                float next_cost=local_cost;
+                for (int axis=0; axis<3; ++axis) for (float sign : {-1.0f,1.0f}) {
+                    auto candidate=local_best;
+                    if (axis<2) candidate.translation()[axis]+=sign*translation_step;
+                    else candidate.linear()=Eigen::Rotation2Df(sign*rotation_step).toRotationMatrix()*candidate.linear();
+                    const Eigen::Matrix2f relative=candidate.linear()*origin.linear().transpose();
+                    if ((candidate.translation()-origin.translation()).cwiseAbs().maxCoeff()>params_.translation_step ||
+                        std::abs(std::atan2(relative(1,0),relative(0,0)))>params_.rotation_step) continue;
+                    const float cost=transformCost(section,profile,candidate);
+                    if (cost<next_cost) {next_cost=cost;next=candidate;}
+                }
+                if (next_cost>=local_cost-1e-9f) break;
+                local_cost=next_cost;local_best=next;
+            }
+            translation_step*=0.5f;rotation_step*=0.5f;
+        }
+        if (local_cost<best_cost) {best_cost=local_cost;best_transform=local_best;}
+    };
+    refine(best_transform);
+    // A thin web may make the coarse grid favor a tilted, worse basin over a
+    // centered axis-aligned fit. Also refine each distinct canonical seed so
+    // discretization does not manufacture evidence for one nominal size.
+    for (const auto& seed:seeds) refine(seed);
 
     /*
      * Generate residuals / support only once for the final
