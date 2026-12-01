@@ -2,10 +2,69 @@
 #include <moveit_msgs/msg/robot_trajectory.hpp>
 #include <rclcpp/duration.hpp>
 #include <array>
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace hb_robot_skills::motion {
+// Per-joint accumulated travel beyond the direct, UNWRAPPED endpoint change.
+// A cost penalty alone must not admit multi-turn detours when all other plans fail.
+inline double maximumExcessJointTravel(const moveit_msgs::msg::RobotTrajectory& path) {
+  const auto& t=path.joint_trajectory;
+  const auto invalid=std::numeric_limits<double>::infinity();
+  if(t.joint_names.empty() || t.points.empty()) return invalid;
+  for(const auto& p:t.points) {
+    if(p.positions.size()!=t.joint_names.size()) return invalid;
+    for(const auto q:p.positions) if(!std::isfinite(q)) return invalid;
+  }
+  double maximum=0;
+  for(size_t j=0;j<t.joint_names.size();++j) {
+    double travel=0;
+    for(size_t i=1;i<t.points.size();++i)
+      travel+=std::abs(t.points[i].positions[j]-t.points[i-1].positions[j]);
+    maximum=std::max(maximum,travel-std::abs(t.points.back().positions[j]-t.points.front().positions[j]));
+  }
+  return maximum;
+}
+
+// Reverse a stopped joint route without asking a sampling planner to rediscover
+// it. Callers must recheck the actual start and the current collision scene.
+inline moveit_msgs::msg::RobotTrajectory reverseStoppedTrajectory(
+    const moveit_msgs::msg::RobotTrajectory& input) {
+  const auto& src=input.joint_trajectory;
+  if(src.joint_names.empty() || src.points.empty() || !input.multi_dof_joint_trajectory.points.empty())
+    throw std::runtime_error("Cannot reverse an empty or multi-DOF station route");
+  int64_t previous=-1;
+  for(const auto& p:src.points) {
+    const auto time=rclcpp::Duration(p.time_from_start).nanoseconds();
+    if(p.positions.size()!=src.joint_names.size() || time<0 || time<=previous ||
+        (!p.velocities.empty() && p.velocities.size()!=src.joint_names.size()) ||
+        (!p.accelerations.empty() && p.accelerations.size()!=src.joint_names.size()))
+      throw std::runtime_error("Cannot reverse a malformed station route");
+    for(const auto* values:{&p.positions,&p.velocities,&p.accelerations})
+      for(const double value:*values) if(!std::isfinite(value))
+        throw std::runtime_error("Cannot reverse nonfinite station route data");
+    previous=time;
+  }
+  for(const auto* p:{&src.points.front(),&src.points.back()})
+    for(const double velocity:p->velocities) if(std::abs(velocity)>1e-4)
+      throw std::runtime_error("Station route reversal requires stopped endpoints");
+  auto out=input;
+  out.joint_trajectory.header.stamp=builtin_interfaces::msg::Time{};
+  out.joint_trajectory.points.clear();
+  const auto end=rclcpp::Duration(src.points.back().time_from_start);
+  for(auto i=src.points.rbegin();i!=src.points.rend();++i) {
+    auto p=*i;p.time_from_start=end-rclcpp::Duration(p.time_from_start);
+    for(auto& velocity:p.velocities) velocity=-velocity;
+    p.effort.clear(); // Feed-forward efforts cannot be inferred by time reversal.
+    out.joint_trajectory.points.push_back(std::move(p));
+  }
+  return out;
+}
+
 inline moveit_msgs::msg::RobotTrajectory spliceStoppedTrajectories(
     const moveit_msgs::msg::RobotTrajectory& a,const moveit_msgs::msg::RobotTrajectory& b) {
   auto out=a;auto& dst=out.joint_trajectory;const auto& src=b.joint_trajectory;

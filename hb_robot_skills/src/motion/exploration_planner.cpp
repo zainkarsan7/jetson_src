@@ -252,7 +252,8 @@ namespace hb_robot_skills::motion{
             const planning_scene::PlanningSceneConstPtr& scene,
             std::size_t max_solutions, double local_consistency, double station_joint_step,
             const std::function<bool(std::size_t, const Eigen::Isometry3d&)>& view_valid,
-            const std::function<bool()>& stopped) const {
+            const std::function<bool()>& stopped,
+            const std::function<bool(std::size_t, const moveit::core::RobotState&)>& state_valid) const {
             if (!scene || seeds.empty() || nominal_poses.empty() || !max_solutions ||
                 !std::isfinite(local_consistency) || local_consistency <= 0 ||
                 !std::isfinite(station_joint_step) || station_joint_step <= 0)
@@ -313,6 +314,9 @@ namespace hb_robot_skills::motion{
                 }
                 if (scene->isStateColliding(solution->robot_state, planning_group_)) {
                     ++result.stats.collision_rejected; return std::nullopt;
+                }
+                if (state_valid && !state_valid(index,solution->robot_state)) {
+                    ++result.stats.joint_rejected; return std::nullopt;
                 }
                 if (view_valid && !view_valid(index, solution->cam_pose)) {
                     ++result.stats.view_rejected; return std::nullopt;

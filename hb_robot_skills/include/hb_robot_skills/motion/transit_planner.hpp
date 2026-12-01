@@ -52,6 +52,9 @@ struct TransitPlannerOptions {
     // Optional private-scene request path. Empty retains the existing remote
     // MoveGroup pipeline. Validation alone does not change the planner's scene.
     std::function<moveit::core::MoveItErrorCode(MoveGroup&, MoveGroup::Plan&)> request_plan;
+    // Optional application-specific route bounds; apply to every portfolio
+    // candidate, including guided PTP, before it can become the chosen plan.
+    TransitValidator validate;
 
     // Maximum joint-space interpolation increment
     // for additional collision checking.

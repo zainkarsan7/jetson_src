@@ -10,6 +10,22 @@
 #include <utility>
 
 namespace hb_robot_skills {
+// Distance outside the established, unwrapped endpoint joint envelope. A cut
+// endpoint is on its own branch even when the other endpoint is >radius away.
+inline double cutStationBranchDistance(const std::vector<double>& q,
+    const std::vector<double>& approach,const std::vector<double>& retract) {
+  if(q.empty() || q.size()!=approach.size() || q.size()!=retract.size())
+    throw std::invalid_argument("Invalid cut branch joint vectors");
+  double distance=0;
+  for(size_t i=0;i<q.size();++i) {
+    if(!std::isfinite(q[i]) || !std::isfinite(approach[i]) || !std::isfinite(retract[i]))
+      throw std::invalid_argument("Nonfinite cut branch joint");
+    distance=std::max(distance,std::max(std::min(approach[i],retract[i])-q[i],
+                                      q[i]-std::max(approach[i],retract[i])));
+  }
+  return distance;
+}
+
 struct CutStationJointSample {
   std::string name;
   std::vector<double> positions;

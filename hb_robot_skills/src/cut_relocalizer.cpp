@@ -240,6 +240,13 @@ CutRelocalizer::Plan CutRelocalizer::transit(const State& a,const State& b,
   }
   motion::TransitPlannerOptions options;
   options.velocity_scaling=velocity_;options.acceleration_scaling=acceleration_;
+  options.validate=[&](const Plan& candidate) {
+    const double excess=motion::maximumExcessJointTravel(candidate.trajectory_);
+    if(excess<=2*station_radius_) return true;
+    RCLCPP_WARN(node_->get_logger(),"[CUT STATION TRANSIT REJECT] predicate=excess_joint_travel excess_rad=%.3f limit_rad=%.3f",
+        excess,2*station_radius_);
+    return false;
+  };
   options.guide_link=group_.getEndEffectorLink();options.scene=scene;
   const auto* jmg=a.getJointModelGroup(group_name_);
   auto home=a;home.setToDefaultValues(jmg,"inspection_home");
@@ -295,6 +302,8 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
       info.width,info.height,info.k[0],info.k[4],(node_->now()-calibration->stamp).seconds()*1000.0);
   const auto entry=first(cut.process.approach), exit=last(cut.process.retract), home=first(cut.transit_in);
   const auto* jmg=home.getJointModelGroup(group_name_);
+  std::vector<double> entry_q,exit_q;
+  entry.copyJointGroupPositions(jmg,entry_q);exit.copyJointGroupPositions(jmg,exit_q);
   const auto& names=jmg->getDefaultStateNames();
   if(std::find(names.begin(),names.end(),"inspection_home")==names.end())
     throw std::runtime_error("inspection_home is missing from the SRDF");
@@ -349,14 +358,16 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
     const auto optical_pose=state.getGlobalLinkTransform(camera_)*link_from_optical;
     const Eigen::Vector3d p=optical_pose.inverse()*target;
     const double entry_dq=jointMax(state,entry,jmg),exit_dq=jointMax(state,exit,jmg);
+    std::vector<double> candidate_q;state.copyJointGroupPositions(jmg,candidate_q);
+    const double branch_dq=cutStationBranchDistance(candidate_q,entry_q,exit_q);
     std::string failed;
     if(!state.satisfiesBounds(jmg)) {failed="joint_limits";++near_rejected;}
-    else if(entry_dq>station_radius_ || exit_dq>station_radius_) {failed="cut_joint_envelope";++near_rejected;}
+    else if(branch_dq>station_radius_) {failed="cut_joint_envelope";++near_rejected;}
     else if(scene->isStateColliding(state,group_name_)) {failed="collision";++collision_rejected;}
     else if(!(failed=viewFailure(optical_pose)).empty()) ++view_rejected;
     RCLCPP_INFO(node_->get_logger(),
-        "[CUT STATION CANDIDATE] feature=%s origin=%s candidate=%zu entry_dq=%.3f exit_dq=%.3f radius=%.3f target_in_camera=[%.3f %.3f %.3f] result=%s",
-        cut.name.c_str(),origin.c_str(),checked,entry_dq,exit_dq,station_radius_,p.x(),p.y(),p.z(),
+        "[CUT STATION CANDIDATE] feature=%s origin=%s candidate=%zu entry_dq=%.3f exit_dq=%.3f branch_dq=%.3f radius=%.3f target_in_camera=[%.3f %.3f %.3f] result=%s",
+        cut.name.c_str(),origin.c_str(),checked,entry_dq,exit_dq,branch_dq,station_radius_,p.x(),p.y(),p.z(),
         failed.empty()?"checking_connectors":failed.c_str());
     if(!failed.empty()) {last_failure="origin="+origin+" predicate="+failed;return {};}
     std::string stage="station_to_entry";
@@ -365,10 +376,18 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
       result.station_to_entry=transit(state,entry,scene,canceled);
       stage="exit_to_station";
       result.exit_to_station=transit(exit,state,scene,canceled);
-      stage="entry_to_station";
-      const auto entry_to_station=transit(entry,state,scene,canceled);
-      stage="station_to_exit";
-      const auto station_to_exit=transit(state,exit,scene,canceled);
+      // These are the same static-scene connectors in reverse, not two more
+      // stochastic planning problems. Preserve timings and stopped endpoints.
+      const auto reversed=[&](const Plan& forward) {
+        Plan reverse;moveit::core::robotStateToRobotStateMsg(last(forward),reverse.start_state_);
+        reverse.trajectory_=motion::reverseStoppedTrajectory(forward.trajectory_);
+        if(!scene->isPathValid(reverse.start_state_,reverse.trajectory_,group_name_))
+          throw std::runtime_error("Reversed station connector is invalid");
+        return reverse;
+      };
+      stage="reverse_checked_connectors";
+      const auto entry_to_station=reversed(result.station_to_entry);
+      const auto station_to_exit=reversed(result.exit_to_station);
       stage="reuse_nominal_home_routes";
       if(!cut.transit_out) throw std::runtime_error("Nominal return-home path missing");
       result.to_station=joinStationPlans(cut.transit_in,entry_to_station);
@@ -400,8 +419,6 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
   };
   // First try the existing cut branch directly, including its midpoint. No IK
   // is needed if the camera already has a usable feature view at those joints.
-  std::vector<double> entry_q,exit_q;
-  entry.copyJointGroupPositions(jmg,entry_q);exit.copyJointGroupPositions(jmg,exit_q);
   const auto direct=cutStationJointSamples(entry_q,exit_q);
   auto middle=entry;middle.setJointGroupPositions(jmg,direct.front().positions);middle.update();
   for(const auto& candidate:direct) {
@@ -416,6 +433,11 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
   };
   if((middle_optical.translation()-target).norm()>0.05)
     add("aim_from_midpoint",cutStationLookAt(middle_optical.translation(),target,middle_optical.linear()));
+  for(const auto& seed:std::vector<std::pair<const char*,const State*>>{{"aim_from_approach",&entry},{"aim_from_retract",&exit}}) {
+    const Eigen::Isometry3d pose=seed.second->getGlobalLinkTransform(camera_)*link_from_optical;
+    if((pose.translation()-target).norm()>0.05)
+      add(seed.first,cutStationLookAt(pose.translation(),target,pose.linear()));
+  }
   for(const auto& seed:std::vector<std::pair<const char*,const State*>>{
       {"normal_approach",&entry},{"normal_retract",&exit},{"normal_home_roll",&home}}) {
     const auto oriented=motion::inspectionStations(feature,world_from_cut,0.025,standoff_,
@@ -437,8 +459,7 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
   for(const auto& branch:nominal) {
     check(canceled);
     const auto began=std::chrono::steady_clock::now();
-    // Do not fill a six-solution quota before applying the TWO cut-endpoint
-    // joint envelopes. Retain this finite sample set, then filter/sort it here.
+    // Retain the finite sample set before applying the cut-branch envelope.
     const auto sampled=explorer.sampleViews(seeds,branch.second,request,scene,
         seeds.size()*(request.num_candidates+1),visible,canceled);
     if(sampled.stopped) check(canceled);
@@ -461,7 +482,7 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
   }
   // Distinguish a tight seed-consistency failure from a generally unreachable
   // nominal view. This finite probe widens only the solver search; acceptance
-  // still enforces the original radius relative to BOTH cut endpoints.
+  // still enforces the configured distance outside the established cut branch.
   auto probe=request;probe.num_candidates=0;probe.joint_delta=3.141592653589793;
   probe.ik_timeout=std::max(0.1,request.ik_timeout);
   const auto probed=explorer.sampleViews(seeds,stations.front().camera_poses.front(),probe,scene,
@@ -803,6 +824,17 @@ motion::ExecutableCut CutRelocalizer::adapt(const motion::ExecutableCut& nominal
   result.process.cut=plan(start,end,scene,"LIN",nominal.parameters.cut_speed_m_s,0.1,canceled);
   result.process.retract=plan(end,exit,scene,"LIN",nominal.parameters.retract_vel_m_s,0.1,canceled);
   result.transit_out=transit(exit,station,scene,canceled);
+  std::vector<double> branch_low,branch_high;
+  station.copyJointGroupPositions(jmg,branch_low);branch_high=branch_low;
+  for(const auto* p:{&nominal.process.approach,&nominal.process.cut,&nominal.process.retract}) {
+    auto state=first(*p);
+    for(const auto& point:p->trajectory_.joint_trajectory.points) {
+      for(size_t j=0;j<p->trajectory_.joint_trajectory.joint_names.size();++j)
+        state.setVariablePosition(p->trajectory_.joint_trajectory.joint_names[j],point.positions.at(j));
+      std::vector<double> q;state.copyJointGroupPositions(jmg,q);
+      for(size_t j=0;j<q.size();++j) {branch_low[j]=std::min(branch_low[j],q[j]);branch_high[j]=std::max(branch_high[j],q[j]);}
+    }
+  }
   // Verify branch proximity over EVERY generated waypoint, including the short
   // station edges; a planner may not take an unseen detour between close ends.
   for(const auto* p:{&result.transit_in,&result.process.approach,&result.process.cut,&result.process.retract,&*result.transit_out}) {
@@ -810,8 +842,9 @@ motion::ExecutableCut CutRelocalizer::adapt(const motion::ExecutableCut& nominal
     for(const auto& point:p->trajectory_.joint_trajectory.points) {
       for(size_t j=0;j<p->trajectory_.joint_trajectory.joint_names.size();++j)
         state.setVariablePosition(p->trajectory_.joint_trajectory.joint_names[j],point.positions[j]);
-      if(jointMax(state,station,jmg)>station_radius_+adapt_radius_)
-        throw std::runtime_error("Adapted path leaves station configuration neighbourhood");
+      std::vector<double> q;state.copyJointGroupPositions(jmg,q);
+      if(cutStationBranchDistance(q,branch_low,branch_high)>station_radius_+adapt_radius_)
+        throw std::runtime_error("Adapted path leaves established cut/station joint envelope");
     }
   }
   // Each process phase must stay near its original joint path, not merely near

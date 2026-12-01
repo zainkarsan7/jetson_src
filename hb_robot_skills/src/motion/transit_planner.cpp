@@ -855,6 +855,7 @@ std::optional<MoveGroup::Plan> planTransit(
     const auto score = [&](const Plan& plan)
         -> std::optional<Metrics>
     {
+        if (options.validate && !options.validate(plan)) return std::nullopt;
         const auto& jt = plan.trajectory_.joint_trajectory;
 
         if (jt.points.empty() || jt.joint_names.empty())

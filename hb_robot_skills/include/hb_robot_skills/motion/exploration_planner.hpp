@@ -104,7 +104,7 @@ class ExplorationPlanner{
         struct SamplingResult {
             std::vector<ViewSolution> views;
             std::size_t candidates = 0, ik_attempts = 0, ik_failed = 0;
-            std::size_t collision_rejected = 0, view_rejected = 0, duplicates = 0;
+            std::size_t collision_rejected = 0, view_rejected = 0, joint_rejected = 0, duplicates = 0;
             bool stopped = false;
         };
         struct SweepSamplingResult {
@@ -120,7 +120,8 @@ class ExplorationPlanner{
             const planning_scene::PlanningSceneConstPtr& scene,
             std::size_t max_solutions, double local_consistency, double station_joint_step,
             const std::function<bool(std::size_t, const Eigen::Isometry3d&)>& view_valid = {},
-            const std::function<bool()>& stopped = {}) const;
+            const std::function<bool()>& stopped = {},
+            const std::function<bool(std::size_t, const moveit::core::RobotState&)>& state_valid = {}) const;
             
         // The same sampler and IK implementation as solveView, retaining
         // multiple branches for a downstream route graph instead of one winner.

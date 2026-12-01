@@ -209,6 +209,8 @@ bool latchObservedMotionStop(const char* reason);
         using RelocalizeHandle = rclcpp_action::ServerGoalHandle<RelocalizeCut>;
         rclcpp_action::Server<RelocalizeCut>::SharedPtr relocalize_server_;
         rclcpp::Publisher<CutLocalContext>::SharedPtr local_context_pub_;
+        rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr local_cut_markers_pub_;
+        rclcpp::Publisher<moveit_msgs::msg::DisplayTrajectory>::SharedPtr local_cut_trajectory_pub_;
         void initializeRelocalization();
         void relocalizeCut(const std::shared_ptr<RelocalizeHandle>& handle);
         std::string relocalizationMotionFailure(const TaskState& expected) const;

@@ -109,7 +109,7 @@ public:
     for (const double v : {delta_, min_observation_, settle_timeout_, settle_hold_,
          settle_window_, accel_rms_limit_, gyro_rms_limit_, max_sample_age_, start_tolerance_, planning_time_})
       if (!std::isfinite(v)) throw std::invalid_argument("Non-finite experiment parameter");
-    if (nominal_targets_.empty() || joint_names_.size() > 6 || !(delta_ > 0 && delta_ <= 0.15) ||
+    if (nominal_targets_.empty() || joint_names_.size() > 6 || !(delta_ > 0 && delta_ <= delta_max_) ||
         repetitions_ < 1 || repetitions_ > 5 || scales_.empty() ||
         !std::all_of(scales_.begin(), scales_.end(), [](double v){return std::isfinite(v) && v > 0 && v <= 0.5;}) ||
         min_observation_ < 0 ||
@@ -850,6 +850,7 @@ private:
   std::string group_,home_;
   std::vector<std::string> nominal_targets_,joint_names_;
   std::vector<double> scales_,accel_scales_;
+  double delta_max_ = 1.0;
   double delta_,min_observation_,settle_timeout_,settle_hold_,settle_window_;
   double accel_rms_limit_,gyro_rms_limit_,max_sample_age_,start_tolerance_,planning_time_;
   double imu_dropout_grace_=1.0;

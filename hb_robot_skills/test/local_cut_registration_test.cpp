@@ -10,6 +10,49 @@
 using namespace hb_robot_skills;
 using namespace hb_robot_skills::local_registration;
 
+TEST(LocalStation, DetourLimitRejectsLoopsWithoutPenalizingDirectUnwrappedTravel) {
+  moveit_msgs::msg::RobotTrajectory path;path.joint_trajectory.joint_names={"wrist"};
+  const auto add=[&](double q){trajectory_msgs::msg::JointTrajectoryPoint p;p.positions={q};path.joint_trajectory.points.push_back(p);};
+  add(6.0);add(6.2);add(6.4);
+  EXPECT_NEAR(motion::maximumExcessJointTravel(path),0.0,1e-12);
+  add(12.0);add(0.0);add(6.4);
+  EXPECT_GT(motion::maximumExcessJointTravel(path),20.0);
+  path.joint_trajectory.points.back().positions.clear();
+  EXPECT_FALSE(std::isfinite(motion::maximumExcessJointTravel(path)));
+}
+
+TEST(LocalStation, EstablishedEndpointsDoNotNeedIntersectingRadiusBalls) {
+  const std::vector<double> entry{6.0,-1.0},exit{8.4,-.6};
+  EXPECT_DOUBLE_EQ(cutStationBranchDistance(entry,entry,exit),0.0);
+  EXPECT_DOUBLE_EQ(cutStationBranchDistance(exit,entry,exit),0.0);
+  EXPECT_DOUBLE_EQ(cutStationBranchDistance({7.2,-.8},entry,exit),0.0);
+  EXPECT_NEAR(cutStationBranchDistance({5.8,-.8},entry,exit),.2,1e-12);
+  EXPECT_GT(cutStationBranchDistance({6.0-2*M_PI,-1},entry,exit),6.0);
+  EXPECT_THROW(cutStationBranchDistance({1},entry,exit),std::invalid_argument);
+}
+
+TEST(LocalStation, ReverseCheckedRoutePreservesGeometryAndTimeDerivatives) {
+  moveit_msgs::msg::RobotTrajectory path;path.joint_trajectory.joint_names={"j"};
+  trajectory_msgs::msg::JointTrajectoryPoint p;
+  p.positions={0};p.velocities={0};p.accelerations={.2};p.time_from_start.sec=0;
+  path.joint_trajectory.points.push_back(p);
+  p.positions={.4};p.velocities={.3};p.accelerations={.1};p.time_from_start.sec=1;
+  path.joint_trajectory.points.push_back(p);
+  p.positions={1};p.velocities={0};p.accelerations={-.2};p.time_from_start.sec=3;
+  path.joint_trajectory.points.push_back(p);
+  const auto reversed=motion::reverseStoppedTrajectory(path);
+  const auto& points=reversed.joint_trajectory.points;
+  ASSERT_EQ(points.size(),3u);EXPECT_DOUBLE_EQ(points.front().positions[0],1);
+  EXPECT_EQ(points.front().time_from_start.sec,0);EXPECT_EQ(points[1].time_from_start.sec,2);
+  EXPECT_EQ(points.back().time_from_start.sec,3);EXPECT_DOUBLE_EQ(points[1].velocities[0],-.3);
+  EXPECT_DOUBLE_EQ(points[1].accelerations[0],.1);
+  EXPECT_EQ(motion::reverseStoppedTrajectory(reversed).joint_trajectory.points,path.joint_trajectory.points);
+  path.joint_trajectory.points.back().velocities={.2};
+  EXPECT_THROW(motion::reverseStoppedTrajectory(path),std::runtime_error);
+  path.joint_trajectory.points.back().velocities={0};path.joint_trajectory.points[1].time_from_start.sec=0;
+  EXPECT_THROW(motion::reverseStoppedTrajectory(path),std::runtime_error);
+}
+
 TEST(LocalStation, MidpointPreservesTheSolvedUnwrappedJointBranch) {
   const auto samples=cutStationJointSamples({6.0,-1.0},{6.2,-.6});
   ASSERT_EQ(samples.size(),5u);EXPECT_EQ(samples.front().name,"midpoint");

@@ -1,7 +1,7 @@
 inspect_profile_server:
   ros__parameters:
     # Leave empty for identification. Set IPN_160 only when the stock size is known.
-    expected_profile: ""
+    expected_profile: "IPN_160"
     # Early-stop targets only; the last usable fit is returned at the view limit.
     profile_min_distinct_views: 3
     profile_min_model_margin_m: 0.00075

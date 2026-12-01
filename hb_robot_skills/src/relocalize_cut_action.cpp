@@ -1,10 +1,77 @@
 #include "hb_robot_skills/cut_profile_server.hpp"
 #include "hb_robot_skills/workpiece_commit_validation.hpp"
+#include "hb_robot_skills/motion/stopped_transit_join.hpp"
 #include <moveit/robot_state/conversions.h>
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
 #include <sstream>
 
 namespace hb_robot_skills {
 using namespace std::chrono_literals;
+namespace {
+// Draw FK of the actual adapted process trajectory, not a transformed copy of
+// the nominal marker. Height-controller extension is not part of this arm plan.
+visualization_msgs::msg::MarkerArray localCutMarkers(
+    const moveit::core::RobotModelConstPtr& model,const std::string& link,
+    const motion::ExecutableCut& cut,const CutLocalContext& context,
+    const std::string& plan_id,const std::vector<hb_robot::recovery::Interval>& intervals,
+    const rclcpp::Time& stamp) {
+  using Marker=visualization_msgs::msg::Marker;
+  visualization_msgs::msg::MarkerArray out;
+  Marker clear;clear.action=Marker::DELETEALL;out.markers.push_back(clear);
+  if(!model->hasLinkModel(link)) throw std::runtime_error("Local preview TCP link unavailable");
+  const auto& variables=model->getVariableNames();
+  int id=0;
+  const auto add=[&](const auto& plan,const char* phase,float red,float green,float blue) {
+    Marker line;
+    line.header.frame_id=model->getModelFrame();line.header.stamp=stamp;
+    line.ns=std::string("relocalized_")+phase;line.id=id++;
+    line.type=Marker::LINE_STRIP;line.action=Marker::ADD;line.pose.orientation.w=1;
+    line.scale.x=0.0015;line.color.r=red;line.color.g=green;line.color.b=blue;line.color.a=1;
+    moveit::core::RobotState state(model);state.setToDefaultValues();
+    moveit::core::robotStateMsgToRobotState(plan.start_state_,state);
+    const auto& trajectory=plan.trajectory_.joint_trajectory;
+    for(const auto& point:trajectory.points) {
+      if(point.positions.size()!=trajectory.joint_names.size())
+        throw std::runtime_error("Malformed local preview trajectory");
+      for(size_t j=0;j<point.positions.size();++j) {
+        if(!std::isfinite(point.positions[j]) ||
+            std::find(variables.begin(),variables.end(),trajectory.joint_names[j])==variables.end())
+          throw std::runtime_error("Invalid local preview joint");
+        state.setVariablePosition(trajectory.joint_names[j],point.positions[j]);
+      }
+      state.update();const Eigen::Vector3d p=state.getGlobalLinkTransform(link).translation();
+      geometry_msgs::msg::Point position;position.x=p.x();position.y=p.y();position.z=p.z();
+      line.points.push_back(position);
+    }
+    if(line.points.empty()) throw std::runtime_error("Empty local preview process phase");
+    out.markers.push_back(line);
+    return line;
+  };
+  add(cut.process.approach,"approach",0.15f,0.55f,1.0f);
+  const auto cutting=add(cut.process.cut,"cut",1.0f,0.55f,0.0f);
+  add(cut.process.retract,"retract",0.7f,0.3f,1.0f);
+  for(size_t endpoint=0;endpoint<2;++endpoint) {
+    Marker label;label.header=cutting.header;label.ns="relocalized_labels";label.id=id++;
+    label.type=Marker::TEXT_VIEW_FACING;label.action=Marker::ADD;label.pose.orientation.w=1;
+    label.pose.position=endpoint?cutting.points.back():cutting.points.front();
+    label.pose.position.z+=0.015;label.scale.z=0.009;
+    label.color=cutting.color;label.text=endpoint?"CUT END":"CUT START";
+    out.markers.push_back(label);
+  }
+  Marker title;title.header=cutting.header;title.ns="relocalized_labels";title.id=id++;
+  title.type=Marker::TEXT_VIEW_FACING;title.action=Marker::ADD;title.pose.orientation.w=1;
+  title.pose.position=cutting.points[cutting.points.size()/2];title.pose.position.z+=0.04;
+  title.scale.z=0.009;title.color=cutting.color;
+  std::ostringstream text;text<<"RELOCALIZED "<<context.feature_id<<" (planned "<<link<<")\n"<<plan_id;
+  text<<"\ncontext="<<context.context_id;
+  for(const auto& interval:intervals) if(interval.segment_id==context.feature_id)
+    text<<"\ns=["<<std::fixed<<std::setprecision(3)<<interval.s0<<", "<<interval.s1<<"]";
+  title.text=text.str();out.markers.push_back(title);
+  return out;
+}
+} // namespace
 // Used only for admission/physical station motion, never for stationary processing.
 std::string CutProfileServer::relocalizationMotionFailure(const TaskState& expected) const {
   const auto task=taskStateFreshness();
@@ -67,6 +134,14 @@ void CutProfileServer::initializeRelocalization() {
     relocalizer_=std::make_unique<CutRelocalizer>(shared_from_this(),*move_group_,
         transit_velocity_scaling_,transit_acceleration_scaling_);
     local_context_pub_=create_publisher<CutLocalContext>("/cut_profile/local_context",rclcpp::QoS(1).transient_local());
+    const auto preview_qos=rclcpp::QoS(1).reliable().transient_local();
+    local_cut_markers_pub_=create_publisher<visualization_msgs::msg::MarkerArray>(
+        "/cut_profile/relocalized_plan",preview_qos);
+    local_cut_trajectory_pub_=create_publisher<moveit_msgs::msg::DisplayTrajectory>(
+        "/cut_profile/relocalized_preview",preview_qos);
+    visualization_msgs::msg::MarkerArray clear;visualization_msgs::msg::Marker marker;
+    marker.action=visualization_msgs::msg::Marker::DELETEALL;clear.markers.push_back(marker);
+    local_cut_markers_pub_->publish(clear);
   }
   relocalize_server_=rclcpp_action::create_server<RelocalizeCut>(this,"relocalize_cut",
     [this](const auto&,auto goal) {
@@ -88,6 +163,12 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
   std::lock_guard<std::mutex> ownership(execution_mutex_);
   std::string phase="admission",first_guard_failure;
   std::optional<CutRelocalizer::MeasurementToken> stationary_session;
+  const auto clear_local_preview=[&] {
+    visualization_msgs::msg::MarkerArray clear;visualization_msgs::msg::Marker marker;
+    marker.action=visualization_msgs::msg::Marker::DELETEALL;clear.markers.push_back(marker);
+    if(local_cut_markers_pub_) local_cut_markers_pub_->publish(clear);
+    if(local_cut_trajectory_pub_) local_cut_trajectory_pub_->publish(moveit_msgs::msg::DisplayTrajectory{});
+  };
   auto result=std::make_shared<RelocalizeCut::Result>();
   result->plan_id=handle->get_goal()->plan_id;
   const auto finish=[&](const std::string& reason) {
@@ -103,6 +184,7 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
     else handle->abort(result);
   };
   try {
+    clear_local_preview();
     auto found=stored_plans_.find(result->plan_id);
     if(found==stored_plans_.end()) throw std::runtime_error("Stored feature plan not found");
     auto& stored=found->second;
@@ -153,10 +235,24 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
       planning_scene_monitor::LockedPlanningSceneRO locked(planning_scene_monitor_);
       return localCutScene(locked->diff(),CutLocalContext{});
     };
-    const auto publish=[&](const std::vector<CutRelocalizer::Plan>& plans) {
+    const auto publish=[&](const std::vector<CutRelocalizer::Plan>& plans,bool retain=false) {
       moveit_msgs::msg::DisplayTrajectory display;display.model_id=move_group_->getRobotModel()->getName();
       display.trajectory_start=plans.front().start_state_;
       for(const auto& p:plans) display.trajectory.push_back(p.trajectory_);
+      if(retain) {
+        // One continuous preview timeline makes every leg scrubbable, including
+        // the station return and home leg. It is never used for execution.
+        moveit_msgs::msg::RobotTrajectory joined;std::string error;
+        bool compatible=true;
+        for(const auto& p:plans) {
+          if(!p.trajectory_.multi_dof_joint_trajectory.points.empty() ||
+              !motion::appendStoppedJointTrajectory(joined.joint_trajectory,
+                  p.trajectory_.joint_trajectory,0.02,error)) {compatible=false;break;}
+        }
+        if(compatible) display.trajectory={std::move(joined)};
+        else RCLCPP_WARN(get_logger(),"[RELOCALIZED PREVIEW] retaining separate phases: %s",error.c_str());
+        local_cut_trajectory_pub_->publish(display);
+      }
       display_traj_pub_->publish(display);
     };
     auto parent=scene();
@@ -206,6 +302,7 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
       throw std::runtime_error("Reference changed before local acquisition");
     std::optional<CutLocalContext> completed_context;
     std::optional<motion::ExecutableCut> completed_cut;
+    std::string completed_id;
     RCLCPP_INFO(get_logger(),"[RELOCALIZE POLICY] stationary gaps hold/reacquire; observed movement invalidates measurement; motion watchdogs unchanged");
     for(unsigned attempt=1;rclcpp::ok();++attempt) {
       phase="stationary_wait";
@@ -231,10 +328,15 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
         // Publication can block: recheck continuity after publishing previews,
         // before making the plan executable or superseding its original parent.
         phase="local_handoff";
+        const std::string preview_id="cut_local_"+std::to_string(now().nanoseconds())+"_"+std::to_string(++next_plan_);
+        const auto markers=localCutMarkers(move_group_->getRobotModel(),plasma_link_,adjusted,
+            context,preview_id,stored.intervals,now());
         CutRelocalizer::Plan home;home.start_state_=context.home_start;home.trajectory_=context.home_trajectory;
-        publish({adjusted.transit_in,adjusted.process.approach,adjusted.process.cut,adjusted.process.retract,*adjusted.transit_out,home});
+        publish({adjusted.transit_in,adjusted.process.approach,adjusted.process.cut,adjusted.process.retract,*adjusted.transit_out,home},true);
+        local_cut_markers_pub_->publish(markers);
         local_context_pub_->publish(context);
         if(computation_canceled()) throw std::runtime_error("Local handoff canceled/invalidated");
+        completed_id=preview_id;
         completed_context=std::move(context);
         completed_cut=adjusted;
         break;
@@ -246,6 +348,7 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
           throw;
         }
       } catch(const StationaryMeasurementRetry& retry) {
+        clear_local_preview();
         stored.local_context=CutLocalContext{};
         result->local_context.localized=false;
         local_context_pub_->publish(result->local_context);
@@ -260,7 +363,7 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
     // Commit only after leaving the retry block: map insertion may invalidate
     // stored, and no subsequent exception may restart using that reference.
     const auto source_id=result->plan_id;
-    const std::string id="cut_local_"+std::to_string(now().nanoseconds())+"_"+std::to_string(++next_plan_);
+    const std::string id=completed_id;
     StoredPlan adapted=stored;
     adapted.executable.plan_id=id;adapted.executable.cuts={std::move(*completed_cut)};
     adapted.local_context=*completed_context;
@@ -268,8 +371,11 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
     stored_plans_.emplace(id,std::move(adapted));
     stored_plans_.at(source_id).superseded=true;
     result->plan_id=id;result->local_context=*completed_context;result->success=true;
+    RCLCPP_INFO(get_logger(),"[RELOCALIZED PREVIEW] feature=%s plan=%s context=%s markers=/cut_profile/relocalized_plan trajectory=/cut_profile/relocalized_preview; orange=cut blue=approach violet=retract; arm TCP, excludes live height extension",
+        completed_context->feature_id.c_str(),id.c_str(),completed_context->context_id.c_str());
     finish("Local plan stored; global scene unchanged. Adjusted cut awaits its own approval");
   } catch(const std::exception& error) {
+    clear_local_preview();
     std::string failure=error.what();
     bool invalidated=dynamic_cast<const StationaryMeasurementInvalidated*>(&error)!=nullptr;
     if(stationary_session) {

@@ -1,5 +1,7 @@
 #include "hb_robot_skills/kerf_depth_profile.hpp"
 #include "hb_robot_skills/local_cut_scene.hpp"
+#include "hb_robot_skills/local_cut_capture.hpp"
+#include "hb_robot_skills/motion/trajectory_splice.hpp"
 #include "hb_robot_skills/private_scene_planner.hpp"
 #include "hb_robot_skills/scheduling_diagnostics.hpp"
 #include "hb_robot_skills/isolated_callback_node.hpp"
@@ -102,6 +104,15 @@ public:
     local_seed_radius_ = positive("view_local_seed_radius_rad", 0.35);
     local_consistency_ = positive("view_local_ik_consistency_rad", 0.75);
     station_joint_step_ = positive("view_station_joint_step_rad", 0.35);
+    cut_station_radius_ = positive("view_cut_joint_radius_rad", 1.0);
+    const double excess_travel = positive("inspection_max_excess_joint_travel_rad", 3.141592653589793);
+    transit_options_.validate=[this,excess_travel](const Plan& plan) {
+      const double excess=motion::maximumExcessJointTravel(plan.trajectory_);
+      if(excess<=excess_travel) return true;
+      RCLCPP_WARN(get_logger(),"[KERF TRANSIT REJECT] predicate=excess_joint_travel excess_rad=%.3f limit_rad=%.3f; trying another route",
+          excess,excess_travel);
+      return false;
+    };
     direction_seed_names_ = declare_parameter<std::vector<std::string>>(
       "cut_geometry.direction_seed_states", {"cut_forward", "cut_down", "cut_up"});
     planning_timeout_ = positive("inspection_planning_timeout_s", 120.0);
@@ -997,7 +1008,29 @@ private:
           motion::PlanningBudgetScope::check("inspection feature sampling");
           std::size_t end=begin+1;
           while (end<stations.size() && stations[end].feature==stations[begin].feature) ++end;
+          const auto framed=[&](size_t index,const Eigen::Isometry3d& pose) {
+            const auto& station=stations[begin+index];
+            const Eigen::Vector3d outward=(station.camera_poses.front().translation()-station.target).normalized();
+            // A direct cut-joint candidate must remain on the visible side of
+            // this feature, just as the nominal standoff camera poses do.
+            return (pose.translation()-station.target).dot(outward)>0.005 && seesTarget(pose,station.target);
+          };
           std::vector<moveit::core::RobotState> bases;
+          std::vector<std::vector<double>> feature_joint_hints;
+          if(cached) for(size_t i=0;i<cached->states.size();++i) {
+            if(cached->features[i]!=stations[begin].feature) continue;
+            if(auto state=motion::inspectionSeedState(cached->states[i],*start,jmg)) {
+              std::vector<double> q;state->copyJointGroupPositions(jmg,q);feature_joint_hints.push_back(std::move(q));
+            }
+          }
+          const auto near_cut=[&](size_t,const moveit::core::RobotState& state) {
+            if(feature_joint_hints.empty()) return true; // Standalone inspection without cut hints.
+            std::vector<double> q;state.copyJointGroupPositions(jmg,q);
+            for(size_t i=0;i<feature_joint_hints.size();i+=2)
+              if(cutStationBranchDistance(q,feature_joint_hints[i],
+                  feature_joint_hints[std::min(i+1,feature_joint_hints.size()-1)])<=cut_station_radius_) return true;
+            return false;
+          };
           const auto add_seed = [&](const moveit::core::RobotState& state) {
             if (std::none_of(bases.begin(), bases.end(), [&](const auto& old) {
                 return old.distance(state,jmg)<0.02;
@@ -1036,19 +1069,76 @@ private:
           }
           std::vector<Eigen::Isometry3d> nominal;
           for (std::size_t i=begin; i<end; ++i) nominal.push_back(stations[i].camera_poses.front());
-          const auto sampled=explorer.sampleSweep(seeds, nominal, view_request, scene,
-            max_view_solutions_, local_consistency_, station_joint_step_,
-            [&](std::size_t i, const auto& pose) { return seesTarget(pose,stations[begin+i].target); }, canceled);
+          motion::ExplorationPlanner::SweepSamplingResult sampled;
+          // A solved cut endpoint is already a robot pose. Test its actual
+          // camera view before solving IK for a different nominal camera pose.
+          // Multi-station sweeps still use the continuous-branch sampler below.
+          if(end-begin==1 && cached) {
+            // A retry can still be sitting at a useful station. Check its
+            // actual camera view before requesting any new camera motion.
+            std::vector<moveit::core::RobotState> direct{*start};
+            for(size_t i=0;i<cached->states.size();++i) {
+              if(cached->features[i]!=stations[begin].feature) continue;
+              auto a=motion::inspectionSeedState(cached->states[i],*start,jmg);
+              if(!a) continue;
+              direct.push_back(*a);
+              // The publisher emits approach/retract pairs for each branch.
+              if(i+1<cached->states.size() && cached->features[i+1]==cached->features[i] && i%2==0) {
+                const auto b=motion::inspectionSeedState(cached->states[i+1],*start,jmg);
+                if(b) {
+                  std::vector<double> aq,bq;a->copyJointGroupPositions(jmg,aq);b->copyJointGroupPositions(jmg,bq);
+                  auto middle=*a;middle.setJointGroupPositions(jmg,cutStationJointSamples(aq,bq).front().positions);
+                  middle.update();direct.push_back(std::move(middle));
+                }
+              }
+            }
+            size_t checked=0,blocked=0,unframed=0;
+            for(const auto& state:direct) {
+              motion::PlanningBudgetScope::check("inspection existing cut station");
+              ++checked;
+              const Eigen::Isometry3d pose=state.getGlobalLinkTransform(camera_)*link_from_optical;
+              if(!state.satisfiesBounds(jmg) || !near_cut(0,state) || scene->isStateColliding(state,group_)) {++blocked;continue;}
+              if(!framed(0,pose)) {++unframed;continue;}
+              if(std::any_of(sampled.sweeps.begin(),sampled.sweeps.end(),[&](const auto& old) {
+                  return old.front().robot_state.distance(state,jmg)<0.02;})) continue;
+              motion::ViewSolution view(state);view.cam_pose=pose;view.nominal_pose=pose;
+              sampled.sweeps.push_back({std::move(view)});
+              if(sampled.sweeps.size()>=max_view_solutions_) break;
+            }
+            RCLCPP_INFO(get_logger(),"[KERF EXISTING STATIONS] feature=%s checked=%zu collision_or_bounds=%zu framing=%zu accepted=%zu IK=0",
+                stations[begin].feature.c_str(),checked,blocked,unframed,sampled.sweeps.size());
+          }
+          if(sampled.sweeps.empty()) sampled=explorer.sampleSweep(seeds, nominal, view_request, scene,
+              max_view_solutions_, local_consistency_, station_joint_step_,
+              framed, canceled,near_cut);
+          else if(sampled.sweeps.size()<max_view_solutions_) {
+            // Keep bounded alternatives if an established view has an obstructed
+            // connector. An optional IK timeout cannot erase the valid candidates.
+            try {
+              motion::PlanningBudget optional_sampling(3.0);
+              motion::PlanningBudgetScope optional_scope(optional_sampling);
+              auto alternatives=explorer.sampleSweep(seeds,nominal,view_request,scene,
+                  max_view_solutions_-sampled.sweeps.size(),local_consistency_,station_joint_step_,
+                  framed,canceled,near_cut);
+              sampled.stats=alternatives.stats;
+              sampled.continuation_failed=alternatives.continuation_failed;
+              for(auto& sweep:alternatives.sweeps) sampled.sweeps.push_back(std::move(sweep));
+            } catch(const motion::PlanningInterrupted& stopped) {
+              if(stopped.reason==motion::PlanningInterrupted::Reason::Canceled) throw;
+              motion::PlanningBudgetScope::check("inspection optional IK deadline");
+              RCLCPP_INFO(get_logger(),"[KERF EXISTING STATIONS] optional IK budget exhausted; retaining %zu established views",sampled.sweeps.size());
+            }
+          }
           const auto& stats=sampled.stats;
           if (stats.stopped) {
             finish(Action::Result::CANCELLED,"Inspection sweep canceled or live supervision lost"); return;
           }
           RCLCPP_INFO(get_logger(),
             "[KERF SWEEP] feature=%s stations=%zu middle=%zu seeds=%zu reused_cut=%zu poses=%zu "
-            "ik=%zu ik_failed=%zu collision=%zu framing=%zu continuation_failed=%zu branches=%zu",
+            "ik=%zu ik_failed=%zu collision=%zu framing=%zu joint_bound=%zu cut_radius=%.3f continuation_failed=%zu branches=%zu",
             stations[begin].feature.c_str(),end-begin,begin+(end-begin)/2+1,seeds.size(),reused,
             stats.candidates,stats.ik_attempts,stats.ik_failed,stats.collision_rejected,
-            stats.view_rejected,sampled.continuation_failed,sampled.sweeps.size());
+            stats.view_rejected,stats.joint_rejected,cut_station_radius_,sampled.continuation_failed,sampled.sweeps.size());
           motion::PlanningBudgetScope::check("inspection feature sampled");
           if (sampled.sweeps.empty()) {
             finish(Action::Result::PLANNING_FAILED,
@@ -1126,6 +1216,20 @@ private:
               options.home_joints.clear();
             }
             std::optional<Plan> plan;
+            // A single stationary view returning to its initial home has an
+            // already-checked inverse route. Prefer it to an unrelated OMPL
+            // search, which can find a multi-revolution detour for this edge.
+            if(!reuse_station && stations.size()==1 && edge.to==home_id && start->distance(*home,jmg)<0.005) {
+              for(const auto& retained:plans) {
+                const auto& outbound=graph.edge(retained.first);
+                if(outbound.from!=root || outbound.to!=edge.from) continue;
+                Plan reverse;moveit::core::robotStateToRobotStateMsg(*states[edge.from],reverse.start_state_);
+                reverse.trajectory_=motion::reverseStoppedTrajectory(retained.second.trajectory_);
+                plan=std::move(reverse);
+                RCLCPP_INFO(get_logger(),"[KERF ROUTE REUSE] return_home=reverse_checked_outbound; no return replanning");
+                break;
+              }
+            }
             if(reuse_station && edge.to==home_id) {
               Plan retained;retained.start_state_=goal->local_context.home_start;
               retained.trajectory_=goal->local_context.home_trajectory;plan=retained;
@@ -1138,12 +1242,29 @@ private:
               }
               if(first.distance(*shared_station,jmg)>1e-5 || last.distance(*home,jmg)>1e-5)
                 throw std::runtime_error("Stored home trajectory endpoint mismatch");
-            } else if(reuse_station && states[edge.from]->distance(*states[edge.to],jmg)<0.005) {
+            } else if(!plan && states[edge.from]->distance(*states[edge.to],jmg)<0.005) {
               Plan hold;moveit::core::robotStateToRobotStateMsg(*states[edge.from],hold.start_state_);
               hold.trajectory_.joint_trajectory.joint_names=jmg->getVariableNames();
               trajectory_msgs::msg::JointTrajectoryPoint point;
               states[edge.from]->copyJointGroupPositions(jmg,point.positions);
               hold.trajectory_.joint_trajectory.points.push_back(point);plan=hold;
+              RCLCPP_INFO(get_logger(),"[KERF ROUTE REUSE] already_at_target=1 target=%s; no transit planning or motion",
+                  edge.to==home_id?"inspection_home":"inspection_station");
+            } else if(reuse_station && edge.from==root && start->distance(*home,jmg)<0.005) {
+              // RecoverCut returned home. The checked station->home route also
+              // provides a home->station route; do not rediscover its IK branch.
+              Plan retained;moveit::core::robotStateToRobotStateMsg(*home,retained.start_state_);
+              retained.trajectory_=motion::reverseStoppedTrajectory(goal->local_context.home_trajectory);
+              const auto& t=retained.trajectory_.joint_trajectory;
+              auto first=*home,last=*home;
+              for(size_t j=0;j<t.joint_names.size();++j) {
+                first.setVariablePosition(t.joint_names[j],t.points.front().positions.at(j));
+                last.setVariablePosition(t.joint_names[j],t.points.back().positions.at(j));
+              }
+              if(first.distance(*home,jmg)>1e-5 || last.distance(*shared_station,jmg)>1e-5)
+                throw std::runtime_error("Reversed station home route endpoint mismatch");
+              plan=std::move(retained);
+              RCLCPP_INFO(get_logger(),"[KERF ROUTE REUSE] home_to_station=reverse_checked_home_leg; current scene checks and approval still required");
             }
             try {
               motion::PlanningBudget edge_budget(edge_budget_s);
@@ -1154,7 +1275,8 @@ private:
               motion::PlanningBudgetScope::check("inspection transit deadline");
               RCLCPP_WARN(get_logger(),"[KERF TRANSIT] edge=%zu exhausted %.1fs budget",edge_id,edge_budget_s);
             }
-            if (!plan || !scene->isPathValid(plan->start_state_,plan->trajectory_,group_) ||
+            if (!plan || (options.validate && !options.validate(*plan)) ||
+                !scene->isPathValid(plan->start_state_,plan->trajectory_,group_) ||
                 (reuse_station && !nominal_scene->isPathValid(plan->start_state_,plan->trajectory_,group_))) {
               edge.status=motion::TransitStatus::Invalid;
               complete=false;
@@ -1552,6 +1674,7 @@ private:
   std::mutex motion_command_mutex_;
   bool interrupted_ = false;   // state_mutex_
   bool motion_active_ = false; // state_mutex_, including execute() goal-response wait
+  double cut_station_radius_ = 1.0;
   std::string interruption_reason_;
   std::atomic<bool> shutting_down_{false};
 

@@ -1,8 +1,8 @@
 cut_profile_server:
   ros__parameters:
-    # One surface-normal displacement; preserves nominal TCP orientation and
-    # tangential coordinates. False restores the bounded six-DOF ICP mode.
-    relocalization.depth_only: true
+    # Fit observable translation/rotation of the selected feature with bounded
+    # point-to-plane ICP. True locks rotation and tangential translation again.
+    relocalization.depth_only: false
     relocalization.camera_link: camera_visor
     relocalization.rgbd_topic: /k4a/rgbd
     relocalization.platform_frame: HB_carriage
@@ -18,7 +18,9 @@ cut_profile_server:
     relocalization.station_samples: 16
     relocalization.station_ik_timeout_s: 0.05
     relocalization.adaptation_joint_radius_rad: 0.35
-    # First-trial envelope; adapted paths still require validation and approval.
+    # Maximum displacement at the workpiece origin: 50 mm; total rotation:
+    # 0.12 rad (6.9 deg), not a separate allowance per RPY axis.
+    # Adapted paths still require validation and approval.
     relocalization.max_translation_m: 0.05
     relocalization.max_rotation_rad: 0.12
     relocalization.max_rms_m: 0.004

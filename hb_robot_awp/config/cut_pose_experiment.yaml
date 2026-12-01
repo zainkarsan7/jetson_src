@@ -3,8 +3,8 @@ cut_pose_experiment:
     planning_group: manipulator
     home_named_target: inspection_home
     nominal_targets: [cut_forward_tilt, cut_down_tilt, cut_up_tilt]
-    velocity_scales: [0.05, 0.10]
-    acceleration_scales: [0.01, 0.02]
+    velocity_scales: [0.10]
+    acceleration_scales: [0.01]
     repetitions: 3
     configuration_snapshot_enabled: false
     configuration_reference_frame: innomaker_aruco_105

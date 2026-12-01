@@ -3685,6 +3685,41 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
         }
 
         result->success = true;
+        // Put the branches actually selected by the cut graph ahead of raw IK
+        // samples. InspectCut must not fill its seed quota from discarded cuts.
+        auto selected_seeds=inspection_seeds;
+        selected_seeds.features.clear();selected_seeds.states.clear();
+        for(const auto& feature:result->feature_plans) {
+            const auto found=stored_plans_.find(feature.plan_id);
+            if(found==stored_plans_.end()) continue;
+            for(const auto& cut:found->second.executable.cuts) {
+                for(const auto& endpoint:std::vector<std::pair<const moveit::planning_interface::MoveGroupInterface::Plan*,bool>>{
+                    {&cut.process.approach,false},{&cut.process.retract,true}}) {
+                    const auto& path=endpoint.first->trajectory_.joint_trajectory;
+                    if(path.points.empty()) continue;
+                    moveit::core::RobotState state(move_group_->getRobotModel());
+                    moveit::core::robotStateMsgToRobotState(endpoint.first->start_state_,state);
+                    const auto& point=endpoint.second?path.points.back():path.points.front();
+                    for(size_t j=0;j<path.joint_names.size();++j)
+                        state.setVariablePosition(path.joint_names[j],point.positions.at(j));
+                    sensor_msgs::msg::JointState joints;joints.name=seed_group->getVariableNames();
+                    state.copyJointGroupPositions(seed_group,joints.position);
+                    selected_seeds.features.push_back(cut.name);selected_seeds.states.push_back(std::move(joints));
+                }
+            }
+        }
+        const auto selected_seed_count=selected_seeds.states.size();
+        const std::set<std::string> selected_features(selected_seeds.features.begin(),selected_seeds.features.end());
+        // A discarded IK branch for a planned feature must not become an
+        // alternative inspection branch. Keep raw hints only for unplanned features.
+        for(size_t i=0;i<inspection_seeds.states.size();++i) {
+            if(selected_features.count(inspection_seeds.features[i])) continue;
+            selected_seeds.features.push_back(inspection_seeds.features[i]);
+            selected_seeds.states.push_back(inspection_seeds.states[i]);
+        }
+        selected_seeds.header.stamp=now();inspection_seeds_pub_->publish(selected_seeds);
+        RCLCPP_INFO(get_logger(),"[CUT INSPECTION SEEDS] selected_endpoints=%zu sampled_fallbacks=%zu; selected cut branches first",
+            selected_seed_count,selected_seeds.states.size()-selected_seed_count);
         if(relocalize_cut_) {
             TaskState live;
             if(!taskPermitsExecution(&live) || !hb_robot::recovery::sameVersions(live,planning_versions) ||

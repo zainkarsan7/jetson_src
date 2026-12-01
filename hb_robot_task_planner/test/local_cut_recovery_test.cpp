@@ -43,6 +43,18 @@ TEST(GoalAdmission, StaleTaskCanWaitButKnownPoseInvalidationCannot) {
   EXPECT_FALSE(c->admitGoal("RelocalizeCut"));EXPECT_FALSE(c->goal_retryable);
   EXPECT_NE(c->last_error.find("pose_valid"),std::string::npos);
 }
+TEST(GoalAdmission, StationaryInspectionWaitsBeyondFiveSecondsWithoutDispatching) {
+  auto c=liveAdmission();c->received=Clock::now()-2s;
+  EXPECT_FALSE(c->admitGoal("InspectKerf"));
+  EXPECT_TRUE(c->continueAdmissionWait("InspectKerf",60s));
+  EXPECT_TRUE(c->continueAdmissionWait("RelocalizeCut",60s));
+  EXPECT_FALSE(c->continueAdmissionWait("ExecuteCut",60s));
+  c->state.motion_fault_active=true;
+  EXPECT_FALSE(c->admitGoal("InspectKerf"));
+  EXPECT_FALSE(c->continueAdmissionWait("InspectKerf",60s));
+  c->state.motion_fault_active=false;c->received=Clock::now();
+  EXPECT_TRUE(c->admitGoal("InspectKerf"));
+}
 TEST(GoalAdmission, DeferralRetainsLedgerWithoutBlockingUncutFeatures) {
   auto c=liveAdmission();c->independent_batch=true;c->recovery_feature="top";c->execution_uncertain=true;
   c->feature_plans.push_back({"top","old",Context::FeaturePlanEntry::Status::RecoveredPendingInspection,""});

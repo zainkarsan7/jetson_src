@@ -204,6 +204,13 @@ struct Context {
     return false;
   }
 
+  bool continueAdmissionWait(const std::string& action,Clock::duration elapsed) const {
+    // No action has been sent. A communication lapse here is a cancellable
+    // hold, not an interrupted robot motion requiring another Escape command.
+    return goal_retryable && (action=="InspectKerf" || action=="RelocalizeCut" ||
+        elapsed<std::chrono::duration<double>(goal_admission_wait_s));
+  }
+
   bool admitGoal(const std::string& action) {
     std::lock_guard<std::mutex> lock(mutex);
     const auto now=Clock::now();
@@ -317,11 +324,12 @@ class ActionNode : public BT::StatefulActionNode {
       const auto deadline = std::chrono::duration<double>(
           planning ? context_->planning_action_timeout_s : 600.0);
       const bool acceptance_timeout = !handle_ && elapsed > 10s &&
-          (!sent_ || !goal_.valid() || goal_.wait_for(0s) != std::future_status::ready);
+          ((sent_ && (!goal_.valid() || goal_.wait_for(0s) != std::future_status::ready)) ||
+           (!sent_ && !client_->action_server_is_ready()));
       // Consume a ready terminal result before applying the local deadline.
       const bool result_ready = handle_ && result_.valid() &&
           result_.wait_for(0s) == std::future_status::ready;
-      if (!result_ready && (elapsed > deadline || acceptance_timeout)) {
+      if (!result_ready && ((sent_ && elapsed > deadline) || acceptance_timeout)) {
         context_->last_error = std::string(acceptance_timeout ?
             "Action acceptance deadline exceeded: " : "Action result deadline exceeded: ") + registrationName();
         if (context_->first_action_timeout.empty())
@@ -348,7 +356,7 @@ class ActionNode : public BT::StatefulActionNode {
         context_->last_error.clear();
         if (!build_(goal)){
           if(context_->last_error.empty()) context_->last_error = registrationName() + ": goal preconditions not satisfied";
-          if(context_->goal_retryable && elapsed<std::chrono::duration<double>(context_->goal_admission_wait_s)) {
+          if(context_->continueAdmissionWait(registrationName(),elapsed)) {
             if(last_admission_log_==Clock::time_point{} || Clock::now()-last_admission_log_>=1s) {
               RCLCPP_WARN(rclcpp::get_logger("bt_executor"),"[GOAL ADMISSION WAIT] %s; no goal dispatched",
                   context_->last_error.c_str());last_admission_log_=Clock::now();
@@ -377,6 +385,9 @@ class ActionNode : public BT::StatefulActionNode {
             client->async_cancel_goal(handle);
         };
 
+        // Transport/result deadlines begin at dispatch, not while waiting for
+        // fresh admission evidence. These are not motion-watchdog deadlines.
+        started_ = Clock::now();
         goal_ = client_->async_send_goal(goal, options);
         sent_ = true;
       }

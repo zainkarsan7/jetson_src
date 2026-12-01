@@ -4,13 +4,34 @@ Restart skills and the BT after building; running servers retain the old code
 and server-owned plans. Do not restart a server during motion. A new skills
 instance requires fresh planning.
 
-`config/cut_relocalization.yaml` now defaults `relocalization.depth_only: true`.
-The local fit estimates one signed displacement along the selected feature's
-nominal outward normal. It preserves orientation and tangential coordinates;
-the IMU attitude prior is not applied in this mode. It cannot repair incorrect
-profile dimensions, endpoints or a significant surface-angle error. Point-count,
-surface coverage, residual and displacement checks still apply. False restores
-the previous bounded ICP mode, including its optional attitude prior.
+`config/cut_relocalization.yaml` now selects `relocalization.depth_only: false`
+for bounded point-to-plane ICP on the selected feature. The limits are 50 mm
+displacement at the workpiece reference origin, 0.12 rad (6.9 degrees) total
+axis-angle rotation and 30 mm correspondence distance. Final RMS remains limited
+to 4 mm. These are acceptance limits, not requested corrections. The optional
+fresh attitude prior is enabled; missing attitude does not block acquisition.
+Weakly observed directions retain the prior rather than being freely fitted.
+An isolated flat face does not reliably determine translation along that face
+or rotation about its normal. Observed edges or another face are needed to
+constrain those components; larger limits cannot supply missing geometry.
+
+Set `relocalization.depth_only: true` to estimate only one signed displacement
+along the selected feature's nominal outward normal. This preserves orientation
+and tangential coordinates and disables the attitude prior. Neither mode changes
+the profile dimensions or models a bowed beam. Point-count, coverage and residual
+checks still apply. Parameters are read when the relocalizer is constructed;
+changing the YAML requires a skills restart and fresh plans, not merely a live
+`ros2 param set`. The global workpiece scene remains unchanged, and adapted cut
+trajectories still require validation and approval.
+
+On 2026-12-01 an offline NumPy counterpart of the ICP calculation was replayed
+on a retained bottom-flange snapshot (251 reference samples, 3,885 fit samples).
+Point-to-plane RMS was 0.918 mm for the current depth-only alignment and 0.513 mm
+after ICP, with 3.642 degrees rotation and 4.495 mm origin displacement. Both
+had 100% correspondence support at the 30 mm cutoff. This replay used an identity
+prior, reached the 30-iteration limit and is diagnostic evidence, not production
+solver equivalence, a validated trajectory or proof of edge alignment. It
+supports unlocking rotation within the existing limits, not increasing them.
 
 `[CUT LOCAL DEPTH]` records signed offset, retained points, final RMS and surface
 coverage. `[CUT LOCAL FIT]` reports one observable degree of freedom in depth
@@ -70,9 +91,32 @@ Both publishers retain the latest message; create displays before planning if
 the installed MoveIt display uses volatile subscriptions.
 
 The cyan `cut_segments` line on `/cut_profile/cut_plan` is the nominal requested
-interval, including standoff, before local depth correction. Relocalization
-updates the approval trajectory, not this marker. Inspection viewpoints and
-depth-profile bins are observations, not the selected repair command.
+interval, including standoff, before local correction. It remains available for
+comparison and is not the relocalized path.
+
+Add an RViz **MarkerArray** display on `/cut_profile/relocalized_plan`. Select
+Reliable reliability and Transient Local durability so a late-added display
+receives the retained overlay. Orange is the adapted cutting path, blue is
+approach and violet is retract. These polylines come from forward kinematics of
+every waypoint in the actual adapted trajectories, not from transforming the
+nominal marker. Labels show the feature, local plan/context IDs, CUT START/END,
+and normalized repair intervals when the stored plan contains them. This is
+the planned robot TCP, including the planned standoff; live height-controller
+extension is not represented. It is not a measured kerf or workpiece-surface line.
+
+The overlay is event-driven and retained after execution for debugging. It is
+cleared when another relocalization begins or its candidate is discarded or
+invalidated. It grants no execution permission. Keep the nominal and relocalized
+MarkerArray displays separately switchable to compare their locations.
+
+`/cut_profile/relocalized_preview` retains the corresponding robot trajectory,
+including the station connections and return home. Use an optional MoveIt
+Trajectory display for this topic. It does not replace `/cut_profile/batch_preview`
+or the active approval on `/display_planned_path`. Stopped compatible phases
+are joined into one preview timeline; if they cannot be joined, their original
+phase trajectories are retained and the reason is logged. Only preview messages
+are joined; execution continues to use the original validated phases. Inspection
+viewpoints and depth-profile bins are observations, not a selected repair command.
 
 The BT logs `[KERF VERDICT]` and `[KERF RESIDUAL]` after validation, then
 `[RECUT SELECT]`, `[RECUT PLANNED]`, `[RECUT DISPATCH]` and `[RECUT RESULT]` as a
