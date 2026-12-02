@@ -13,13 +13,28 @@
 
 namespace hb_perception{
 
+    struct SceneIntegrationConfig {
+        RegistrationConfig registration;
+        float fusion_voxel_m = 0.005f;
+        float registration_voxel_m = 0.005f;
+    };
+    struct SceneIntegrationReport {
+        RegistrationResult registration;
+        bool seed = false;
+        std::size_t raw_points = 0;
+        PointCloud::ConstPtr projected, input, registered, target;
+        Eigen::Isometry3d raw_camera_pose = Eigen::Isometry3d::Identity();
+        Eigen::Vector3f projected_centroid = Eigen::Vector3f::Zero();
+        double elapsed_ms = 0.0;
+    };
+
     class SceneModel{
         public:
 
         using PointT = pcl::PointXYZRGB;
         using PointCloud = pcl::PointCloud<PointT>;
 
-            SceneModel();
+            explicit SceneModel(const SceneIntegrationConfig& config = {});
             
             /**
              * transform the depth map to point cloud
@@ -31,7 +46,8 @@ namespace hb_perception{
              * maybe need to transform but i dont think so
              * return false if cant be done
              */
-            bool addObservation(Observation ob, double depth_range);
+            bool addObservation(Observation ob, double depth_range,
+                                SceneIntegrationReport* report = nullptr);
             /**
              * voxel downsize the scene_cloud
              */
@@ -54,6 +70,7 @@ namespace hb_perception{
             PointCloud::Ptr scene_cloud_;
             ObservationBuffer observation_buffer_;
             ObservationRegistrar registrar_;
+            SceneIntegrationConfig config_;
 
             
     };

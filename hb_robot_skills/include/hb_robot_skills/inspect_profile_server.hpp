@@ -31,6 +31,7 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/string.hpp>
+#include "hb_robot_perception/profile_multisection.hpp"
 
 #include <hb_robot_interfaces/action/inspect_profile.hpp>
 #include <hb_robot_interfaces/srv/approve_motion.hpp>
@@ -92,6 +93,7 @@ private:
         bool identity_separated = false;
         std::vector<hb_perception::ProfileMatch> ranked;
         std::string selection_reason;
+        hb_perception::MultiSectionFit fit_diagnostics;
     };
 
     rclcpp_action::GoalResponse handleGoal(
@@ -149,6 +151,8 @@ private:
         const hb_perception::SectionModel&);
 
     void publishSceneCloud();
+    void publishRegistration(const hb_perception::SceneIntegrationReport&, const rclcpp::Time&);
+    void publishFitDiagnostics(const ProfileEstimate&);
 
     void publishCameraPose(
         const Eigen::Isometry3d&,
@@ -257,6 +261,14 @@ private:
     double min_model_margin_m_ = 0.00075;
     double min_model_relative_margin_ = 0.15;
     std::string expected_profile_;
+    hb_perception::MultiSectionConfig fit_config_;
+    hb_perception::SceneIntegrationConfig integration_config_;
+    bool registration_debug_clouds_=true;
+    int registration_debug_max_points_=12000;
+    std::size_t registration_sequence_=0;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr
+        raw_projection_pub_, icp_input_pub_, registered_cloud_pub_, registration_target_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr fit_surface_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr selection_pub_;
     double exploration_weight_ = 100.0;
 

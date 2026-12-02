@@ -76,16 +76,16 @@ AxisValidation validateAxis(
         using PointT = pcl::PointXYZRGB;
         using PointCloud = pcl::PointCloud<PointT>;
         
-        PointCloud::Ptr WorkpieceExtractor::getNearestCluster(const PointCloud::ConstPtr& cloud, bool downsample)const{
+        PointCloud::Ptr WorkpieceExtractor::getNearestCluster(const PointCloud::ConstPtr& cloud, float voxel_m)const{
             // convenient return if it fails
             PointCloud::Ptr empty =std::make_shared<PointCloud>();
 
             PointCloud::ConstPtr input;
-            if (downsample){
+            if (voxel_m > 0){
                 auto downsampled =std::make_shared<PointCloud>();
                 pcl::VoxelGrid<PointT> vox;
                 vox.setInputCloud(cloud);
-                vox.setLeafSize(0.005f,0.005f,0.005f);
+                vox.setLeafSize(voxel_m,voxel_m,voxel_m);
                 vox.filter(*downsampled);
                 input = std::move(downsampled);
             }
@@ -152,7 +152,7 @@ AxisValidation validateAxis(
 
         Eigen::Vector3f WorkpieceExtractor::estimateAxisFromNormals(
             const pcl::PointCloud<pcl::PointXYZRGB>::ConstPtr& cloud,
-            float radius
+            float radius, AxisDiagnostics* diagnostics
         )const{
             std::vector<Eigen::Vector3f> normals;
             if(!cloud || cloud->size()<30){
@@ -169,17 +169,31 @@ AxisValidation validateAxis(
             normals.reserve(output.size());
             
 
+            AxisDiagnostics details;
+            details.normals.reserve(output.size());
             Eigen::Matrix3f M = Eigen::Matrix3f::Zero();
             for (const auto & n : output.points){
 
                Eigen::Vector3f v(n.normal_x,n.normal_y,n.normal_z);
                if(!v.allFinite()||v.norm()<1e-5){
+                details.normals.push_back(Eigen::Vector3f::Zero());
                 continue;
                }
                const auto unit = v.normalized();
                M.noalias() += unit * unit.transpose();
+               // Curved/edge neighbourhoods still help axis diagnostics, but do
+               // not impose a noisy normal constraint on the profile fit.
+               details.normals.push_back(n.curvature<0.04f ? Eigen::Vector3f(unit) : Eigen::Vector3f::Zero());
+               ++details.valid_normals;
             }
             Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f>eig(M);
+            if (eig.info()!=Eigen::Success || details.valid_normals<30) {
+                if (diagnostics) *diagnostics=std::move(details);
+                return Eigen::Vector3f::Zero();
+            }
+            details.eigenvalues=eig.eigenvalues()/float(details.valid_normals);
+            details.observable=(details.eigenvalues[1]-details.eigenvalues[0])>0.02f;
+            if (diagnostics) *diagnostics=std::move(details);
             return eig.eigenvectors().col(0).normalized();
         }
         
@@ -241,11 +255,11 @@ AxisValidation validateAxis(
         }
 
         std::optional<WorkpieceModel> WorkpieceExtractor::extract(
-            const PointCloud::ConstPtr &cloud) const{
+            const PointCloud::ConstPtr &cloud, float voxel_m) const{
             if(!cloud || cloud->empty()){
                 return std::nullopt;
             }
-            auto workpiece_pc = getNearestCluster(cloud,true);
+            auto workpiece_pc = getNearestCluster(cloud,voxel_m);
             if(!workpiece_pc || workpiece_pc->empty()){
                 return std::nullopt;
             }
@@ -272,7 +286,7 @@ AxisValidation validateAxis(
 
             Eigen::Vector3f section_point = Eigen::Vector3f::Zero();
             try{
-                std::cout<<"model l axes norm : "<<model.l_axes.norm()<<std::endl;
+                
                section_point = long_pos * model.l_axes.normalized() + model.centroid;
             }
             catch(std::exception &e){
@@ -280,7 +294,7 @@ AxisValidation validateAxis(
                 std::cout<<e.what()<<std::endl;
                 return std::nullopt;
             }
-            std::cout<<"section point is x: "<<section_point.x()<<" y:"<<section_point.y()<<" z:"<<section_point.z()<<std::endl;
+            
             auto section = extractSection(model,section_point,thickness);
 
             if(section){
@@ -310,8 +324,11 @@ AxisValidation validateAxis(
                 return std::nullopt;
             }
             dir.normalize();
-            std::cout<<"culling points"<<std::endl;
+            
+            std::vector<Eigen::Vector3f> selected_normals;
+            std::size_t point_index=0;
             for (auto mp: model.cloud->points){
+                const auto index=point_index++;
                 if(!pcl::isFinite(mp)){
                     continue;
                 }
@@ -319,6 +336,8 @@ AxisValidation validateAxis(
                 float dist = (pt - section_point).dot(dir);
                 if (std::abs(dist) <= thickness/2.0){
                     section_cloud_->points.push_back(mp);
+                    selected_normals.push_back(model.surface_normals.size()==model.cloud->size()
+                        ? model.surface_normals[index] : Eigen::Vector3f::Zero());
                 }
             }
             if (section_cloud_->empty()){
@@ -344,6 +363,11 @@ AxisValidation validateAxis(
                 Eigen::Vector3f pt(sp.x,sp.y,sp.z);
                 Eigen::Vector3f t_pt = scene_to_section * pt;
                 section_model_.points_2d.emplace_back(t_pt.x(),t_pt.y());
+            }
+            for (const auto& normal:selected_normals) {
+                Eigen::Vector2f n=(scene_to_section.linear()*normal).head<2>();
+                if (n.norm()>0.8f) n.normalize(); else n.setZero();
+                section_model_.normals_2d.push_back(n);
             }
             
             return section_model_;

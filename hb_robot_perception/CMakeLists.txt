@@ -40,6 +40,7 @@ add_library(hb_perception
   src/scene_model.cpp
   src/workpiece_extractor.cpp
   src/profile_matcher.cpp
+  src/profile_multisection.cpp
   src/profile_library.cpp
   src/profile_observation_model.cpp
   src/imu_stability_monitor.cpp
@@ -229,6 +230,10 @@ if(BUILD_TESTING)
   target_link_libraries(profile_selection_test hb_perception)
   ament_add_gtest(profile_pose_test test/profile_pose_test.cpp)
   target_link_libraries(profile_pose_test hb_perception)
+  ament_add_gtest(profile_registration_test test/profile_registration_test.cpp TIMEOUT 180)
+  target_link_libraries(profile_registration_test hb_perception)
+  add_executable(profile_fit_replay test/profile_fit_replay.cpp)
+  target_link_libraries(profile_fit_replay hb_perception)
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files

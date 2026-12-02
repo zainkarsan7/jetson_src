@@ -21,6 +21,9 @@ namespace hb_perception{
                 float max_rotation = 10.0f * pi / 180.0f;
                 float translation_step = 0.005f;
                 float rotation_step = 2.0f * pi/180.0f;
+                float section_voxel_m = 0.002f;
+                float normal_weight_m = 0.02f;
+                bool visibility_aware = true;
             };
             ProfileMatcher();
             explicit ProfileMatcher(const Parameters& params);
@@ -29,6 +32,16 @@ namespace hb_perception{
                 const SectionModel& section,
                 const std::vector<ProfileModel>& candidates
             ) const;
+
+            ProfileMatch refineMatch(const SectionModel& section, const ProfileMatch& seed,
+                                     float translation_bound = 0.01f,
+                                     float rotation_bound = 0.08726646f) const;
+            std::vector<ProfileSurfaceError> surfaceErrors(
+                const SectionModel& section, const ProfileMatch& match) const;
+            ProfileMatch evaluate(const SectionModel& section, const ProfileModel& profile,
+                                  const Eigen::Isometry2f& transform) const {
+                return evalTransform(section,profile,transform);
+            }
 
             visualization_msgs::msg::MarkerArray getVisualization(
     const SectionModel& section,

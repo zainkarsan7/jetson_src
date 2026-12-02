@@ -20,12 +20,19 @@
 
 namespace hb_perception{
 
+struct AxisDiagnostics {
+    Eigen::Vector3f eigenvalues = Eigen::Vector3f::Zero();
+    std::size_t valid_normals = 0;
+    bool observable = false;
+    std::vector<Eigen::Vector3f> normals;
+};
+
 class WorkpieceExtractor{
     public:
         using PointT = pcl::PointXYZRGB;
         using PointCloud = pcl::PointCloud<PointT>;
         WorkpieceExtractor() = default;
-        std::optional<WorkpieceModel> extract(const PointCloud::ConstPtr &cloud) const;
+        std::optional<WorkpieceModel> extract(const PointCloud::ConstPtr &cloud, float voxel_m = 0.005f) const;
         /**
          * extract a cross section model using a 3d point.
          * workpiece axis is used as the plane
@@ -44,7 +51,7 @@ class WorkpieceExtractor{
 
         Eigen::Vector3f estimateAxisFromNormals(
             const pcl::PointCloud<pcl::PointXYZRGB>::ConstPtr& cloud,
-            float radius = 0.025f
+            float radius = 0.025f, AxisDiagnostics* diagnostics = nullptr
         )const;
 
         WorkpieceModel withAxis(const WorkpieceModel& source, Eigen::Vector3f axis)const;
@@ -57,7 +64,7 @@ class WorkpieceExtractor{
          */
         Eigen::Isometry3f makeSectionFrame(const WorkpieceModel &model, const Eigen::Vector3f &origin)const;
         bool estimatePrincipalGeometry(const PointCloud::ConstPtr& cloud, WorkpieceModel& workpiece) const;
-        PointCloud::Ptr getNearestCluster(const PointCloud::ConstPtr& cloud, bool downsample)const;
+        PointCloud::Ptr getNearestCluster(const PointCloud::ConstPtr& cloud, float voxel_m)const;
 
 };
 

@@ -6,6 +6,7 @@
 #include <pcl/point_types.h>
 #include <vector>
 #include <cstddef>
+#include <limits>
 
 
     
@@ -31,6 +32,13 @@ namespace hb_perception{
         double fitness_m2 = 0.0;
         double translation_m = 0.0;
         double rotation_rad = 0.0;
+        // Diagnostics only: centimetre-scale corrections remain possible.
+        double before_rms_m = std::numeric_limits<double>::infinity();
+        double after_rms_m = std::numeric_limits<double>::infinity();
+        double before_overlap = 0.0;
+        double after_overlap = 0.0;
+        std::size_t correspondences = 0;
+        Eigen::Vector3f centroid_shift = Eigen::Vector3f::Zero();
         std::string reason;
     };
 

@@ -2,7 +2,7 @@ cut_profile_server:
   ros__parameters:
     # Fit observable translation/rotation of the selected feature with bounded
     # point-to-plane ICP. True locks rotation and tangential translation again.
-    relocalization.depth_only: false
+    relocalization.depth_only: true
     relocalization.camera_link: camera_visor
     relocalization.rgbd_topic: /k4a/rgbd
     relocalization.platform_frame: HB_carriage

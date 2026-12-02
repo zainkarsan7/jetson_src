@@ -1,5 +1,6 @@
 #pragma once
 #include "hb_robot_skills/cut_relocalizer.hpp"
+#include "hb_robot_skills/isolated_callback_node.hpp"
 #include <hb_robot_interfaces/action/relocalize_cut.hpp>
 #include "hb_robot_skills/robot_stationary_window.hpp"
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -123,9 +124,6 @@ namespace hb_robot_skills{
             const std::string& stage);
 
             std::optional<WorkpieceReference> latestWorkpieceReference() const;
-            rclcpp::CallbackGroup::SharedPtr heightStatusCallbackGroup() const {
-                return height_status_callbacks_;
-            }
             
 
             void handleApproval(const std::shared_ptr<hb_robot_interfaces::srv::ApproveMotion::Request> request,
@@ -386,7 +384,7 @@ mutable std::mutex height_mutex_;
 std::condition_variable height_cv_;
 HeightStatus height_status_;
 // All receive counters and cache timestamps are protected by height_mutex_.
-rclcpp::CallbackGroup::SharedPtr height_status_callbacks_;
+std::unique_ptr<IsolatedCallbackNode> height_status_receiver_;
 uint64_t height_status_rx_count_{0};
 double height_status_max_gap_ms_{0.0};
 uint64_t height_callback_count_{0}, height_rejected_count_{0};

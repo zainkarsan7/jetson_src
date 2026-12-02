@@ -2,6 +2,7 @@
 #include <hb_robot_interfaces/msg/task_session_status.hpp>
 #include <hb_robot_interfaces/msg/scheduling_diagnostics.hpp>
 #include <hb_robot_interfaces/supervision_policy.hpp>
+#include <hb_robot_interfaces/isolated_callback_node.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
 #include <behaviortree_cpp_v3/bt_factory.h>
@@ -1096,9 +1097,10 @@ int main(int argc, char** argv) {
       node->declare_parameter("ang_tol", 0.3);
 
 
+  hb_robot::IsolatedCallbackNode task_state_receiver(*node, "_task_state_receiver");
   auto state_sub =
-      node->create_subscription<recovery::State>(
-          "/task_state",
+      task_state_receiver.node().create_subscription<recovery::State>(
+          node->get_node_topics_interface()->resolve_topic_name("/task_state"),
           rclcpp::QoS(1).transient_local(),
           [context, node](recovery::State::ConstSharedPtr m) {
             const auto entry=Clock::now();
@@ -1125,6 +1127,11 @@ int main(int argc, char** argv) {
             timing.max_callback_duration_ms=std::max(timing.max_callback_duration_ms,timing.callback_duration_ms);
           });
   state_sub->set_on_new_message_callback([context](size_t n){context->task_arrivals.fetch_add(n,std::memory_order_relaxed);});
+  RCLCPP_INFO(node->get_logger(),
+      "[BT TASK RX CONFIG] topic=%s receiver=%s executor=isolated_context "
+      "qos=reliable/transient_local/keep_last_1 watchdog_ms=%d clock=owner",
+      state_sub->get_topic_name(), task_state_receiver.node().get_fully_qualified_name(),
+      context->task_state_timeout_ms);
   auto task_timing_pub=node->create_publisher<hb_robot_interfaces::msg::SchedulingDiagnostics>(
       "/bt_executor/task_state_timing",rclcpp::QoS(1).best_effort());
   auto task_timing_timer=node->create_wall_timer(1s,[context,node,task_timing_pub] {
@@ -2134,6 +2141,7 @@ int main(int argc, char** argv) {
   auto contain_client = rclcpp_action::create_client<Escape>(node, "escape");
   rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions{}, 2);
   executor.add_node(node);
+  task_state_receiver.start();
   std::thread spin([&] { executor.spin(); });
   int code = 0;
   try {
@@ -2453,6 +2461,7 @@ int main(int argc, char** argv) {
   }
   executor.cancel();
   spin.join();
+  task_state_receiver.stop();
   rclcpp::shutdown();
   return code;
 }

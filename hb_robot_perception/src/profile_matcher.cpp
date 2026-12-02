@@ -18,6 +18,48 @@ namespace hb_perception{
 namespace{
     constexpr float pi = 3.141592653589f;
 
+float cross2(const Eigen::Vector2f& a, const Eigen::Vector2f& b) {
+    return a.x()*b.y()-a.y()*b.x();
+}
+std::vector<bool> visibleLines(const SectionModel& section, const ProfileModel& profile,
+                              const Eigen::Isometry2f& profile_to_section, bool enabled) {
+    std::vector<bool> visible(profile.boundary.size(),true);
+    if (!enabled || section.camera_origins_2d.empty()) return visible;
+    const auto inverse=profile_to_section.inverse();
+    float area=0;
+    for (const auto& p:profile.boundary)
+        if (const auto* l=std::get_if<LineSegment2D>(&p)) area+=cross2(l->a,l->b);
+    for (std::size_t i=0;i<profile.boundary.size();++i) {
+        const auto* line=std::get_if<LineSegment2D>(&profile.boundary[i]);
+        if (!line) continue;
+        visible[i]=false;
+        const Eigen::Vector2f delta=line->b-line->a;
+        const Eigen::Vector2f outward= (area<0?1.0f:-1.0f)*Eigen::Vector2f(-delta.y(),delta.x());
+        for (const auto& origin:section.camera_origins_2d) {
+            const Eigen::Vector2f camera=inverse*origin;
+            for (float fraction:{0.1f,0.5f,0.9f}) {
+                const Eigen::Vector2f point=line->a+fraction*delta;
+                if (outward.dot(camera-point)<=0) continue;
+                const Eigen::Vector2f ray=point-camera;
+                bool blocked=false;
+                for (std::size_t j=0;j<profile.boundary.size();++j) {
+                    if (j==i) continue;
+                    const auto* other=std::get_if<LineSegment2D>(&profile.boundary[j]);
+                    if (!other) continue;
+                    const Eigen::Vector2f edge=other->b-other->a, offset=other->a-camera;
+                    const float determinant=cross2(ray,edge);
+                    if (std::abs(determinant)<1e-9f) continue;
+                    const float t=cross2(offset,edge)/determinant, u=cross2(offset,ray)/determinant;
+                    if (t>1e-4f && t<1.0f-1e-4f && u>=0 && u<=1) {blocked=true;break;}
+                }
+                if (!blocked) {visible[i]=true;break;}
+            }
+            if (visible[i]) break;
+        }
+    }
+    return visible;
+}
+
     float norm_angle (float angle){
         while (angle > pi){
             angle -= 2.0*pi;
@@ -207,7 +249,13 @@ std::vector<ProfileMatch> ProfileMatcher::match(
                 }
 
                 SectionModel reduced_section = section;
-                reduced_section.points_2d = downsample2D(section.points_2d,0.003f);
+                // Multi-section input is already spatially reduced and carries
+                // equal section weights and aligned normal metadata.
+                if (section.point_weights.size()!=section.points_2d.size()) {
+                    reduced_section.points_2d = downsample2D(section.points_2d,params_.section_voxel_m);
+                    reduced_section.normals_2d.clear();
+                    reduced_section.point_weights.clear();
+                }
 
                  std::cout
                     << "ProfileMatcher: "
@@ -233,8 +281,8 @@ std::vector<ProfileMatch> ProfileMatcher::match(
                 std::sort(results.begin(),results.end(),
             [](const ProfileMatch& a , const ProfileMatch& b){
 
-                if(a.rms_dist != b.rms_dist){
-                    return a.rms_dist<b.rms_dist;
+                if(a.fit_cost != b.fit_cost){
+                    return a.fit_cost<b.fit_cost;
                 }
                 //if cost leasds ot tie break yea right. 
                 return a.inlier_fraction>b.inlier_fraction;
@@ -263,101 +311,51 @@ std::vector<ProfileMatch> ProfileMatcher::match(
  * is better than the previous transform.
  */
 float ProfileMatcher::transformCost(
-    const SectionModel& section,
-    const ProfileModel& profile,
+    const SectionModel& section, const ProfileModel& profile,
     const Eigen::Isometry2f& transform) const
 {
-    if (section.points_2d.empty()) {
-        return std::numeric_limits<float>::infinity();
+    if (section.points_2d.empty()) return std::numeric_limits<float>::infinity();
+    const auto inverse=transform.inverse();
+    const auto visible=visibleLines(section,profile,transform,params_.visibility_aware);
+    const float limit2=params_.truncation_distance*params_.truncation_distance;
+    const bool normals=section.normals_2d.size()==section.points_2d.size();
+    const bool weights=section.point_weights.size()==section.points_2d.size();
+    struct FittingLine {Eigen::Vector2f a,delta,tangent;float inverse_length2;};
+    std::vector<FittingLine> lines;
+    for (std::size_t j=0;j<profile.boundary.size();++j) {
+        if (!visible[j]) continue;
+        const auto* line=std::get_if<LineSegment2D>(&profile.boundary[j]);
+        if (!line) continue;
+        const Eigen::Vector2f delta=line->b-line->a;
+        if (delta.squaredNorm()<1e-12f) continue;
+        lines.push_back({line->a,delta,delta.normalized(),1.0f/delta.squaredNorm()});
     }
-     /*
-     * Instead of inverse() for every individual point,
-     * invert the transform ONCE.
-     */
-    const Eigen::Isometry2f section_to_profile =
-        transform.inverse();
-
-     const float truncation =
-        params_.truncation_distance;
-
-    const float sq_truncation =
-        truncation * truncation;
-
-    float sq_error = 0.0f;
-
-      /*
-     * Keep track of useful points separately.
-     *
-     * Gross scene/section outliers should not dominate
-     * the search.
-     */
-    std::size_t evaluated = 0;
-
-
-    for (const auto& section_point: section.points_2d){
-        const Eigen::Vector2f p = section_to_profile * section_point;
-        /*
-         * Extremely cheap rejection.
-         *
-         * A point far outside the candidate's nominal bounding
-         * box cannot produce a useful correspondence.
-         *
-         * Give it truncated cost without walking every
-         * profile primitive.
-         */
-        if (!insideExpandedProfileBounds(
-                p,
-                profile,
-                truncation))
-        {
-            sq_error += sq_truncation;
-            ++evaluated;
-            continue;
-        }
-
-         float min_dist =
-            std::numeric_limits<float>::infinity();
-
-         for (const auto& prim :
-             profile.boundary)
-        {
-            if(const auto* line = std::get_if<LineSegment2D>(&prim)){
-                const float dist = pointToLineSegmentDistance(p,*line);
-                min_dist =
-                    std::min(
-                        min_dist,
-                        dist);
-
-                /*
-                 * Can't improve meaningfully once we're
-                 * essentially on the profile.
-                 */
-                if (min_dist < 0.0005f) {
-                    break;
+    const float normal_weight2=params_.normal_weight_m*params_.normal_weight_m;
+    double sum=0, total_weight=0;
+    for (std::size_t i=0;i<section.points_2d.size();++i) {
+        const Eigen::Vector2f point=inverse*section.points_2d[i];
+        const Eigen::Vector2f normal=normals ? Eigen::Vector2f(inverse.linear()*section.normals_2d[i]) : Eigen::Vector2f::Zero();
+        float best=limit2;
+        if (insideExpandedProfileBounds(point,profile,params_.truncation_distance)) {
+            for (const auto& line:lines) {
+                const float t=std::clamp((point-line.a).dot(line.delta)*line.inverse_length2,0.0f,1.0f);
+                float cost=(point-line.a-t*line.delta).squaredNorm();
+                if (normal.squaredNorm()>0.5f) {
+                    // Unoriented measured normal: visibility distinguishes the
+                    // two faces; this soft term constrains their orientation.
+                    const float sine=normal.dot(line.tangent);
+                    cost+=normal_weight2*sine*sine;
                 }
+                best=std::min(best,cost);
             }
         }
-        if (!std::isfinite(min_dist)) {
-            continue;
-        }
-        const float sq_dist =
-            min_dist * min_dist;
-
-        sq_error +=
-            std::min(
-                sq_dist,
-                sq_truncation);
-
-        ++evaluated;
+        const float weight=weights?section.point_weights[i]:1.0f;
+        if (!std::isfinite(weight) || weight<=0) continue;
+        sum+=weight*best; total_weight+=weight;
     }
-    if (evaluated == 0) {
-        return std::numeric_limits<float>::infinity();
-    }
-
-    return std::sqrt(
-        sq_error /
-        static_cast<float>(evaluated));
+    return total_weight>0?std::sqrt(sum/total_weight):std::numeric_limits<float>::infinity();
 }
+
 std::vector<Eigen::Isometry2f>
 ProfileMatcher::canonicalTransforms(
     const SectionModel& section, const ProfileModel& profile) const
@@ -745,6 +743,7 @@ ProfileMatch ProfileMatcher::evalTransform(const SectionModel& section,
             ProfileMatch result;
             result.profile = profile;
             result.transform = transform;
+            result.fit_cost = transformCost(section,profile,transform);
             if (section.points_2d.empty()){ return result;}
             
             result.residuals.reserve(section.points_2d.size());
@@ -757,6 +756,7 @@ ProfileMatch ProfileMatcher::evalTransform(const SectionModel& section,
             float sq_error = 0.0f;
             std::size_t inlier_count = 0;
             const float count = static_cast<float>(section.points_2d.size());
+            const auto visible=visibleLines(section,profile,transform,params_.visibility_aware);
 
 
             for (const auto& section_point :
@@ -776,9 +776,10 @@ ProfileMatch ProfileMatcher::evalTransform(const SectionModel& section,
             min_dist = truncation;
         }
         else{
-            for (const auto& prim :
-                 profile.boundary)
+            for (std::size_t boundary=0;boundary<profile.boundary.size();++boundary)
             {
+                if (!visible[boundary]) continue;
+                const auto& prim=profile.boundary[boundary];
                 if (const auto* line =
                         std::get_if<LineSegment2D>(
                             &prim))
@@ -1231,6 +1232,73 @@ ProfileMatcher::sampleProfileBoundary(
     return points;
 }
 
+
+
+ProfileMatch ProfileMatcher::refineMatch(const SectionModel& section, const ProfileMatch& seed,
+                                        float translation_bound, float rotation_bound) const {
+    auto best=seed.transform;
+    float cost=transformCost(section,seed.profile,best);
+    float dt=0.0025f, da=0.017453293f;
+    for (int level=0;level<5;++level) {
+        for (int iteration=0;iteration<16;++iteration) {
+            auto next=best; float next_cost=cost;
+            for (int axis=0;axis<3;++axis) for (float sign:{-1.0f,1.0f}) {
+                auto trial=best;
+                if (axis<2) trial.translation()[axis]+=sign*dt;
+                else trial.linear()=Eigen::Rotation2Df(sign*da).toRotationMatrix()*best.linear();
+                const Eigen::Matrix2f relative=trial.linear()*seed.transform.linear().transpose();
+                if ((trial.translation()-seed.transform.translation()).cwiseAbs().maxCoeff()>translation_bound ||
+                    std::abs(std::atan2(relative(1,0),relative(0,0)))>rotation_bound) continue;
+                const float trial_cost=transformCost(section,seed.profile,trial);
+                if (trial_cost<next_cost) {next=trial;next_cost=trial_cost;}
+            }
+            if (next_cost>=cost-1e-9f) break;
+            best=next;cost=next_cost;
+        }
+        dt*=0.5f;da*=0.5f;
+    }
+    return evalTransform(section,seed.profile,best);
+}
+
+std::vector<ProfileSurfaceError> ProfileMatcher::surfaceErrors(
+    const SectionModel& section, const ProfileMatch& match) const {
+    std::vector<ProfileSurfaceError> result(match.profile.boundary.size());
+    std::vector<std::size_t> normal_count(result.size(),0);
+    const auto visible=visibleLines(section,match.profile,match.transform,params_.visibility_aware);
+    const auto inverse=match.transform.inverse();
+    float area=0;
+    for (const auto& p:match.profile.boundary)
+        if (const auto* l=std::get_if<LineSegment2D>(&p)) area+=cross2(l->a,l->b);
+    for (std::size_t j=0;j<result.size();++j) {result[j].boundary_index=j;result[j].visible=visible[j];}
+    for (std::size_t i=0;i<section.points_2d.size();++i) {
+        const Eigen::Vector2f p=inverse*section.points_2d[i];
+        float distance=std::numeric_limits<float>::infinity(); std::size_t selected=result.size();
+        for (std::size_t j=0;j<result.size();++j) {
+            if (!visible[j]) continue;
+            const auto* l=std::get_if<LineSegment2D>(&match.profile.boundary[j]);
+            if (!l) continue;
+            const float d=pointToLineSegmentDistance(p,*l);
+            if (d<distance) {distance=d;selected=j;}
+        }
+        if (selected==result.size() || distance>params_.truncation_distance) continue;
+        const auto& l=std::get<LineSegment2D>(match.profile.boundary[selected]);
+        const Eigen::Vector2f tangent=(l.b-l.a).normalized();
+        const Eigen::Vector2f normal=(area<0?1.0f:-1.0f)*Eigen::Vector2f(-tangent.y(),tangent.x());
+        auto& error=result[selected]; ++error.points;
+        error.signed_mean_m+=(p-l.a).dot(normal); error.rms_m+=distance*distance;
+        if (section.normals_2d.size()==section.points_2d.size() && section.normals_2d[i].squaredNorm()>0.5f) {
+            const Eigen::Vector2f measured=inverse.linear()*section.normals_2d[i];
+            error.normal_error_deg+=std::acos(std::clamp(std::abs(normal.dot(measured)),0.0f,1.0f))*180.0f/pi;
+            ++normal_count[selected];
+        }
+    }
+    for (std::size_t j=0;j<result.size();++j) {
+        auto& e=result[j];
+        if (e.points) {e.signed_mean_m/=e.points;e.rms_m=std::sqrt(e.rms_m/e.points);}
+        if (normal_count[j]) e.normal_error_deg/=normal_count[j];
+    }
+    return result;
+}
 
 
 }

@@ -32,6 +32,10 @@ struct SectionModel{
     Eigen::Vector3f origin = Eigen::Vector3f::Zero();
     Eigen::Vector3f normal = Eigen::Vector3f::UnitX();
     std::vector<Eigen::Vector2f> points_2d;
+    // Optional fitting metadata. Empty vectors retain legacy point-only fitting.
+    std::vector<Eigen::Vector2f> normals_2d;
+    std::vector<float> point_weights;
+    std::vector<Eigen::Vector2f> camera_origins_2d;
     float thickness = 0.0f;
 };
 
@@ -52,6 +56,7 @@ struct WorkpieceModel{
     Eigen::Vector3f l_axes = Eigen::Vector3f::UnitX();
     Eigen::Vector3f eigs = Eigen::Vector3f::Zero();
     Eigen::Vector3f srf_axis_estimate = Eigen::Vector3f::Zero();
+    std::vector<Eigen::Vector3f> surface_normals;
 };
 
 inline PointCloud::Ptr depthToCloud(const sensor_msgs::msg::Image::ConstSharedPtr& depth, 

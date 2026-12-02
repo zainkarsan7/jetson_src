@@ -1,6 +1,8 @@
 #include "hb_robot_perception/observation_registrar.hpp"
 #include <algorithm>
 #include <cmath>
+#include <pcl/common/centroid.h>
+#include <pcl/kdtree/kdtree_flann.h>
 
 namespace hb_perception{
 
@@ -33,7 +35,28 @@ namespace hb_perception{
                         return result;
                     }
                     result.correction = icp.getFinalTransformation();
-                    result.fitness_m2 = icp.getFitnessScore(config_.max_correspondence_m);
+                    // PCL compares squared NN distances to this argument.
+                    result.fitness_m2 = icp.getFitnessScore(
+                        config_.max_correspondence_m * config_.max_correspondence_m);
+                    pcl::KdTreeFLANN<PointT> tree;
+                    tree.setInputCloud(std::make_shared<PointCloud>(target));
+                    const auto quality = [&](const PointCloud& cloud, double& rms, double& overlap) {
+                        double sum=0.0; std::size_t count=0;
+                        std::vector<int> indices(1); std::vector<float> distances(1);
+                        const double limit2=config_.max_correspondence_m*config_.max_correspondence_m;
+                        for (const auto& point:cloud)
+                            if (tree.nearestKSearch(point,1,indices,distances)>0 && distances[0]<=limit2) {
+                                sum+=distances[0]; ++count;
+                            }
+                        overlap=double(count)/cloud.size();
+                        rms=count?std::sqrt(sum/count):std::numeric_limits<double>::infinity();
+                        return count;
+                    };
+                    quality(source,result.before_rms_m,result.before_overlap);
+                    result.correspondences=quality(aligned,result.after_rms_m,result.after_overlap);
+                    Eigen::Vector4f center;
+                    pcl::compute3DCentroid(source,center);
+                    result.centroid_shift=(result.correction*center-center).head<3>();
                     const Eigen::Vector3f translation = result.correction.block<3,1>(0,3);
                     const Eigen::Matrix3f rotation = result.correction.block<3,3>(0,0);
                     result.translation_m = translation.norm();

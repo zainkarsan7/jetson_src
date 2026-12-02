@@ -164,3 +164,25 @@ For timing diagnosis, record `/task_state_server/timing` and
 different measurements. Source age includes transport, scheduling and clock
 offset; it is not a standalone DDS-latency measurement. Maximum gaps are lifetime
 maxima and do not prove the cause of a later rejection.
+
+## Receiver isolation comparison (2026-12-01)
+
+Height status now belongs to `/cut_profile_server_height_receiver`, with its own
+ROS context and executor. Height service requests/replies remain on the cut
+server. BT TaskState belongs to `/bt_executor_task_state_receiver`, also with its
+own context and executor; action traffic remains on the BT's main context.
+Receiver names inherit the owner name and namespace. Both receivers use the
+owner's ROS domain and resolved topic name.
+
+This comparison changes neither QoS nor timeout values. Height remains reliable,
+volatile, keep-last 1; TaskState remains reliable, transient-local, keep-last 1.
+Height timestamps still represent actual callback entry; TaskState still includes
+source timestamp age using the BT owner's clock. Invalid samples do not refresh
+the state. All motion and authorization checks remain in force.
+
+After rebuilding, restart skills and BT. Startup must show `[HEIGHT RX CONFIG]`
+and `[BT TASK RX CONFIG]` with `executor=isolated_context`. Use the same launch
+arguments and recording topics as the previous run. Compare BT consumer timing,
+producer timing, and height failure diagnostics before considering a QoS change.
+Separate reception removes shared executor/context contention; it does not
+guarantee deadlines under CPU, network or middleware overload.

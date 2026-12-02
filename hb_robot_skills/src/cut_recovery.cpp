@@ -117,6 +117,9 @@ CutProfileServer::~CutProfileServer() {
   if(worker_.joinable()) worker_.join();
   if(escape_worker_.joinable()) escape_worker_.join();
   if(recovery_worker_.joinable()) recovery_worker_.join();
+  // Workers may still wait for height feedback while exiting. Join them first,
+  // then stop the isolated receiver before its cache/mutex members are destroyed.
+  if(height_status_receiver_) height_status_receiver_->stop();
 }
 
 

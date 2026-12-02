@@ -70,6 +70,16 @@ namespace hb_perception{
         float inlier_fraction = 0.0f;
         
         float score = 0.0f;
+        float fit_cost = std::numeric_limits<float>::infinity();
+    };
+
+    struct ProfileSurfaceError {
+        std::size_t boundary_index = 0;
+        std::size_t points = 0;
+        bool visible = true;
+        float signed_mean_m = 0.0f;
+        float rms_m = 0.0f;
+        float normal_error_deg = 0.0f;
     };
 
     

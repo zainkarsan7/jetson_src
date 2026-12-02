@@ -151,6 +151,48 @@ InspectProfileServer::InspectProfileServer(
     min_model_margin_m_ = declare_parameter<double>("profile_min_model_margin_m", 0.00075);
     min_model_relative_margin_ = declare_parameter<double>("profile_min_model_relative_margin", 0.15);
     expected_profile_ = declare_parameter<std::string>("expected_profile", "");
+    integration_config_.fusion_voxel_m=declare_parameter<double>("registration.fusion_voxel_m",0.0025);
+    integration_config_.registration_voxel_m=declare_parameter<double>("registration.icp_voxel_m",0.005);
+    auto& registration=integration_config_.registration;
+    registration.max_correspondence_m=declare_parameter<double>("registration.max_correspondence_m",0.025);
+    // Preserve the deployed correction envelope during this diagnostic trial.
+    // Large corrections are reported, not newly rejected.
+    registration.max_translation_m=declare_parameter<double>("registration.max_translation_m",1.02);
+    registration.max_rotation_rad=declare_parameter<double>("registration.max_rotation_rad",1.035);
+    registration.max_fitness_m2=declare_parameter<double>("registration.max_fitness_m2",1.000025);
+    registration_debug_clouds_=declare_parameter<bool>("registration.publish_debug_clouds",true);
+    registration_debug_max_points_=declare_parameter<int>("registration.debug_max_points",12000);
+    fit_config_.offsets_m=declare_parameter<std::vector<double>>("profile_fit.section_offsets_m",{-0.06,-0.03,0.0,0.03,0.06});
+    fit_config_.thickness_m=declare_parameter<double>("profile_fit.section_thickness_m",0.015);
+    fit_config_.voxel_m=declare_parameter<double>("profile_fit.section_voxel_m",0.002);
+    fit_config_.max_points_per_section=declare_parameter<int>("profile_fit.max_points_per_section",240);
+    fit_config_.target_sections=declare_parameter<int>("profile_fit.target_sections",3);
+    fit_config_.agreement_translation_m=declare_parameter<double>("profile_fit.agreement_translation_m",0.006);
+    fit_config_.agreement_rotation_rad=declare_parameter<double>("profile_fit.agreement_rotation_rad",0.052359878);
+    hb_perception::ProfileMatcher::Parameters fit_parameters;
+    fit_parameters.section_voxel_m=fit_config_.voxel_m;
+    fit_parameters.normal_weight_m=declare_parameter<double>("profile_fit.normal_weight_m",0.02);
+    fit_parameters.visibility_aware=declare_parameter<bool>("profile_fit.visibility_aware",true);
+    for (double value:{double(integration_config_.fusion_voxel_m),double(integration_config_.registration_voxel_m),
+        registration.max_correspondence_m,registration.max_translation_m,registration.max_rotation_rad,
+        registration.max_fitness_m2,fit_config_.thickness_m,fit_config_.voxel_m,
+        fit_config_.agreement_translation_m,fit_config_.agreement_rotation_rad})
+        if (!std::isfinite(value) || value<=0) throw std::invalid_argument("Invalid profile registration/fitting parameter");
+    if (fit_config_.offsets_m.empty() || fit_config_.offsets_m.size()>9 || fit_config_.target_sections<1 ||
+        fit_config_.target_sections>int(fit_config_.offsets_m.size()) || fit_config_.max_points_per_section<12 ||
+        fit_config_.max_points_per_section>1000 || registration_debug_max_points_<100 ||
+        registration_debug_max_points_>100000 || !std::isfinite(fit_parameters.normal_weight_m) || fit_parameters.normal_weight_m<0)
+        throw std::invalid_argument("Invalid profile diagnostic/fitting workload bounds");
+    for (double offset:fit_config_.offsets_m)
+        if (!std::isfinite(offset) || std::abs(offset)>0.5) throw std::invalid_argument("Invalid section offset");
+    matcher_=hb_perception::ProfileMatcher(fit_parameters);
+    scene_model_=std::make_shared<hb_perception::SceneModel>(integration_config_);
+    const auto debug_qos=rclcpp::QoS(1).best_effort().transient_local();
+    raw_projection_pub_=create_publisher<sensor_msgs::msg::PointCloud2>("/profile_inspection/registration/raw_projection",debug_qos);
+    icp_input_pub_=create_publisher<sensor_msgs::msg::PointCloud2>("/profile_inspection/registration/icp_input",debug_qos);
+    registered_cloud_pub_=create_publisher<sensor_msgs::msg::PointCloud2>("/profile_inspection/registration/registered",debug_qos);
+    registration_target_pub_=create_publisher<sensor_msgs::msg::PointCloud2>("/profile_inspection/registration/target",debug_qos);
+    fit_surface_pub_=create_publisher<visualization_msgs::msg::MarkerArray>("/profile_inspection/fit_surfaces",debug_qos);
     if (!expected_profile_.empty()) {
         const auto library=hb_perception::ProfileLibrary::ipnProfiles();
         if (std::none_of(library.begin(),library.end(),[&](const auto& p){return p.name==expected_profile_;}))
@@ -800,9 +842,10 @@ bool InspectProfileServer::acquireSamples(
         //     t.x, t.y, t.z);
                 
 
-        if (scene_model_->addObservation(
-                std::move(*observation),
-                depth_range))
+        hb_perception::SceneIntegrationReport registration;
+        const bool accepted=scene_model_->addObservation(std::move(*observation),depth_range,&registration);
+        publishRegistration(registration,stamp);
+        if (accepted)
         {
             if (!first_observation_)
                 first_observation_ = stamp;
@@ -832,6 +875,86 @@ bool InspectProfileServer::acquireSamples(
     return integrated >= count;
 }
 
+void InspectProfileServer::publishRegistration(
+    const hb_perception::SceneIntegrationReport& report, const rclcpp::Time& stamp) {
+    const auto sequence=++registration_sequence_;
+    const auto& quality=report.registration;
+    const auto& p=report.raw_camera_pose.translation();
+    const Eigen::Quaterniond q(report.raw_camera_pose.linear());
+    const auto& c=report.projected_centroid;
+    const auto& shift=quality.centroid_shift;
+    RCLCPP_INFO(get_logger(),"[PROFILE PROJECTION] sample=%zu stamp_ns=%lld raw_points=%zu input_points=%zu camera_xyz=[%.5f %.5f %.5f] camera_q_xyzw=[%.6f %.6f %.6f %.6f] projected_centroid=[%.5f %.5f %.5f]",
+        sequence,static_cast<long long>(stamp.nanoseconds()),report.raw_points,report.input?report.input->size():0,
+        p.x(),p.y(),p.z(),q.x(),q.y(),q.z(),q.w(),c.x(),c.y(),c.z());
+    const Eigen::Quaternionf correction(quality.correction.block<3,3>(0,0));
+    RCLCPP_INFO(get_logger(),"[PROFILE ICP] sample=%zu seed=%d accepted=%d before_rms_mm=%.3f after_rms_mm=%.3f overlap=%.3f->%.3f matches=%zu centroid_shift_mm=[%.3f %.3f %.3f] rotation_deg=%.3f correction_t=[%.6f %.6f %.6f] correction_q_xyzw=[%.6f %.6f %.6f %.6f] elapsed_ms=%.1f reason='%s'",
+        sequence,report.seed,quality.accepted,1000*quality.before_rms_m,1000*quality.after_rms_m,
+        quality.before_overlap,quality.after_overlap,quality.correspondences,1000*shift.x(),1000*shift.y(),1000*shift.z(),
+        quality.rotation_rad*180/M_PI,quality.correction(0,3),quality.correction(1,3),quality.correction(2,3),
+        correction.x(),correction.y(),correction.z(),correction.w(),report.elapsed_ms,quality.reason.c_str());
+    if (!report.seed && (shift.norm()>0.02f || quality.rotation_rad>0.052359878 ||
+        quality.after_rms_m>0.005 || quality.after_overlap<0.5))
+        RCLCPP_WARN(get_logger(),"[PROFILE ICP QUALITY] sample=%zu accepted=%d; large/weak registration retained for multi-section evaluation, no new tight rejection gate",sequence,quality.accepted);
+    if (!registration_debug_clouds_) return;
+    const auto publish=[&](const hb_perception::PointCloud::ConstPtr& cloud, const auto& publisher) {
+        hb_perception::PointCloud limited;
+        if (cloud) {
+            const std::size_t count=std::min(cloud->size(),std::size_t(registration_debug_max_points_));
+            limited.reserve(count);
+            for (std::size_t i=0;i<count;++i) limited.push_back((*cloud)[i*cloud->size()/count]);
+        }
+        sensor_msgs::msg::PointCloud2 message; pcl::toROSMsg(limited,message);
+        message.header.frame_id=scene_frame_;message.header.stamp=stamp;
+        publisher->publish(message);
+    };
+    // Empty target on the seed clears the previous action's latched target.
+    publish(report.projected,raw_projection_pub_);
+    publish(report.input,icp_input_pub_);
+    publish(report.registered,registered_cloud_pub_);
+    publish(report.target,registration_target_pub_);
+}
+
+void InspectProfileServer::publishFitDiagnostics(const ProfileEstimate& estimate) {
+    visualization_msgs::msg::MarkerArray markers;
+    visualization_msgs::msg::Marker clear;
+    clear.action=visualization_msgs::msg::Marker::DELETEALL;
+    markers.markers.push_back(clear);
+    const auto stamp=now();
+    const char* ipn_names[]={"top_flange","top_right_tip","top_right_inner","right_web",
+        "bottom_right_inner","bottom_right_tip","bottom_flange","bottom_left_tip",
+        "bottom_left_inner","left_web","top_left_inner","top_left_tip"};
+    for (const auto& error:estimate.fit_diagnostics.surfaces) {
+        const auto index=error.boundary_index;
+        const auto* line=std::get_if<hb_perception::LineSegment2D>(&estimate.match.profile.boundary[index]);
+        if (!line) continue;
+        const std::string name=estimate.match.profile.name.rfind("IPN_",0)==0 && index<12
+            ?ipn_names[index]:"boundary_"+std::to_string(index);
+        RCLCPP_INFO(get_logger(),"[PROFILE SURFACE] profile=%s surface=%s visible=%d points=%zu signed_mean_mm=%.3f rms_mm=%.3f normal_error_deg=%.2f supported=%d",
+            estimate.match.profile.name.c_str(),name.c_str(),error.visible,error.points,
+            1000*error.signed_mean_m,1000*error.rms_m,error.normal_error_deg,error.points>0);
+        const auto world=[&](const Eigen::Vector2f& xy) {
+            const Eigen::Vector3d xyz=estimate.world_from_member*Eigen::Vector3d(xy.x(),xy.y(),0);
+            geometry_msgs::msg::Point point;point.x=xyz.x();point.y=xyz.y();point.z=xyz.z();return point;
+        };
+        visualization_msgs::msg::Marker marker;
+        marker.header.frame_id=scene_frame_;marker.header.stamp=stamp;
+        marker.ns="surface_fit";marker.id=index;marker.action=marker.ADD;marker.type=marker.LINE_LIST;
+        marker.pose.orientation.w=1;marker.scale.x=0.002;
+        const float badness=std::clamp(error.rms_m/0.01f,0.0f,1.0f);
+        marker.color.r=error.points?badness:0.4f;marker.color.g=error.points?1-badness:0.4f;
+        marker.color.b=error.points?0.1f:0.4f;marker.color.a=1;
+        marker.points={world(line->a),world(line->b)};markers.markers.push_back(marker);
+        marker.ns="surface_fit_text";marker.type=marker.TEXT_VIEW_FACING;marker.points.clear();
+        marker.pose.position=world(0.5f*(line->a+line->b));marker.scale.x=0;marker.scale.z=0.008;
+        std::ostringstream label;label<<name<<" n="<<error.points;
+        if (error.points) label<<std::fixed<<std::setprecision(1)<<" mean="<<1000*error.signed_mean_m<<" rms="<<1000*error.rms_m<<"mm";
+        else label<<" unobserved";
+        marker.text=label.str();markers.markers.push_back(marker);
+    }
+    fit_surface_pub_->publish(markers);
+}
+
+
 void InspectProfileServer::publishSceneCloud()
 {
     const auto cloud = scene_model_->cloud();
@@ -857,52 +980,35 @@ InspectProfileServer::estimateProfile()
     if (!cloud || cloud->empty())
         return std::nullopt;
 
-    auto workpiece =
-        extractor_.extract(cloud);
-
-    if (!workpiece)
-        return std::nullopt;
-
-    const auto axis =
-        extractor_.estimateAxisFromNormals(
-            workpiece->cloud, 0.025f);
-
-    if (!axis.allFinite() ||
-        axis.norm() < 1e-6f)
-    {
-        return std::nullopt;
-    }
-
-    *workpiece =
-        extractor_.withAxis(
-            *workpiece, axis);
-
-    auto section =
-        extractor_.extractSection(
-            *workpiece, 0.01f, 0.015f);
-
-    if (!section ||
-        section->points_2d.size() < 30)
-    {
-        return std::nullopt;
-    }
-
-    auto profiles = hb_perception::ProfileLibrary::ipnProfiles();
+    auto workpiece=extractor_.extract(cloud,integration_config_.fusion_voxel_m);
+    if (!workpiece) return std::nullopt;
+    auto profiles=hb_perception::ProfileLibrary::ipnProfiles();
     if (!expected_profile_.empty())
         profiles.erase(std::remove_if(profiles.begin(),profiles.end(),[&](const auto& p) {
             return p.name!=expected_profile_;
         }),profiles.end());
-
-    const auto matches =
-        matcher_.match(*section, profiles);
-
-    if (matches.empty())
-        return std::nullopt;
-
-    const auto& best = matches.front();
-
-    if (!std::isfinite(best.rms_dist))
-        return std::nullopt;
+    std::vector<Eigen::Vector3f> cameras;
+    for (const auto& observation:scene_model_->observations()) {
+        const auto& t=observation.camera_pose.transform.translation;
+        cameras.emplace_back(t.x,t.y,t.z);
+    }
+    const auto started=std::chrono::steady_clock::now();
+    auto fit=hb_perception::fitProfileSections(*workpiece,cameras,profiles,matcher_,fit_config_);
+    if (!fit || fit->matches.empty()) return std::nullopt;
+    auto section=std::make_optional(fit->section);
+    const auto& matches=fit->matches;
+    const auto& best=matches.front();
+    if (!std::isfinite(best.rms_dist)) return std::nullopt;
+    RCLCPP_INFO(get_logger(),"[PROFILE AXIS] mode=%s eigenvalues=[%.5f %.5f %.5f] normals=%zu fit_ms=%.1f",
+        fit->used_normal_axis?"surface_normals":"PCA_fallback_underconstrained_normals",
+        fit->axis.eigenvalues.x(),fit->axis.eigenvalues.y(),fit->axis.eigenvalues.z(),fit->axis.valid_normals,
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
+    RCLCPP_INFO(get_logger(),"[PROFILE SECTIONS] usable=%zu/%zu agreement=%d max_shift_mm=%.2f max_rotation_deg=%.2f; agreement is an early-stop target, not an acquisition rejection",
+        fit->sections.size(),fit_config_.offsets_m.size(),fit->agreement_target_met,1000*fit->max_translation_m,
+        fit->max_rotation_rad*180/M_PI);
+    for (const auto& part:fit->sections)
+        RCLCPP_INFO(get_logger(),"[PROFILE SECTION] offset_mm=%.1f points=%zu shared_rms_mm=%.3f local_shift_mm=%.3f local_rotation_deg=%.3f",
+            1000*part.offset_m,part.points,1000*part.rms_m,1000*part.translation_m,part.rotation_rad*180/M_PI);
 
     observation_model_.reset();
     observation_model_.setMatch(best);
@@ -913,7 +1019,7 @@ InspectProfileServer::estimateProfile()
     ProfileEstimate estimate;
 
     estimate.workpiece =
-        std::move(*workpiece);
+        std::move(fit->workpiece);
 
     estimate.section =
         std::move(*section);
@@ -937,7 +1043,7 @@ InspectProfileServer::estimateProfile()
         return std::nullopt;
     }
 
-    estimate.sufficient = estimate.identity_separated &&
+    estimate.sufficient = estimate.identity_separated && fit->agreement_target_met &&
         best.rms_dist < rms_target_ &&
         best.inlier_fraction >
             inlier_fraction_target_ &&
@@ -952,7 +1058,13 @@ InspectProfileServer::estimateProfile()
                << " margin_mm=" << 1000*(matches[1].rms_dist-best.rms_dist)
                << " required_margin_mm=" << 1000*std::max(min_model_margin_m_,min_model_relative_margin_*matches[1].rms_dist);
     else policy << " expected_profile=" << expected_profile_;
+    policy << " fit_cost_mm=" << 1000*best.fit_cost << " sections=" << fit->sections.size()
+           << " section_agreement=" << fit->agreement_target_met
+           << " section_max_shift_mm=" << 1000*fit->max_translation_m
+           << " section_max_rotation_deg=" << fit->max_rotation_rad*180/M_PI;
     estimate.selection_reason=policy.str();
+    estimate.fit_diagnostics=std::move(*fit);
+    publishFitDiagnostics(estimate);
     return estimate;
 }
 
@@ -1411,6 +1523,7 @@ void InspectProfileServer::execute(
 
     first_observation_.reset();
     scene_model_->clear();
+    registration_sequence_=0;
     observation_model_.reset();
 
     auto fail =
@@ -1524,7 +1637,7 @@ void InspectProfileServer::execute(
         captured_state->update();
         captured_camera_poses.push_back(captured_state->getGlobalLinkTransform(camera_link_));
 
-        scene_model_->downsample(0.005f);
+        scene_model_->downsample(integration_config_.fusion_voxel_m);
         publishSceneCloud();
 
         auto updated_estimate = estimateProfile();

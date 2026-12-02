@@ -37,6 +37,9 @@ install(PROGRAMS scripts/cut_recovery_debug_server DESTINATION lib/${PROJECT_NAM
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(isolated_receiver_test test/isolated_receiver_test.cpp)
+  ament_target_dependencies(isolated_receiver_test rclcpp std_msgs hb_robot_interfaces)
+  set_tests_properties(isolated_receiver_test PROPERTIES ENVIRONMENT "ROS_LOCALHOST_ONLY=1" TIMEOUT 30)
   ament_add_gtest(local_cut_recovery_test test/local_cut_recovery_test.cpp)
   ament_target_dependencies(local_cut_recovery_test rclcpp rclcpp_action std_srvs behaviortree_cpp_v3 hb_robot_interfaces)
   target_compile_definitions(local_cut_recovery_test PRIVATE INDEPENDENT_TREE="${CMAKE_CURRENT_SOURCE_DIR}/behavior_trees/independent_recovery.xml")

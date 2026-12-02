@@ -9,6 +9,28 @@ inspect_profile_server:
     rms_target: 0.004
     inlier_fraction_target: 0.6
     coverage_target: 0.4
+    registration:
+      # Preserve the correction envelope for this trial; inspect ICP quality logs
+      # and section agreement before tightening acceptance thresholds.
+      max_correspondence_m: 0.025
+      max_translation_m: 1.02
+      max_rotation_rad: 1.035
+      max_fitness_m2: 1.000025
+      fusion_voxel_m: 0.0025
+      icp_voxel_m: 0.005
+      publish_debug_clouds: true
+      debug_max_points: 12000
+    profile_fit:
+      section_offsets_m: [-0.06, -0.03, 0.0, 0.03, 0.06]
+      section_thickness_m: 0.015
+      section_voxel_m: 0.002
+      max_points_per_section: 240
+      # Agreement is an early-stop target, never a new action failure.
+      target_sections: 3
+      agreement_translation_m: 0.006
+      agreement_rotation_rad: 0.052359878
+      normal_weight_m: 0.02
+      visibility_aware: true
     exploration_weight_: 100.0
     motion_weight_: 0.5
     inspection_pos_tol: 0.03

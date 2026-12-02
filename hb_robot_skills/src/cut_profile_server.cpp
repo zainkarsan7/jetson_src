@@ -1732,15 +1732,12 @@ void CutProfileServer::initializeHeightInterface()
     height_tracking_client_ = create_client<std_srvs::srv::SetBool>(
         "/torch_height/set_tracking_enabled", rmw_qos_profile_services_default,
         height_callbacks_);
-    rclcpp::SubscriptionOptions options;
-    height_status_callbacks_ = create_callback_group(
-    rclcpp::CallbackGroupType::MutuallyExclusive, false);
-
-options.callback_group = height_status_callbacks_;
+    height_status_receiver_ = std::make_unique<IsolatedCallbackNode>(
+        *this, "_height_receiver");
 
 height_full_status_sub_ =
-    create_subscription<std_msgs::msg::String>(
-        "/torch_height/status_full",
+    height_status_receiver_->node().create_subscription<std_msgs::msg::String>(
+        get_node_topics_interface()->resolve_topic_name("/torch_height/status_full"),
         rclcpp::QoS(1),
         [this](std_msgs::msg::String::ConstSharedPtr msg) {
             const auto callback_entered = HeightClock::now();
@@ -1847,12 +1844,14 @@ height_full_status_sub_ =
                     "[HEIGHT RX INVALID] %s",
                     e.what());
             }
-        },
-        options);
+        });
+    height_status_receiver_->start();
     RCLCPP_INFO(get_logger(),
-        "[HEIGHT RX CONFIG] topic=/torch_height/status_full "
-        "executor=main_owned_dedicated watchdog_ms=%d "
+        "[HEIGHT RX CONFIG] topic=%s receiver=%s "
+        "executor=isolated_context qos=reliable/volatile/keep_last_1 watchdog_ms=%d "
         "freshness=steady_callback_entry producer_timestamp=unavailable",
+        height_full_status_sub_->get_topic_name(),
+        height_status_receiver_->node().get_fully_qualified_name(),
         height_status_timeout_ms_);
 }
 
@@ -5551,27 +5550,12 @@ int main (int argc, char** argv){
         return 1;
     }
 
-    rclcpp::executors::SingleThreadedExecutor height_executor;
-
-    height_executor.add_callback_group(
-        node->heightStatusCallbackGroup(),
-        node->get_node_base_interface());
-
     rclcpp::executors::MultiThreadedExecutor executor(
         rclcpp::ExecutorOptions{}, 4);
 
     executor.add_node(node);
 
-    std::thread height_thread([&]() {
-        height_executor.spin();
-    });
-
     executor.spin();
-
-    height_executor.cancel();
-
-    if (height_thread.joinable())
-        height_thread.join();
 
     rclcpp::shutdown();
 
