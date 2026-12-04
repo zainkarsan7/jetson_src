@@ -1,0 +1,27 @@
+/**:
+  ros__parameters:
+    mode: eye_in_hand
+    base_frame: ur10e_base_link
+    effector_frame: ur10e_tool0
+    camera_frame: rgb_camera_link
+    mount_frame: ''
+    image_topic: /k4a/rgb/image_raw
+    camera_info_topic: /k4a/rgb/camera_info
+    image_is_rectified: false
+    # Separate from the existing calibrated session; detector use does not save.
+    output_directory: ~/.ros/handeye/azure_easy2_detector
+    board:
+      kind: charuco
+      dictionary: DICT_5X5_250
+      columns: 5
+      rows: 7
+      square_length_m: 0.055
+      marker_length_m: 0.041248
+      marker_separation_m: 0.00688
+    detector_rate_hz: 5.0
+    max_sample_age_s: 5.0
+    max_reprojection_error_px: 2.0
+    settle_time_s: 1.0
+    max_observation_gap_s: 1.0
+    tf_wait_timeout_s: 2.0
+    tf_buffer_duration_s: 30.0

@@ -1,0 +1,65 @@
+Original/corrected RGB–IR diagnostic clouds
+
+No production calibration, SDK alignment, CameraInfo, TF, MoveIt scene, motion
+commands, bag recorder or watchdog settings are changed. A standalone Python
+node consumes native RGB/IR/depth only during a requested snapshot. It closes
+image subscriptions before detection, cloud processing and publication.
+
+Board stays FIXED throughout this new multi-robot-pose session. Move the robot
+manually between requests. Wait for settling, request capture, and hold still
+until COMPLETE. Each request saves three matched exposures. Two seconds of
+stationary joint feedback and small exposure-time camera TF variation are
+checked. Failed snapshot attempts retain any saved data and allow another
+request. These checks belong only to this diagnostic; production limits are
+unchanged. The first successful capture becomes the baseline automatically.
+
+Service:
+  ros2 service call /rgb_ir_cloud_check/capture std_srvs/srv/Trigger '{}'
+  ros2 service call /rgb_ir_cloud_check/health std_srvs/srv/Trigger '{}'
+  ros2 service call /rgb_ir_cloud_check/cancel std_srvs/srv/Trigger '{}'
+
+Snapshot PointCloud2 topics (reliable, transient local, depth 1):
+  /rgb_ir_cloud_check/original        RED: factory RGB-from-IR transform
+  /rgb_ir_cloud_check/corrected       CYAN: fitted RGB-from-IR transform
+  /rgb_ir_cloud_check/board_rgb       GREEN: RGB-PnP estimated board surface
+  /rgb_ir_cloud_check/baseline/original
+  /rgb_ir_cloud_check/baseline/corrected
+  /rgb_ir_cloud_check/baseline/board_rgb
+
+RViz: Fixed Frame ur10e_base, PointCloud2 display, Color Transformer RGB8,
+Position Transformer XYZ, Decay Time 0, Durability Transient Local. Original and
+corrected full-scene clouds each contain <=20,000 sampled points, range 0.25–2 m.
+They are published once per successful capture, from the middle exposure.
+Baseline topics retain the first capture, while the other topics replace the
+last successful snapshot. There is no cloud accumulation or fusion. Toggle
+baseline and current topics for clarity. A failed request leaves previous
+successful displays in place; always check capture_index on status/metrics.
+
+Both clouds start from the SAME native depth pixels and values, with identical
+factory native intrinsics and distortion. They differ ONLY in the fixed
+IR-to-RGB transform. Both then use the SAME production base-from-RGB transform
+at the depth exposure timestamp. There is no latest-TF fallback. RGB/depth are
+paired within 1 ms; IR/depth must have identical timestamps.
+
+Original means native depth geometry passed through factory extrinsics, NOT
+the SDK rasterized aligned image. Avoiding that intermediate resampling makes
+the correction comparison direct. The green surface is an image-estimated
+reference; it is not independently surveyed ground truth.
+
+Reports:
+  /rgb_ir_cloud_check/status
+  /rgb_ir_cloud_check/metrics
+  /rgb_ir_cloud_check/preview/compressed (one image per capture)
+Saved under ~/ros2_pac_ws/calibration_data/rgb_ir_cloud_check/session_*/.
+
+Per-capture comparison.json includes original/corrected depth-to-RGB-plane
+residuals, RGB board centre/rotation changes relative to first pose, and depth
+plane offset/normal changes at the same fixed baseline point. Plane centroids
+are NOT treated as full 3D translations: visible/cropped regions change them.
+All three per-frame reports, raw arrays/images and clouds are retained locally
+on the Jetson. This is not bagging. Candidate provenance and unchanged K/D are
+checked; no parameters are refitted from this new session.
+
+The candidate is an effective camera calibration estimate, not robot hand-eye.
+Do not apply its transform to TF or CameraInfo alone. Any later production
+change must also keep SDK depth alignment consistent.
