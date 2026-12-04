@@ -1,0 +1,24 @@
+baumer_oxe7:
+  ros__parameters:
+    # Supply the exact /dev/serial/by-id/... path through the launch argument.
+    port: ''
+    baud_rate: 115200
+    address: 1
+    measurement_mode: gap_width
+    poll_rate_hz: 50.0
+    monitor_rate_hz: 1.0
+    response_timeout_s: 0.15
+    reconnect_delay_s: 1.0
+    startup_settle_s: 0.1
+    local_echo: false
+    # Most USB RS485 adapters switch direction in hardware. Enable only if supported.
+    use_kernel_rs485: false
+    rts_level_for_tx: true
+    rts_level_for_rx: false
+    # -1 preserves these existing sensor settings. No EEPROM writes are performed.
+    precision: -1
+    object_mode: -1
+    min_edge_height_mm: -1.0
+    frame_id: baumer_link
+    target_frame: ''
+    tf_wait_s: 1.0
