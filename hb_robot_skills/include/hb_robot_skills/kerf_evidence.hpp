@@ -10,6 +10,43 @@
 
 namespace hb_robot_skills {
 enum class RayEvidence { UNKNOWN, OPEN, MATERIAL };
+enum class KerfRayReason {
+  BEHIND_CAMERA, OUTSIDE_IMAGE, NO_MODEL_INTERVAL, WRONG_FRONT_FACE, OUTSIDE_SLIT,
+  INVALID_DEPTH, BEFORE_MODEL, BOUNDARY_UNCERTAIN, BEYOND_BACK, INSIDE_MATERIAL,
+  GRAZING_VIEW, OUTSIDE_FEATURE, OTHER_SURFACE, OUTSIDE_BAND
+};
+inline const char* rayReasonName(KerfRayReason r) {
+  static constexpr const char* names[]={"behind_camera","outside_image","no_model_interval",
+    "wrong_front_face","outside_slit","invalid_depth","before_model","boundary_uncertain",
+    "beyond_back","inside_material","grazing_view","outside_feature","other_surface","outside_band"};
+  return names[static_cast<unsigned>(r)];
+}
+inline const char* rayEvidenceName(RayEvidence e) {
+  return e==RayEvidence::OPEN?"OPEN":e==RayEvidence::MATERIAL?"MATERIAL":"UNKNOWN";
+}
+// All positions/directions below are in the cut frame. Diagnostic data only.
+struct KerfRayTrace {
+  std::string feature;
+  int bin=-1, sample=-1, u=-1, v=-1;
+  int64_t stamp_ns=0;
+  double s=std::numeric_limits<double>::quiet_NaN();
+  double measured=std::numeric_limits<double>::quiet_NaN(), entry=measured, exit=measured;
+  double entry_offset=measured, axial_max=measured;
+  bool within=false, target_valid=false, direction_valid=false, retained=false;
+  RayEvidence kind=RayEvidence::UNKNOWN;
+  KerfRayReason reason=KerfRayReason::INVALID_DEPTH;
+  Eigen::Vector3d target=Eigen::Vector3d::Zero(), origin=target, direction=target;
+};
+using KerfTraceCallback=std::function<void(const KerfRayTrace&)>;
+inline KerfRayReason kerfDepthReason(const std::pair<double,double>& material,
+    double measured,double uncertainty) {
+  if(!std::isfinite(measured) || measured<=0) return KerfRayReason::INVALID_DEPTH;
+  if(measured-uncertainty>material.second) return KerfRayReason::BEYOND_BACK;
+  if(measured-uncertainty>material.first && measured+uncertainty<material.second)
+    return KerfRayReason::INSIDE_MATERIAL;
+  if(measured+uncertainty<material.first) return KerfRayReason::BEFORE_MODEL;
+  return KerfRayReason::BOUNDARY_UNCERTAIN;
+}
 struct KerfRayConfig {
   double depth_uncertainty=0.002; // Must include sensor AND registration uncertainty.
   double half_kerf_width=0.001;
@@ -78,12 +115,17 @@ inline hb_robot::recovery::Evidence initializeEvidence(
 inline void accumulateKerfEvidence(hb_robot::recovery::Evidence& evidence,
     const hb_perception::ProfileModel& profile,const hb_perception::Observation& observation,
     const Eigen::Isometry3d& world_from_cut,const KerfRayConfig& config,
-    const std::function<void(const std::string&,double,RayEvidence,double,double,double,bool)>& trace = {}) {
+    const std::function<void(const std::string&,double,RayEvidence,double,double,double,bool)>& trace = {},
+    const KerfTraceCallback& diagnostic = {}) {
   const auto cut_from_camera=world_from_cut.inverse()*tf2::transformToEigen(observation.camera_pose);
   const auto camera_from_cut=cut_from_camera.inverse();
   const hb_perception::ValidatedRGBDView depth(observation);
   const auto& info=depth.info();
+  const hb_perception::RawCameraProjection projection(info);
+  const auto camera_rays=hb_perception::rawCameraRays(info);
+  int bin_index=-1;
   for(auto& bin:evidence.segments) {
+    ++bin_index;
     if(bin.residual_fraction>0) continue;
     const auto it=std::find_if(profile.cut_features.begin(),profile.cut_features.end(),
       [&](const auto& f){return f.name==bin.interval.segment_id;});
@@ -93,37 +135,56 @@ inline void accumulateKerfEvidence(hb_robot::recovery::Evidence& evidence,
       const Eigen::Vector2d tangent=(end-start).normalized();start+=0.0125*tangent;end-=0.0125*tangent;
     }
     unsigned open=0,material=0;
+    int sample_index=0;
     for(double f:{0.0,0.5,1.0}) {
       const double s=bin.interval.s0+f*(bin.interval.s1-bin.interval.s0);
       double measured=std::numeric_limits<double>::quiet_NaN(),entry_distance=measured,exit_distance=measured;
       bool within=false;
-      auto emit=[&](RayEvidence kind) {
+      KerfRayTrace detail;detail.feature=bin.interval.segment_id;detail.bin=bin_index;
+      detail.stamp_ns=observation.stamp.nanoseconds();
+      detail.sample=sample_index++;detail.s=s;detail.origin=cut_from_camera.translation();
+      auto emit=[&](RayEvidence kind,KerfRayReason reason) {
         if(trace) trace(bin.interval.segment_id,s,kind,measured,entry_distance,exit_distance,within);
+        if(diagnostic) {
+          detail.kind=kind;detail.reason=reason;detail.measured=measured;
+          detail.entry=entry_distance;detail.exit=exit_distance;detail.within=within;
+          diagnostic(detail);
+        }
       };
       const Eigen::Vector2d xy=start+s*(end-start);
       const Eigen::Vector3d target(xy.x(),xy.y(),0);
+      detail.target=target;detail.target_valid=true;
       const Eigen::Vector3d camera_target=camera_from_cut*target;
-      if(camera_target.z()<=0) {emit(RayEvidence::UNKNOWN);continue;}
-      const int u=std::lround(info.k[0]*camera_target.x()/camera_target.z()+info.k[2]);
-      const int v=std::lround(info.k[4]*camera_target.y()/camera_target.z()+info.k[5]);
-      if(u<0 || v<0 || std::uint32_t(u)>=depth.width() || std::uint32_t(v)>=depth.height()) {emit(RayEvidence::UNKNOWN);continue;}
+      if(camera_target.z()<=0) {emit(RayEvidence::UNKNOWN,KerfRayReason::BEHIND_CAMERA);continue;}
+      const auto pixel=projection.project(camera_target);
+      if(!pixel.allFinite() || pixel.x() < -1 || pixel.y() < -1 ||
+          pixel.x() > depth.width() || pixel.y() > depth.height()) {
+        emit(RayEvidence::UNKNOWN,KerfRayReason::OUTSIDE_IMAGE);continue;
+      }
+      const int u=std::lround(pixel.x()),v=std::lround(pixel.y());
+      detail.u=u;detail.v=v;
+      if(u<0 || v<0 || std::uint32_t(u)>=depth.width() || std::uint32_t(v)>=depth.height()) {emit(RayEvidence::UNKNOWN,KerfRayReason::OUTSIDE_IMAGE);continue;}
       const double z=depth.depthMetres(u,v);
-      const Eigen::Vector3d pixel_ray((u-info.k[2])/info.k[0],(v-info.k[5])/info.k[4],1);
+      const Eigen::Vector3d pixel_ray=camera_rays->ray(u,v);
+      if(!pixel_ray.allFinite()) {emit(RayEvidence::UNKNOWN,KerfRayReason::INVALID_DEPTH);continue;}
       const Eigen::Vector3d direction=cut_from_camera.linear()*pixel_ray.normalized();
+      detail.direction=direction;detail.direction_valid=true;
       measured=z*pixel_ray.norm();
       const auto interval=materialRayInterval(profile,cut_from_camera.translation(),direction);
-      if(!interval) {emit(RayEvidence::UNKNOWN);continue;}
+      if(!interval) {emit(RayEvidence::UNKNOWN,KerfRayReason::NO_MODEL_INTERVAL);continue;}
       entry_distance=interval->first;exit_distance=interval->second;
       const auto entry=cut_from_camera.translation()+interval->first*direction;
       const auto exit=cut_from_camera.translation()+interval->second*direction;
       // Reject rays hitting a different front face or leaving the transverse slit.
-      if((entry.head<2>()-xy).norm()>config.bin_width ||
-         std::max(std::abs(entry.z()),std::abs(exit.z()))>config.half_kerf_width) {emit(RayEvidence::UNKNOWN);continue;}
+      detail.entry_offset=(entry.head<2>()-xy).norm();
+      detail.axial_max=std::max(std::abs(entry.z()),std::abs(exit.z()));
+      if(detail.entry_offset>config.bin_width) {emit(RayEvidence::UNKNOWN,KerfRayReason::WRONG_FRONT_FACE);continue;}
+      if(detail.axial_max>config.half_kerf_width) {emit(RayEvidence::UNKNOWN,KerfRayReason::OUTSIDE_SLIT);continue;}
       within=true;
       const auto kind=classifyKerfRay(*interval,z*pixel_ray.norm(),
         config.depth_uncertainty,true);
       open+=kind==RayEvidence::OPEN;material+=kind==RayEvidence::MATERIAL;
-      emit(kind);
+      emit(kind,kerfDepthReason(*interval,measured,config.depth_uncertainty));
     }
     if(material) {
       bin.observed_fraction=1;bin.residual_fraction=1;bin.open_fraction=0;

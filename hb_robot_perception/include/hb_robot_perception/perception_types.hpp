@@ -10,6 +10,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <cv_bridge/cv_bridge.h>
+#include "hb_robot_perception/rgbd_projection.hpp"
 
 namespace hb_perception{
     using PointT = pcl::PointXYZRGB;
@@ -66,10 +67,7 @@ inline PointCloud::Ptr depthToCloud(const sensor_msgs::msg::Image::ConstSharedPt
 
     auto cloud = std::make_shared<PointCloud>();
 
-        const double fx = info->k[0];
-        const double fy = info->k[4];
-        const double cx = info->k[2];
-        const double cy = info->k[5];
+        const auto rays = rawCameraRays(*info);
         
 
         auto depth_cv = cv_bridge::toCvShare(depth, sensor_msgs::image_encodings::TYPE_32FC1);
@@ -108,8 +106,10 @@ inline PointCloud::Ptr depthToCloud(const sensor_msgs::msg::Image::ConstSharedPt
                 const float z = static_cast<float>(raw_depth);
 
                 PointT pt;
-                pt.x = static_cast<float>((u-cx)* z / fx);
-                pt.y = static_cast<float>((v-cy)*z/fy);
+                const auto ray = rays->ray(u,v);
+                if (!ray.allFinite()) continue;
+                pt.x = static_cast<float>(ray.x()*z);
+                pt.y = static_cast<float>(ray.y()*z);
                 pt.z = z;
 
                 cloud->points.push_back(pt);
@@ -166,10 +166,7 @@ inline PointCloud::Ptr observationToCloud(const Observation& ob, double depth_ra
 
 
 
-        const double fx = info.k[0];
-        const double fy = info.k[4];
-        const double cx = info.k[2];
-        const double cy = info.k[5];
+        const auto rays = rawCameraRays(info);
         
 
 
@@ -226,8 +223,10 @@ inline PointCloud::Ptr observationToCloud(const Observation& ob, double depth_ra
                 const float z = static_cast<float>(raw_depth);
 
                 PointT pt;
-                pt.x = static_cast<float>((u-cx)* z / fx);
-                pt.y = static_cast<float>((v-cy)*z/fy);
+                const auto ray = rays->ray(u,v);
+                if (!ray.allFinite()) continue;
+                pt.x = static_cast<float>(ray.x()*z);
+                pt.y = static_cast<float>(ray.y()*z);
                 pt.z = z;
 
                 // color stuff

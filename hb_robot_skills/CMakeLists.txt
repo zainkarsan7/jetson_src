@@ -11,6 +11,7 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(hb_robot_interfaces REQUIRED)
+find_package(hb_robot_baumer REQUIRED)
 find_package(hb_robot_perception REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
@@ -173,8 +174,8 @@ hb_robot_perception::hb_perception
 
 add_executable(inspect_cut_server src/inspect_cut_server.cpp)
 ament_target_dependencies(inspect_cut_server
-  rclcpp rclcpp_action geometry_msgs hb_robot_interfaces Eigen3 tf2_eigen
-  sensor_msgs moveit_msgs moveit_ros_planning_interface moveit_ros_planning moveit_core)
+  rclcpp rclcpp_action geometry_msgs hb_robot_interfaces hb_robot_baumer Eigen3 tf2_eigen
+  sensor_msgs std_msgs visualization_msgs moveit_msgs moveit_ros_planning_interface moveit_ros_planning moveit_core)
 target_link_libraries(inspect_cut_server hb_motion hb_robot_perception::hb_perception)
 
 add_executable(task_state_server src/task_state_server.cpp)
@@ -240,12 +241,24 @@ install(
   DESTINATION include
 )
 
-install(PROGRAMS scripts/capture_cut_environment DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/capture_cut_environment scripts/plot_kerf_depth.py scripts/kerf_identification_node.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/kerf_surface_support.py DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config docs DESTINATION share/${PROJECT_NAME})
 install(FILES scripts/cut_environment_filter.py DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(kerf_surface_support_test test/test_kerf_surface_support.py)
+  ament_add_pytest_test(kerf_multimodal_test test/test_kerf_multimodal.py)
+  ament_add_gtest(kerf_process_recorder_test test/kerf_process_recorder_test.cpp)
+  ament_target_dependencies(kerf_process_recorder_test hb_robot_interfaces)
+  ament_add_gtest(inspection_station_view_test test/inspection_station_view_test.cpp)
+  target_link_libraries(inspection_station_view_test Eigen3::Eigen)
+  ament_add_gtest(local_model_registration_test test/local_model_registration_test.cpp)
+  target_link_libraries(local_model_registration_test Eigen3::Eigen)
+  ament_add_gtest(local_correction_mode_test test/local_correction_mode_test.cpp)
+  target_link_libraries(local_correction_mode_test Eigen3::Eigen)
   ament_add_gtest(profile_view_policy_test test/profile_view_policy_test.cpp)
   ament_target_dependencies(profile_view_policy_test moveit_core moveit_msgs)
   ament_add_gtest(inspect_cut_runtime_test test/inspect_cut_runtime_test.cpp)
@@ -253,6 +266,13 @@ if(BUILD_TESTING)
   set_tests_properties(inspect_cut_runtime_test PROPERTIES ENVIRONMENT "ROS_LOCALHOST_ONLY=1")
   ament_add_gtest(local_cut_registration_test test/local_cut_registration_test.cpp)
   ament_target_dependencies(local_cut_registration_test hb_robot_interfaces tf2_eigen moveit_ros_planning moveit_core)
+  ament_add_gtest(kerf_depth_profile_test test/kerf_depth_profile_test.cpp)
+  ament_add_gtest(laser_line_inspection_test test/laser_line_inspection_test.cpp)
+  ament_target_dependencies(laser_line_inspection_test hb_robot_interfaces hb_robot_baumer tf2_eigen
+    sensor_msgs rclcpp moveit_ros_planning_interface moveit_ros_planning moveit_core)
+  target_link_libraries(laser_line_inspection_test hb_motion hb_robot_perception::hb_perception)
+  ament_target_dependencies(kerf_depth_profile_test hb_robot_interfaces tf2_eigen sensor_msgs rclcpp visualization_msgs)
+  target_link_libraries(kerf_depth_profile_test hb_robot_perception::hb_perception)
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files

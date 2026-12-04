@@ -78,6 +78,8 @@ K4AROS2Device::K4AROS2Device()
   // JPEG decoding out of the SDK USB callback and into the bounded worker.
   rcl_interfaces::msg::ParameterDescriptor startup_only;
   startup_only.read_only = true;
+  declare_parameter<bool>("rgb_ir_correction_enabled", false, startup_only);
+  declare_parameter<std::string>("rgb_ir_correction_file", "", startup_only);
   driver_color_decode_ = this->declare_parameter<bool>("driver_color_decode", true, startup_only);
   capture_timeout_ms_ = this->declare_parameter<int>("capture_timeout_ms", 1000, startup_only);
   recovery_max_attempts_ = this->declare_parameter<int>("recovery_max_attempts", 3, startup_only);
@@ -1299,11 +1301,10 @@ void K4AROS2Device::processCapture(k4a::capture capture, uint64_t generation)
           pair->header.frame_id = rgb_raw_camerainfo_msg_->header.frame_id;
           pair->header.stamp = captureTimestampToROS(color.get_device_timestamp());
           pair->rgb.header = pair->header;
-          if (pair->camera_info.width == 0) pair->camera_info = *rgb_raw_camerainfo_msg_;
-          
+          // Pooled messages already contain cropped intrinsics. Restore the
+          // full-image calibration before each crop, then stamp this exposure.
+          pair->camera_info = *rgb_raw_camerainfo_msg_;
           pair->camera_info.header = pair->header;
-          const auto & og_info =  *rgb_raw_camerainfo_msg_;
-          pair->camera_info = og_info;
           cropRGBDFrame(*pair, 640,360);
           
 

@@ -19,6 +19,7 @@ namespace hb_robot_skills::motion{
 
         double pos_tol{0.05};
         double roll_tol{0.1};
+        bool optical_station_sampling{false}; // Deterministic position/optical-roll search, opt-in.
 
         std::size_t num_viewpoints{1};
 

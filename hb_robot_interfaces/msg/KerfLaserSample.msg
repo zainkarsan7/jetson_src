@@ -1,0 +1,24 @@
+# Scalar gap evidence located by exposure-interval approximation, never raw depth.
+std_msgs/Header header
+string cut_id
+string feature_id
+string source_plan_id
+string local_context_id
+uint64 execution_version
+uint64 sequence
+builtin_interfaces/Time request_stamp
+builtin_interfaces/Time reply_stamp
+geometry_msgs/Pose sensor_pose
+geometry_msgs/Point surface_point
+float64 s
+int32 bin_index
+int32 sample_index
+float64 raw_width_mm
+float64 width_m
+uint8 sensor_quality
+bool accepted
+string reason
+float64 cross_track_m
+float64 standoff_m
+float64 position_uncertainty_m
+bool in_attempted_interval

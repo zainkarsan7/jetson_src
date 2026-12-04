@@ -14,3 +14,12 @@ sensor_msgs/CameraInfo camera_info
 # Current implementation uses TF only; no hidden ICP correction.
 bool registration_refined
 CutLocalContext local_context
+string source_plan_id
+uint64 source_execution_version
+CutInterval[] attempted_intervals
+# Self-contained metric ribbon for independent RGB-D surface identification.
+# Matches the corrected cut_pose and the existing trimmed feature convention.
+uint64 inspection_id
+geometry_msgs/Point feature_start
+geometry_msgs/Point feature_end
+geometry_msgs/Vector3 feature_inward

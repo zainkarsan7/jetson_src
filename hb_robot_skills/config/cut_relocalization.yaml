@@ -1,8 +1,16 @@
 cut_profile_server:
   ros__parameters:
-    # Fit observable translation/rotation of the selected feature with bounded
-    # point-to-plane ICP. True locks rotation and tangential translation again.
-    relocalization.depth_only: true
+    # 0: selected surface-normal depth only; 1: XYZ translation, rotation locked;
+    # 2: full translation/rotation ICP, including the optional attitude prior.
+    # Weak/unobserved directions retain nominal values (or the prior in mode 2).
+    relocalization.correction_mode: 1
+    # model_surfaces: sample idealized physical faces directly; adjoining visible
+    # faces constrain lateral shift. reference_projected retains the old method.
+    relocalization.registration_strategy: model_surfaces
+    relocalization.model_sample_spacing_m: 0.002
+    relocalization.model_adjoining_extent_m: 0.015
+    relocalization.model_normal_angle_rad: 0.60
+    relocalization.model_min_unique_matches: 12
     relocalization.camera_link: camera_visor
     relocalization.rgbd_topic: /k4a/rgbd
     relocalization.platform_frame: HB_carriage
@@ -11,11 +19,13 @@ cut_profile_server:
     relocalization.require_attitude_prior: false
     relocalization.camera_standoff_m: 0.30
     relocalization.station_joint_radius_rad: 1.0
-    # Try actual cut midpoint/approach/retract joints first. Then use bounded
-    # position and oblique-view alternatives, retaining the same joint radius.
-    relocalization.station_position_tolerance_m: 0.05
-    relocalization.station_view_tilt_rad: 0.35
-    relocalization.station_samples: 16
+    # Midpoint/approach/retract seed the same cut branch. Every candidate must
+    # face the full feature; optical +Z roll is free (+/-pi), no tool-axis guess.
+    # Position varies by up to 12 cm; viewing axis AND centre ray <=15 deg
+    # from the inward/outward surface normal. Joint radius is unchanged.
+    relocalization.station_position_tolerance_m: 0.12
+    relocalization.station_view_tilt_rad: 0.2617993877991494
+    relocalization.station_samples: 48
     relocalization.station_ik_timeout_s: 0.05
     relocalization.adaptation_joint_radius_rad: 0.35
     # Maximum displacement at the workpiece origin: 50 mm; total rotation:
@@ -37,3 +47,12 @@ cut_profile_server:
     # Positive values explicitly opt into a bounded, potentially partial batch.
     relocalization.capture_timeout_s: 0.0
     relocalization.transit_planning_timeout_s: 20.0
+
+inspect_cut_server:
+  ros__parameters:
+    # Standalone/non-relocalized station search uses the same viewing policy.
+    # A saved relocalization/recovery station is still reused at its exact joints.
+    view_position_tolerance_m: 0.12
+    view_front_angle_rad: 0.2617993877991494
+    view_roll_tolerance_rad: 3.141592653589793
+    view_samples: 48

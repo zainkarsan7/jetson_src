@@ -60,14 +60,31 @@ inline bool featureReadyForInspection(const std::shared_ptr<Context>& context) {
   });
 }
 
+inline bool applyRecoveryResult(const std::shared_ptr<Context>& context,const RecoverCut::Result& result) {
+  context->recovery_home_reached=false;context->recovery_station_reached=false;
+  if(!context->recovery_admitted || !result.success || result.interrupted || result.pose_revalidation_required ||
+      result.home_reached==result.station_reached || !knownInterruptedFeature(context)) return false;
+  if(result.station_reached) {
+    const auto local=context->local_contexts.find(context->interrupted_feature_id);
+    const auto& feature=context->feature_recovery.at(context->interrupted_feature_id);
+    if(!feature.original_executed || local==context->local_contexts.end() || !local->second.localized ||
+        result.local_context_id.empty() || result.local_context_id!=local->second.context_id ||
+        local->second.feature_id!=context->interrupted_feature_id || local->second.cut_id!=context->cut_id)
+      return false;
+    context->recovery_station_reached=true;
+  } else context->recovery_home_reached=true;
+  return true;
+}
+
 inline bool markFeatureRecovered(const std::shared_ptr<Context>& context) {
-  if (!context->recovery_admitted || !context->recovery_home_reached || !knownInterruptedFeature(context))
+  if (!context->recovery_admitted ||
+      !(context->recovery_home_reached || context->recovery_station_reached) || !knownInterruptedFeature(context))
     return false;
   for (auto& entry : context->feature_plans) {
     if (entry.feature_id != context->interrupted_feature_id) continue;
     auto& feature = context->feature_recovery.at(entry.feature_id);
     const bool before_cut=feature.localization_interrupted && !feature.original_executed;
-    if(before_cut && feature.localization_source_plan.empty()) return false;
+    if(before_cut && (feature.localization_source_plan.empty() || !context->recovery_home_reached)) return false;
     entry.status = Context::FeaturePlanEntry::Status::RecoveredPendingInspection;
     entry.message = "Recovery motion completed; cut outcome awaits inspection";
     if(before_cut) {
@@ -81,13 +98,14 @@ inline bool markFeatureRecovered(const std::shared_ptr<Context>& context) {
       context->execution_uncertain=false;
     }
     feature.localization_interrupted=false;feature.localization_rejected=false;
+    if(!before_cut) restoreExecutedInspectionContext(context,entry.feature_id);
     feature.interrupted = false;
     feature.evidence = recovery::Evidence{};
     feature.verdict = {};
     context->recovery_feature = entry.feature_id;
     // Original lineage, motion epoch and write-ahead attempt history survive.
     context->batch_interrupted = false;
-    context->recovery_home_reached = false;
+    context->recovery_home_reached = false;context->recovery_station_reached=false;
     context->interrupted_plan_id.clear();
     context->interrupted_feature_id.clear();
     context->plan_id.clear();
@@ -175,7 +193,9 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
   };
   const auto verdict=[=]() {
     auto* f=active();
-    if(f && f->evidence.local_context_id!=f->local_context_id) return recovery::Verdict{};
+    if(f && f->evidence.local_context_id!=f->local_context_id) {
+      recovery::Verdict invalid;invalid.reason="local_context_id_mismatch";return invalid;
+    }
     return context->independent_batch?(f?recovery::evaluateFeature(f->evidence,context->snapshot(),
       context->cut_id,context->recovery_feature,f->last_motion_epoch):recovery::Verdict{}):
       recovery::evaluate(context->evidence,context->snapshot(),context->cut_id);
@@ -200,15 +220,15 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     const auto key=context->cut_id+"/"+context->recovery_feature+"/"+
         evidence.local_context_id+"/"+std::to_string(evidence.execution_version)+"/"+
         std::to_string(evidence.header.stamp.sec)+"/"+std::to_string(evidence.header.stamp.nanosec)+"/"+
-        std::to_string(v.status)+"/"+summary;
+        std::to_string(v.status)+"/"+summary+"/"+v.reason;
     if(*last_kerf_report!=key) {
       *last_kerf_report=key;
       RCLCPP_INFO(node->get_logger(),
-          "[KERF VERDICT] cut=%s feature=%s execution=%llu status=%s observed=%.3f open=%.3f unknown=%.3f residual_bins=%zu repair_intervals={%s}",
+          "[KERF VERDICT] cut=%s feature=%s execution=%llu status=%s observed=%.3f open=%.3f unknown=%.3f residual_bins=%zu repair_intervals={%s} reason='%s' confidence_semantics=rule_flag_not_probability",
           context->cut_id.c_str(),context->recovery_feature.c_str(),
           static_cast<unsigned long long>(evidence.execution_version),recoveryVerdictName(v.status),
           evidence.observed_fraction,evidence.open_fraction,evidence.unknown_fraction,
-          v.residuals.size(),summary.c_str());
+          v.residuals.size(),summary.c_str(),v.reason.c_str());
       for(const auto& interval:intervals)
         RCLCPP_INFO(node->get_logger(),
             "[KERF RESIDUAL] feature=%s s0=%.6f s1=%.6f span_pct=%.3f coordinates=original_feature",
@@ -281,15 +301,21 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
       return context->rejectGoal("InspectKerf","inspection_attempt_limit");
     if(!context->admitGoal("InspectKerf")) return false;
     if(context->independent_batch) ++f->inspection_attempts;else ++context->inspection_attempts;
-    {std::lock_guard<std::mutex> lock(context->mutex);goal.estimate=context->estimate;}
-    if(const auto local=context->local_contexts.find(context->recovery_feature);local!=context->local_contexts.end()) {
-      goal.local_context=local->second;goal.estimate=local->second.estimate;
-    }
+    inspectionGeometryForFeature(context,goal);
+    if(!goal.source_plan_id.empty() && (goal.geometry_version!=state.geometry_version ||
+        goal.pose_version!=state.pose_version))
+      return context->rejectGoal("InspectKerf","executed_geometry_versions_changed plan="+goal.source_plan_id);
     goal.cut_id=context->cut_id;
     goal.required_segments=context->independent_batch?std::vector<std::string>{context->recovery_feature}:context->required_segments;
     goal.geometry_version=state.geometry_version;goal.pose_version=state.pose_version;
     goal.execution_version=state.execution_version; // Current observation epoch, not last feature motion.
     goal.samples_per_viewpoint=0;goal.camera_standoff=0.0; // Server acquisition parameters.
+    RCLCPP_INFO(node->get_logger(),
+        "[KERF PROJECTION SOURCE] feature=%s plan=%s motion_execution=%llu observation_execution=%llu context=%s attempted={%s} evidence_scope=full_feature",
+        context->recovery_feature.c_str(),goal.source_plan_id.c_str(),
+        static_cast<unsigned long long>(goal.source_execution_version),
+        static_cast<unsigned long long>(goal.execution_version),goal.local_context.context_id.c_str(),
+        recoveryIntervalSummary(goal.attempted_intervals).c_str());
     if(f) {f->evidence=recovery::Evidence{};f->verdict={};}
     context->evidence=recovery::Evidence{};return true;
   },[=](const auto& result) {
@@ -348,6 +374,7 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
        !context->planMatches(state) || !context->captured_scene ||
        state.cut_environment_id!=context->captured_scene->cut_environment_id) return false;
     goal.execute=true;goal.plan_id=f->recut_plan_id;goal.cut_id=context->cut_id;
+    rememberInspectionGeometry(context,goal.plan_id,context->recovery_feature,{f->planned_interval});
     goal.standoff=static_cast<float>(standoff);goal.pos_tol=static_cast<float>(pos_tol);goal.ang_tol=static_cast<float>(ang_tol);
     f->attempted.push_back(f->planned_interval);++f->recut_attempts;
     RCLCPP_INFO(node->get_logger(),
@@ -370,6 +397,7 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
       context->last_error="Recut result identity mismatch; physical outcome unknown";
       return false;
     }
+    commitInspectionGeometry(context,result);
     if(result.executed) f->last_motion_epoch=result.execution_version;
     f->interrupted=result.interrupted || (result.executed && (!result.success || result.completed_segments!=1));
     if(result.interrupted && !result.executed) {

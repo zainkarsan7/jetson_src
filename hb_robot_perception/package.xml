@@ -25,6 +25,7 @@
   <depend>pcl_conversions</depend>
   <depend>azure_kinect_ros2_driver_codex</depend>
   <depend>cv_bridge</depend>
+  <depend>libopencv-dev</depend>
   <depend>visualization_msgs</depend>
   <depend>moveit_ros_planning_interface</depend>
   <depend>moveit_msgs</depend>

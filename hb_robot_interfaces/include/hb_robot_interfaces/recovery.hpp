@@ -43,6 +43,7 @@ inline bool sameVersions(const State& a, const State& b) {
 struct Verdict {
   uint8_t status = State::INVALID_OBSERVATION;
   std::vector<Interval> residuals;
+  std::string reason = "not_evaluated";
 };
 // Pure evaluator: SUCCESS of a BT evaluator means evaluation ran, not separation.
 // Verification requires complete interval coverage of EVERY original feature.
@@ -50,25 +51,37 @@ struct Verdict {
 inline Verdict evaluate(const Evidence& e, const State& s, const std::string& cut_id) {
   Verdict v;
   auto fraction=[](double x){ return std::isfinite(x) && x>=0 && x<=1; };
-  if (!geometryPermitted(s) || !e.registration_valid || cut_id.empty() ||
-      e.cut_id!=cut_id || e.geometry_version!=s.geometry_version ||
-      e.pose_version!=s.pose_version || e.execution_version!=s.execution_version ||
-      e.required_segments.empty() || !fraction(e.observed_fraction) ||
-      !fraction(e.open_fraction) || !fraction(e.unknown_fraction)) return v;
+  const auto fail=[&](const std::string& reason){v.reason=reason;return v;};
+  if(!geometryPermitted(s)) return fail("geometry_not_permitted: scene="+std::to_string(s.scene_valid)+
+      " pose="+std::to_string(s.workpiece_pose_valid)+" supervision="+std::to_string(s.supervision_valid)+
+      " imu="+std::to_string(s.imu_stable)+" motion_fault="+std::to_string(s.motion_fault_active)+
+      " process_fault="+std::to_string(s.process_fault_active));
+  if(!e.registration_valid) return fail("registration_invalid_or_acquisition_incomplete");
+  if(cut_id.empty() || e.cut_id!=cut_id) return fail("cut_id_mismatch");
+  if(e.geometry_version!=s.geometry_version) return fail("geometry_version_mismatch");
+  if(e.pose_version!=s.pose_version) return fail("pose_version_mismatch");
+  if(e.execution_version!=s.execution_version) return fail("execution_version_mismatch");
+  if(e.required_segments.empty()) return fail("no_required_segments");
+  if(!fraction(e.observed_fraction) || !fraction(e.open_fraction) || !fraction(e.unknown_fraction))
+    return fail("invalid_global_fractions");
   std::set<std::string> required(e.required_segments.begin(),e.required_segments.end());
-  if (required.size()!=e.required_segments.size() || required.count("")) return v;
+  if (required.size()!=e.required_segments.size() || required.count("")) return fail("duplicate_or_empty_required_segment");
   std::map<std::string,std::vector<hb_robot_interfaces::msg::KerfSegmentEvidence>> bins;
   bool all_open=true;
+  size_t incomplete=0,not_through=0,gaps=0,low_confidence=0;
   for (const auto& b:e.segments) {
     if (!validInterval(b.interval) || !required.count(b.interval.segment_id) ||
         !fraction(b.observed_fraction) || !fraction(b.open_fraction) ||
         !fraction(b.residual_fraction) || !fraction(b.confidence) ||
-        b.open_fraction+b.residual_fraction > b.observed_fraction+1e-9) return v;
+        b.open_fraction+b.residual_fraction > b.observed_fraction+1e-9)
+      return fail("malformed_bin: feature="+b.interval.segment_id+" s0="+std::to_string(b.interval.s0));
     bins[b.interval.segment_id].push_back(b);
     if (b.residual_fraction>0 && b.confidence>=0.95) v.residuals.push_back(b.interval);
     if (!b.through_thickness_observed || b.observed_fraction<1-1e-9 ||
         b.open_fraction<1-1e-9 || b.residual_fraction>0 || b.confidence<0.95)
-      all_open=false;
+      {all_open=false;++incomplete;}
+    not_through+=!b.through_thickness_observed;
+    low_confidence+=b.confidence<0.95;
   }
   for (const auto& name:required) {
     auto& list=bins[name];
@@ -76,21 +89,30 @@ inline Verdict evaluate(const Evidence& e, const State& s, const std::string& cu
     double end=0;
     for (const auto& b:list) {
       // Overlapping bins are malformed: do not count duplicated views as coverage.
-      if(b.interval.s0<end-1e-9) return Verdict{};
-      if(b.interval.s0>end+1e-9) all_open=false;
+      if(b.interval.s0<end-1e-9) {Verdict invalid;invalid.reason="overlapping_evidence_bins: feature="+name;return invalid;}
+      if(b.interval.s0>end+1e-9) {all_open=false;++gaps;}
       end=b.interval.s1;
     }
-    if(end<1-1e-9) all_open=false;
+    if(end<1-1e-9) {all_open=false;++gaps;}
   }
   v.status=!v.residuals.empty()?State::RESIDUAL_MATERIAL:
     (all_open?State::VERIFIED:State::INCONCLUSIVE);
+  v.reason=!v.residuals.empty()?"material_evidence_dominates":
+      all_open?"all_required_intervals_open_with_thickness_evidence":"incomplete_open_evidence";
+  v.reason+=": bins="+std::to_string(e.segments.size())+" residual_bins="+std::to_string(v.residuals.size())+
+      " incomplete_bins="+std::to_string(incomplete)+" no_thickness_flag="+std::to_string(not_through)+
+      " confidence_below_0.95="+std::to_string(low_confidence)+" coverage_gaps="+std::to_string(gaps);
   return v;
 }
 // Scope is supplied by the caller, never inferred from the returned evidence.
 inline Verdict evaluateFeature(const Evidence& e, const State& s,
     const std::string& cut, const std::string& feature, uint64_t last_motion_epoch = 0) {
-  if (feature.empty() || e.required_segments != std::vector<std::string>{feature} ||
-      e.execution_version < last_motion_epoch) return {};
+  if (feature.empty() || e.required_segments != std::vector<std::string>{feature}) {
+    Verdict invalid;invalid.reason="required_feature_scope_mismatch";return invalid;
+  }
+  if(e.execution_version < last_motion_epoch) {
+    Verdict invalid;invalid.reason="evidence_predates_last_motion";return invalid;
+  }
   return evaluate(e, s, cut);
 }
 

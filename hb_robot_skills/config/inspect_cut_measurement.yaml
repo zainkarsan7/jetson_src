@@ -1,0 +1,25 @@
+inspect_cut_server:
+  ros__parameters:
+    measurement_strategy: rgbd # rgbd | laser_line (RGB-D station + laser sweep)
+    laser_line.topic: /baumer/measurement
+    # Must exist in robot_description and be fixed to the camera/arm tool assembly.
+    # Origin: optical measuring reference. +Z: toward object; +X: along laser line.
+    laser_line.sensor_frame: baumer_link
+    # The sensor xacro contains a provisional mount only. Set true after replacing
+    # its pose and adding the actual sensor housing collision geometry.
+    laser_line.mount_calibrated: false
+    laser_line.standoff_m: 0.18
+    laser_line.speed_m_s: 0.005
+    laser_line.cartesian_step_m: 0.002
+    laser_line.max_joint_step_rad: 0.15
+    laser_line.max_station_joint_delta_rad: 1.0
+    laser_line.samples_per_bin: 3
+    laser_line.min_readings_per_cell: 1
+    laser_line.max_cross_track_m: 0.005
+    laser_line.standoff_tolerance_m: 0.005
+    laser_line.max_axis_angle_rad: 0.08726646259971647
+    # Mapping uncertainty, not a relaxation of motion watchdogs. Use STANDARD
+    # precision on Baumer and validate latency before interpreting fine bins.
+    laser_line.sensor_latency_bound_s: 0.05
+    laser_line.max_position_uncertainty_m: 0.001
+    laser_line.max_sweep_duration_s: 60.0

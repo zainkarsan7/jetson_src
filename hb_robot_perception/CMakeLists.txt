@@ -24,6 +24,7 @@ find_package(azure_kinect_ros2_driver_codex REQUIRED)
 find_package(CGAL REQUIRED)
 find_package(shape_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core calib3d)
 find_package(hb_robot_interfaces REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
@@ -71,6 +72,7 @@ ament_target_dependencies(hb_perception
   azure_kinect_ros2_driver_codex
 )
 target_link_libraries(hb_perception
+${OpenCV_LIBRARIES}
 Eigen3::Eigen
 CGAL::CGAL
 pcl_common
@@ -208,6 +210,7 @@ ament_export_targets(
 
 
 ament_export_dependencies(
+  OpenCV
   rclcpp
   geometry_msgs
   sensor_msgs
@@ -225,6 +228,8 @@ ament_export_dependencies(
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(rgbd_projection_test test/rgbd_projection_test.cpp)
+  target_link_libraries(rgbd_projection_test hb_perception)
   # Exhaustive reflected/quarter-turn search is intentionally slow on the Jetson.
   ament_add_gtest(profile_selection_test test/profile_selection_test.cpp TIMEOUT 600)
   target_link_libraries(profile_selection_test hb_perception)

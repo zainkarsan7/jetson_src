@@ -69,10 +69,12 @@ class TorchHeightBridge(Node):
             'initial_home_direction': 1,
             'positive_direction_high': True,
 
-            'prep_distance_mm': 10.0,
-            'search_distance_mm': 15.0,
+            'prep_distance_mm': 5.0,
+            'search_distance_mm': 20.0,
             'home_max_travel_mm': 27.0,
             'search_duration_s': 4.0,
+            # Explicit speed; zero retains legacy distance/duration-derived rate.
+            'search_speed_mm_s': 15.0,
             'prep_speed_mm_s': 15.0,
             'home_speed_mm_s': 10.0,
 
@@ -109,6 +111,14 @@ class TorchHeightBridge(Node):
             for name, value in defaults.items()
         }
         self.config = self.make_config()
+        self.get_logger().info(
+            f"[HEIGHT GEOMETRY] prep_mm={self.p['prep_distance_mm']:.3f} "
+            f"search_mm={self.p['search_distance_mm']:.3f} "
+            f"search_rate_mm_s={self.config[6] / self.p['steps_per_mm']:.3f} "
+            f"search_end_from_home_mm={self.p['prep_distance_mm'] + self.p['search_distance_mm']:.3f} "
+            f"home_budget_mm={self.p['home_max_travel_mm']:.3f} "
+            f"search_deadline_s={self.p['search_duration_s']:.3f}; "
+            "calibrated TCP transform unchanged")
 
         # Short cache operations only; no serial I/O while holding this.
         self.lock = threading.Lock()
@@ -297,10 +307,15 @@ class TorchHeightBridge(Node):
         prep_rate = round(p['prep_speed_mm_s'] * scale)
         home_rate = round(p['home_speed_mm_s'] * scale)
 
-        # Compensate for the 200ms linear acceleration ramp.
-        search_rate = math.ceil(
-            search_steps / (p['search_duration_s'] - 0.1)
+        # Wire protocol already separates rate from duration. Duration remains
+        # a search deadline; it must not silently determine speed when set.
+        search_rate = (
+            round(p['search_speed_mm_s'] * scale)
+            if p['search_speed_mm_s'] > 0 else
+            math.ceil(search_steps / (p['search_duration_s'] - 0.1))
         )
+        if search_rate <= 0 or search_steps / search_rate + 0.1 > p['search_duration_s'] + 0.001:
+            raise ValueError('Search duration cannot cover travel at configured speed and ramp')
 
         tracking_rate = (
             round(p['tracking_speed_mm_s'] * scale)

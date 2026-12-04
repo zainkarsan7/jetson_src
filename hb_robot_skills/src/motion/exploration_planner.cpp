@@ -1,3 +1,4 @@
+#include "hb_robot_skills/inspection_station_view.hpp"
 #include "hb_robot_skills/motion/profile_view_policy.hpp"
 #include "hb_robot_skills/motion/profile_visibility.hpp"
 #include "hb_robot_skills/motion/trajectory_validator.hpp"
@@ -124,6 +125,18 @@ namespace hb_robot_skills::motion{
                 !std::isfinite(request.roll_tol) || request.roll_tol < 0 ||
                 !request.link_from_view.matrix().allFinite())
                 throw std::invalid_argument("Invalid exploration sampling frame or tolerance");
+            if(request.optical_station_sampling) {
+                if(!request.roll_axis.isApprox(Eigen::Vector3d::UnitZ(),1e-8))
+                    throw std::invalid_argument("Inspection sampling requires optical +Z roll");
+                for(const auto& sample:inspectionPoseSamples(nominal_pose,request.pos_tol,
+                                                            request.roll_tol,request.num_candidates)) {
+                    ViewCandidate candidate;
+                    candidate.nominal_pose=nominal_pose;candidate.candidate_pose=sample.pose;
+                    candidate.pos_error=sample.position_offset;candidate.roll_offset=sample.roll;
+                    candidates.push_back(std::move(candidate));
+                }
+                return candidates;
+            }
             /// make offsets 
             candidates.reserve(request.num_candidates);
             ViewCandidate nom;
@@ -293,6 +306,17 @@ namespace hb_robot_skills::motion{
             }
             for (std::size_t i=1; i<jittered.size() && candidates.size()<request.num_candidates+1; ++i)
                 candidates.push_back(std::move(jittered[i]));
+            if(request.optical_station_sampling) {
+                // Keep nearby joint seeds' exact image rolls, then spend the
+                // remaining finite budget on the structured position search.
+                candidates.resize(std::min<std::size_t>(candidates.size(),8));
+                for(auto candidate:generateCandidates(nominal,request)) {
+                    if(candidates.size()>=request.num_candidates+1) break;
+                    if(std::none_of(candidates.begin(),candidates.end(),[&](const auto& old){
+                        return old.candidate_pose.matrix().isApprox(candidate.candidate_pose.matrix(),1e-8);}))
+                        candidates.push_back(std::move(candidate));
+                }
+            }
             result.stats.candidates = candidates.size();
             const auto interrupted = [&] {
                 if (stopped && stopped()) { result.stats.stopped = true; return true; }

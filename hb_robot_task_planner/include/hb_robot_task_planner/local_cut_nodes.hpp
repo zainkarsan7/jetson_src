@@ -16,7 +16,7 @@ inline bool markPendingLocalMotionInterrupted(const std::shared_ptr<Context>& co
   entry->status=Context::FeaturePlanEntry::Status::Interrupted;
   context->batch_interrupted=true;
   context->interrupted_plan_id=context->plan_id;context->interrupted_feature_id=entry->feature_id;
-  context->recovery_home_reached=false;context->plan_id.clear();
+  context->recovery_home_reached=false;context->recovery_station_reached=false;context->plan_id.clear();
   return true;
 }
 
@@ -55,7 +55,7 @@ inline bool applyLocalCutResult(const std::shared_ptr<Context>& context,const Re
         entry->status=Context::FeaturePlanEntry::Status::Interrupted;
         context->batch_interrupted=true;
         context->interrupted_plan_id=result.plan_id;context->interrupted_feature_id=entry->feature_id;
-        context->recovery_home_reached=false;context->plan_id.clear();
+        context->recovery_home_reached=false;context->recovery_station_reached=false;context->plan_id.clear();
         return false;
       }
       context->preparing_candidate=true;
@@ -73,7 +73,7 @@ inline bool applyLocalCutResult(const std::shared_ptr<Context>& context,const Re
       entry->status=Context::FeaturePlanEntry::Status::Interrupted;
       context->batch_interrupted=true;
       context->interrupted_plan_id=submitted;context->interrupted_feature_id=entry->feature_id;
-      context->recovery_home_reached=false;context->plan_id.clear();
+      context->recovery_home_reached=false;context->recovery_station_reached=false;context->plan_id.clear();
     } else {
       // The terminal server result proves that no station motion was submitted.
       context->execution_uncertain=false;context->batch_interrupted=false;

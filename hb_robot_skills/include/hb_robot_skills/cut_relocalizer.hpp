@@ -15,6 +15,7 @@
 #include <mutex>
 
 namespace hb_robot_skills {
+namespace local_registration { enum class CorrectionMode; }
 class CutRelocalizer {
 public:
   using Group = moveit::planning_interface::MoveGroupInterface;
@@ -45,7 +46,7 @@ public:
       const hb_perception::ProfileModel& geometry, const MeasurementToken& token,
       const std::function<bool()>& canceled);
   motion::ExecutableCut adapt(const motion::ExecutableCut& nominal,
-      const CutLocalContext& context, const planning_scene::PlanningSceneConstPtr& scene,
+      const StationPlan& station, CutLocalContext& context, const planning_scene::PlanningSceneConstPtr& scene,
       const std::function<bool()>& canceled);
   Plan transit(const State& from, const State& to,
       const planning_scene::PlanningSceneConstPtr& scene,
@@ -71,7 +72,11 @@ private:
   double transit_budget_s_;
   int capture_frames_, min_capture_frames_, min_points_;
   double axial_half_band_, reference_margin_, observed_margin_;
-  bool use_attitude_, require_attitude_, depth_only_;
+  bool use_attitude_, require_attitude_;
+  local_registration::CorrectionMode correction_mode_;
+  std::string registration_strategy_;
+  double model_spacing_, adjoining_extent_, model_normal_angle_;
+  int model_min_unique_;
   std::unique_ptr<tf2_ros::Buffer> tf_;
   std::unique_ptr<tf2_ros::TransformListener> listener_;
   std::unique_ptr<hb_perception::CroppedRGBDAcquisition> rgbd_;

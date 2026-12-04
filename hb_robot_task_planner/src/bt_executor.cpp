@@ -125,6 +125,7 @@ struct Context {
   std::string interrupted_plan_id;
     std::string interrupted_feature_id;
     bool recovery_home_reached = false;
+    bool recovery_station_reached = false;
     bool recovery_admitted = false; // Set only by the contained session command.
     bool recovery_goal_sent = false;
 
@@ -154,6 +155,10 @@ struct Context {
   bool relocalize_cut = false, precut_returned_home = false;
   std::set<std::string> local_required_plans, localized_plans;
   std::map<std::string,hb_robot_interfaces::msg::CutLocalContext> local_contexts;
+  // Freeze the dispatched geometry only after execution is acknowledged. A
+  // subsequent localization/approval failure must not move the inspected cut.
+  std::map<std::string,Kerf::Goal> pending_inspection_geometry;
+  std::map<std::string,Kerf::Goal> executed_inspection_geometry;
 
   recovery::State snapshot() {
     std::lock_guard<std::mutex> lock(mutex);
@@ -259,6 +264,7 @@ struct Context {
     batch_id.clear();
     feature_plans.clear();
     local_contexts.clear();local_required_plans.clear();localized_plans.clear();precut_returned_home=false;
+    pending_inspection_geometry.clear();executed_inspection_geometry.clear();
     independent_batch = false;
     batch_interrupted = false;
     captured_scene.reset();
@@ -1047,6 +1053,7 @@ void registerAction(
 
 
 
+#include <hb_robot_task_planner/inspection_geometry.hpp>
 #include <hb_robot_task_planner/independent_recovery.hpp>
 #include <hb_robot_task_planner/local_cut_nodes.hpp>
 
@@ -1771,20 +1778,18 @@ int main(int argc, char** argv) {
         },
 
         [=](const RecoverCut::Result& result) -> bool {
-            context->recovery_home_reached =
-                result.success &&
-                result.home_reached &&
-                !result.interrupted;
+            const bool recovered=applyRecoveryResult(context,result);
 
             RCLCPP_INFO(
                 node->get_logger(),
-                "[CUT RECOVERY] plan=%s success=%d home=%d: %s",
+                "[CUT RECOVERY] plan=%s success=%d home=%d station=%d context=%s accepted=%d: %s",
                 context->interrupted_plan_id.c_str(),
                 int(result.success),
                 int(result.home_reached),
+                int(result.station_reached),result.local_context_id.c_str(),int(recovered),
                 result.message.c_str());
 
-            return context->recovery_home_reached;
+            return recovered;
     }, context);
     condition("CutFeatureInterrupted", [=] {
         return context->recovery_admitted && knownInterruptedFeature(context);
@@ -1939,6 +1944,9 @@ int main(int argc, char** argv) {
     goal.plan_id = context->plan_id;
     goal.execute = true;
 
+    if(context->independent_batch)
+      rememberInspectionGeometry(context,goal.plan_id,context->recovery_feature,{});
+
     return true;
   };
 
@@ -1961,6 +1969,7 @@ int main(int argc, char** argv) {
       return false;
     }
 
+    if(context->independent_batch) commitInspectionGeometry(context,result);
     if(context->independent_batch && result.executed) {
       const auto it=std::find_if(context->feature_plans.begin(),context->feature_plans.end(),
         [&](const auto& entry){return entry.plan_id==result.plan_id;});
@@ -2045,7 +2054,7 @@ int main(int argc, char** argv) {
             context->batch_interrupted = true;
             context->interrupted_plan_id = it->plan_id;
             context->interrupted_feature_id = it->feature_id;
-            context->recovery_home_reached = false;
+            context->recovery_home_reached = false;context->recovery_station_reached=false;
         } 
         else if (!result.executed && !result.interrupted) {
             it->message = result.message;
@@ -2060,7 +2069,7 @@ int main(int argc, char** argv) {
             context->batch_interrupted = true;
             context->interrupted_plan_id.clear();
             context->interrupted_feature_id.clear();
-            context->recovery_home_reached = false;
+            context->recovery_home_reached = false;context->recovery_station_reached=false;
         }
 
         RCLCPP_INFO(
@@ -2231,7 +2240,7 @@ int main(int argc, char** argv) {
             recovery_tree=std::make_unique<BT::Tree>(factory.createTree("InterruptedCutRecovery"));
             context->recovery_admitted=true;
             context->recovery_goal_sent=false;
-            context->recovery_home_reached=false;
+            context->recovery_home_reached=false;context->recovery_station_reached=false;
             context->last_error.clear();
             context->first_action_timeout.clear();
             outcome="AWAITING_RECOVERY";
@@ -2320,7 +2329,7 @@ int main(int argc, char** argv) {
           if (status==BT::NodeStatus::SUCCESS) {
             context->recovery_admitted=false;
             outcome=context->precut_returned_home ? "RECOVERED_PRECUT" : "RECOVERED_PENDING_INSPECTION";
-            contained=true; // RecoverCut confirmed OFF, height HOME and stationary inspection_home.
+            contained=true; // OFF, height HOME, and a stationary verified recovery destination.
             reason=context->precut_returned_home ? "Pre-cut recovery confirmed; original feature remains uncut" :
                 "Recovery confirmed; cut outcome still requires inspection";
           } else if (status==BT::NodeStatus::FAILURE) {

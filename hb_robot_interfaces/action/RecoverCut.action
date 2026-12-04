@@ -8,6 +8,10 @@ bool prefer_retract_endpoint
 # Result
 bool success
 bool home_reached
+# Localized cut recovery may finish at the exact saved feature camera station.
+# These destinations are mutually exclusive; HOME still applies to the height axis.
+bool station_reached
+string local_context_id
 bool interrupted
 bool pose_revalidation_required
 string message

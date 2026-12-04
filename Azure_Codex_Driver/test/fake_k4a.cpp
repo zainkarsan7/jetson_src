@@ -21,13 +21,19 @@ bool mode(const char* value)
   return setting && std::strcmp(setting, value) == 0;
 }
 void release_pixels(void* pixels, void*) { delete[] static_cast<uint8_t*>(pixels); }
+// RGB-D exercises the production 640x360 center crop. Other fault cases keep
+// their tiny images because they do not publish a valid RGB-D observation.
+int color_width() { return mode("rgbd") ? 1280 : 16; }
+int color_height() { return mode("rgbd") ? 720 : 8; }
 std::vector<uint8_t> make_jpeg()
 {
-  std::vector<uint8_t> pixels(16 * 8 * 4, 180);
+  const int width = color_width(), height = color_height();
+  std::vector<uint8_t> pixels(width * height * 4, 180);
   auto encoder = tjInitCompress();
   unsigned char* buffer = nullptr;
   unsigned long size = 0;
-  if (tjCompress2(encoder, pixels.data(), 16, 64, 8, TJPF_BGRA, &buffer, &size, TJSAMP_444, 90, 0))
+  if (tjCompress2(encoder, pixels.data(), width, width * 4, height, TJPF_BGRA,
+                  &buffer, &size, TJSAMP_444, 90, 0))
     std::abort();
   std::vector<uint8_t> result(buffer, buffer + size);
   tjFree(buffer);
@@ -65,8 +71,15 @@ k4a_result_t k4a_device_get_calibration(k4a_device_t, k4a_depth_mode_t depth_mod
   calibration->color_resolution = resolution;
   calibration->depth_camera_calibration.resolution_width = 4;
   calibration->depth_camera_calibration.resolution_height = 4;
-  calibration->color_camera_calibration.resolution_width = 16;
-  calibration->color_camera_calibration.resolution_height = 8;
+  calibration->color_camera_calibration.resolution_width = color_width();
+  calibration->color_camera_calibration.resolution_height = color_height();
+  auto& intrinsics = calibration->color_camera_calibration.intrinsics;
+  intrinsics.type = K4A_CALIBRATION_LENS_DISTORTION_MODEL_RATIONAL_6KT;
+  intrinsics.parameter_count = 15;
+  intrinsics.parameters.param.fx = 600.0f;
+  intrinsics.parameters.param.fy = 600.0f;
+  intrinsics.parameters.param.cx = color_width() / 2.0f;
+  intrinsics.parameters.param.cy = color_height() / 2.0f;
   for (auto& from : calibration->extrinsics)
     for (auto& to : from) to.rotation[0] = to.rotation[4] = to.rotation[8] = 1;
   return K4A_RESULT_SUCCEEDED;
@@ -126,7 +139,8 @@ k4a_wait_result_t k4a_device_get_capture(k4a_device_t, k4a_capture_t* capture, i
   auto bytes = new uint8_t[jpeg.size()];
   if (mode("corrupt")) std::memset(bytes, 0, jpeg.size());
   else std::memcpy(bytes, jpeg.data(), jpeg.size());
-  k4a_image_create_from_buffer(K4A_IMAGE_FORMAT_COLOR_MJPG, 16, 8, 0, bytes, jpeg.size(), release_pixels, nullptr, &color);
+  k4a_image_create_from_buffer(K4A_IMAGE_FORMAT_COLOR_MJPG, color_width(), color_height(),
+      0, bytes, jpeg.size(), release_pixels, nullptr, &color);
   k4a_image_set_device_timestamp_usec(color, frame * 33000 + 500);
   k4a_image_set_system_timestamp_nsec(color, system_ns);
   k4a_capture_set_color_image(*capture, color);

@@ -43,6 +43,14 @@ void K4ACalibrationTransformData::initialize(const k4a::playback& k4a_playback_h
 
 void K4ACalibrationTransformData::initialize()
 {
+  const auto correction_file = node_->get_parameter("rgb_ir_correction_file").as_string();
+  const bool corrected = node_->get_parameter("rgb_ir_correction_enabled").as_bool();
+  if (corrected && correction_file.empty())
+    throw std::invalid_argument("rgb_ir_correction_enabled requires rgb_ir_correction_file");
+  rgb_ir_correction_ = azure_kinect_ros2_driver_codex::applyRgbIrCorrection(
+      k4a_calibration_, corrected ? correction_file : "");
+  RCLCPP_INFO(node_->get_logger(), "[RGB IR CALIBRATION] mode=%s id=%s anchor=rgb handeye_unchanged=1",
+      corrected ? "corrected" : "factory", corrected ? rgb_ir_correction_.id.c_str() : "factory");
   k4a_transformation_ = k4a::transformation(k4a_calibration_);
   tf_prefix_ = node_->get_parameter("tf_prefix").as_string();
 
@@ -229,6 +237,12 @@ void K4ACalibrationTransformData::publishDepthToBaseTf()
   static_transform.transform.rotation.y = depth_rotation.y();
   static_transform.transform.rotation.z = depth_rotation.z();
   static_transform.transform.rotation.w = depth_rotation.w();
+
+  // Preserve the existing camera_base<-RGB hand-eye transform. Leaving the old
+  // depth anchor while updating RGB<-depth would cancel the world-cloud correction.
+  if (!rgb_ir_correction_.id.empty())
+    static_transform.transform = tf2::toMsg(
+        tf2::Transform(depth_rotation, depth_translation) * rgb_ir_correction_.depth_anchor_delta);
 
   static_broadcaster_->sendTransform(static_transform);
 }

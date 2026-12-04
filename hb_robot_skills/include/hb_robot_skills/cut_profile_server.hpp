@@ -1,4 +1,5 @@
 #pragma once
+#include "hb_robot_skills/kerf_process_recorder.hpp"
 #include "hb_robot_skills/cut_relocalizer.hpp"
 #include "hb_robot_skills/isolated_callback_node.hpp"
 #include <hb_robot_interfaces/action/relocalize_cut.hpp>
@@ -86,7 +87,8 @@ namespace hb_robot_skills{
 
             MotionOutcome executeCut(
                 const motion::ExecutableCut& cut,
-                const std::shared_ptr<GoalHandleCutProfile> goal_handle
+                const std::shared_ptr<GoalHandleCutProfile> goal_handle,
+                const std::string& source_plan_id
                 );
             
             
@@ -221,6 +223,8 @@ bool latchObservedMotionStop(const char* reason);
         std::chrono::steady_clock::time_point task_received_{};
         std::atomic<bool> motion_active_{false}, retreat_active_{false}, busy_{false};
         bool process_enabled_=false;
+        bool kerf_process_recording_=true;
+        rclcpp::Publisher<hb_robot_interfaces::msg::KerfProcessHistory>::SharedPtr kerf_process_pub_;
         rclcpp::Subscription<TaskState>::SharedPtr task_sub_;
         rclcpp::Publisher<std_msgs::msg::UInt64>::SharedPtr execution_pub_;
         rclcpp::TimerBase::SharedPtr supervision_timer_;

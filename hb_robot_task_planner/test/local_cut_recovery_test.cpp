@@ -3,6 +3,43 @@
 #include "../src/bt_executor.cpp"
 #include <gtest/gtest.h>
 
+TEST(InspectionProjection, FreezeExecutedGeometryAndIgnoreLaterUnexecutedLocalization) {
+  auto c=std::make_shared<Context>();c->cut_id="cut";c->recovery_feature="web";
+  c->estimate.profile_name="IPN_160";c->estimate.pose.orientation.w=1;
+  auto& local=c->local_contexts["web"];local.context_id="first";local.estimate=c->estimate;
+  local.estimate.pose.position.y=.012;local.feature_id="web";
+  rememberInspectionGeometry(c,"first_plan","web",{});
+  // The dispatch snapshot is immutable even if a new context arrives before result handling.
+  local.context_id="second";local.estimate.pose.position.y=.030;
+  Cut::Result r;r.cut_id="cut";r.plan_id="first_plan";r.executed=true;r.execution_version=42;
+  commitInspectionGeometry(c,r);
+  Kerf::Goal g;inspectionGeometryForFeature(c,g);
+  EXPECT_EQ(g.source_plan_id,"first_plan");EXPECT_EQ(g.source_execution_version,42u);
+  EXPECT_EQ(g.local_context.context_id,"first");EXPECT_DOUBLE_EQ(g.estimate.pose.position.y,.012);
+  ASSERT_EQ(g.attempted_intervals.size(),1u);EXPECT_DOUBLE_EQ(g.attempted_intervals[0].s1,1);
+  rememberInspectionGeometry(c,"second_plan","web",{});
+  r.plan_id="second_plan";r.executed=false;commitInspectionGeometry(c,r);
+  inspectionGeometryForFeature(c,g);EXPECT_EQ(g.source_plan_id,"first_plan");
+  c->feature_recovery["web"].local_context_id="second";
+  ASSERT_TRUE(restoreExecutedInspectionContext(c,"web"));
+  EXPECT_EQ(c->local_contexts.at("web").context_id,"first");
+  EXPECT_EQ(c->feature_recovery.at("web").local_context_id,"first");
+}
+
+TEST(InspectionProjection, RecutCarriesGlobalFeatureIntervalWithoutRenormalizing) {
+  auto c=std::make_shared<Context>();c->cut_id="cut";c->recovery_feature="web";
+  recovery::Interval interval;interval.segment_id="web";interval.s0=.2;interval.s1=.4;
+  rememberInspectionGeometry(c,"recut","web",{interval});
+  Cut::Result r;r.plan_id="recut";r.cut_id="different";r.executed=true;r.execution_version=43;
+  commitInspectionGeometry(c,r);EXPECT_TRUE(c->executed_inspection_geometry.empty());
+  r.cut_id="cut";r.interrupted=true;commitInspectionGeometry(c,r);
+  Kerf::Goal g;inspectionGeometryForFeature(c,g);
+  EXPECT_EQ(g.source_plan_id,"recut");ASSERT_EQ(g.attempted_intervals.size(),1u);
+  EXPECT_DOUBLE_EQ(g.attempted_intervals[0].s0,.2);EXPECT_DOUBLE_EQ(g.attempted_intervals[0].s1,.4);
+  EXPECT_EQ(g.required_segments,std::vector<std::string>{"web"});
+  EXPECT_TRUE(c->pending_inspection_geometry.empty());
+}
+
 TEST(RecutPermission, RepeatedAndPartiallyOverlappingResidualsRemainEligible) {
   recovery::Interval previous;previous.segment_id="web";previous.s0=.2;previous.s1=.4;
   const std::vector<recovery::Interval> history(5,previous);
@@ -101,6 +138,48 @@ TEST(LocalCutRecovery, PreviouslyCutFeatureStillRequiresInspectionAndRetainsCorr
   EXPECT_EQ(c->feature_recovery["web"].last_motion_epoch,42u);
   EXPECT_EQ(c->local_contexts.at("web").context_id,"measured");
   EXPECT_TRUE(featureReadyForInspection(c));EXPECT_FALSE(c->precut_returned_home);
+}
+
+TEST(LocalCutRecovery, StationCompletionPreservesCorrectionAndRequiresInspection) {
+  auto c=interruptedLocalFeature(true);c->cut_id="cut";c->recovery_home_reached=false;
+  auto& local=c->local_contexts.at("web");local.localized=true;local.feature_id="web";local.cut_id="cut";
+  RecoverCut::Result result;result.success=true;result.station_reached=true;result.local_context_id="measured";
+  ASSERT_TRUE(applyRecoveryResult(c,result));
+  EXPECT_FALSE(c->recovery_home_reached);EXPECT_TRUE(c->recovery_station_reached);
+  ASSERT_TRUE(markFeatureRecovered(c));
+  EXPECT_TRUE(featureReadyForInspection(c));EXPECT_FALSE(c->precut_returned_home);
+  EXPECT_EQ(c->feature_recovery.at("web").last_motion_epoch,42u);
+  EXPECT_EQ(c->local_contexts.at("web").context_id,"measured");
+  EXPECT_FALSE(c->recovery_station_reached);
+}
+
+TEST(LocalCutRecovery, WrongStationContextOrAmbiguousDestinationCannotClearInterruption) {
+  auto c=interruptedLocalFeature(true);c->cut_id="cut";
+  auto& local=c->local_contexts.at("web");local.localized=true;local.feature_id="web";local.cut_id="cut";
+  RecoverCut::Result result;result.success=true;result.station_reached=true;result.local_context_id="wrong";
+  EXPECT_FALSE(applyRecoveryResult(c,result));EXPECT_FALSE(markFeatureRecovered(c));
+  result.local_context_id="measured";result.home_reached=true;
+  EXPECT_FALSE(applyRecoveryResult(c,result));
+  result.home_reached=false;result.interrupted=true;
+  EXPECT_FALSE(applyRecoveryResult(c,result));
+  result.interrupted=false;result.pose_revalidation_required=true;
+  EXPECT_FALSE(applyRecoveryResult(c,result));EXPECT_TRUE(c->batch_interrupted);
+}
+
+TEST(LocalCutRecovery, PrecutStationArrivalCannotPretendTheHomeBaselineWasRestored) {
+  auto c=interruptedLocalFeature(false);c->recovery_home_reached=false;c->recovery_station_reached=true;
+  EXPECT_FALSE(markFeatureRecovered(c));EXPECT_TRUE(c->batch_interrupted);
+  EXPECT_EQ(c->feature_plans.front().status,Context::FeaturePlanEntry::Status::Interrupted);
+}
+
+TEST(LocalCutRecovery, PrecutHomeResultRequiresAdmissionAndRestoresTheOriginalPlan) {
+  auto c=interruptedLocalFeature(false);c->recovery_admitted=false;
+  RecoverCut::Result result;result.success=true;result.home_reached=true;
+  EXPECT_FALSE(applyRecoveryResult(c,result));EXPECT_FALSE(c->recovery_home_reached);
+  c->recovery_admitted=true;
+  ASSERT_TRUE(applyRecoveryResult(c,result));ASSERT_TRUE(markFeatureRecovered(c));
+  EXPECT_TRUE(c->precut_returned_home);EXPECT_TRUE(c->local_contexts.empty());
+  EXPECT_EQ(c->feature_plans.front().plan_id,"nominal");
 }
 
 TEST(LocalCutRecovery, UnconfirmedHomeCannotResetUncutFeature) {

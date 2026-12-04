@@ -4,8 +4,26 @@ Restart skills and the BT after building; running servers retain the old code
 and server-owned plans. Do not restart a server during motion. A new skills
 instance requires fresh planning.
 
-`config/cut_relocalization.yaml` now selects `relocalization.depth_only: false`
-for bounded point-to-plane ICP on the selected feature. The limits are 50 mm
+`relocalization.correction_mode` replaces the old `relocalization.depth_only`
+boolean. Select it in `config/cut_relocalization.yaml`, or override it for one
+skills launch with `relocalization_correction_mode:=0`, `:=1`, or `:=2`:
+
+| Mode | Fit | Rotation / attitude prior |
+| --- | --- | --- |
+| 0 | One signed displacement along the selected surface normal | Rotation locked; prior disabled |
+| 1 (current YAML default) | Observable XYZ translation from point-to-plane ICP | Rotation locked; prior disabled |
+| 2 | Observable translation and rotation from point-to-plane ICP | Optional attitude prior enabled |
+
+Mode 1 solves the constrained three-variable translation equations directly;
+it does not fit a six-variable transform and discard its rotation afterwards.
+A single plane constrains only its normal displacement, so tangential shifts
+remain zero unless the captured normals constrain them. Rank 1/3 or 2/3 is
+reported and accepted if the existing correspondence, RMS, overlap and magnitude
+checks pass; full-pose mode retains its minimum rank of 3/6. The fit does not
+align arbitrary crop centroids to invent missing lateral information.
+
+Mode 2 selects the existing bounded translation/rotation fit on the selected
+feature. The limits are 50 mm
 displacement at the workpiece reference origin, 0.12 rad (6.9 degrees) total
 axis-angle rotation and 30 mm correspondence distance. Final RMS remains limited
 to 4 mm. These are acceptance limits, not requested corrections. The optional
@@ -15,9 +33,9 @@ An isolated flat face does not reliably determine translation along that face
 or rotation about its normal. Observed edges or another face are needed to
 constrain those components; larger limits cannot supply missing geometry.
 
-Set `relocalization.depth_only: true` to estimate only one signed displacement
+Set `relocalization.correction_mode: 0` to estimate only one signed displacement
 along the selected feature's nominal outward normal. This preserves orientation
-and tangential coordinates and disables the attitude prior. Neither mode changes
+and tangential coordinates and disables the attitude prior. None of the modes changes
 the profile dimensions or models a bowed beam. Point-count, coverage and residual
 checks still apply. Parameters are read when the relocalizer is constructed;
 changing the YAML requires a skills restart and fresh plans, not merely a live
@@ -37,6 +55,20 @@ supports unlocking rotation within the existing limits, not increasing them.
 coverage. `[CUT LOCAL FIT]` reports one observable degree of freedom in depth
 mode. Existing reference, observed, fit and aligned cloud topics remain available.
 The correction and collision snapshot remain private to the selected feature.
+
+For translation-only cutting, restart skills with:
+
+```bash
+ros2 launch hb_robot_bringup skills.launch.py relocalize_cut:=true relocalization_correction_mode:=1
+```
+
+The BT still only needs `relocalize_cut:=true`; it consumes the server's corrected
+context without changing its action or recovery protocol. `[RELOCALIZE MODE]`
+prints the selected mode at construction. `[CUT LOCAL FIT]` and the retained
+`/cut_profile/relocalization/status` report the mode, XYZ correction in the
+planning frame, rotation and observable rank. The old boolean is ignored with
+a warning if still present. Parameters are startup settings; use fresh plans
+after changing modes.
 
 NBV now uses a first-hit test against the profile section, a configurable
 camera-body frustum, remaining support and novelty relative to previous views.

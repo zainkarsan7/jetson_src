@@ -5,6 +5,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 def generate_launch_description():
     defaults = os.path.join(
@@ -12,6 +13,10 @@ def generate_launch_description():
     ld = LaunchDescription([
         DeclareLaunchArgument('params_file', default_value=defaults),
         DeclareLaunchArgument('namespace', default_value=''),
+        DeclareLaunchArgument('rgb_ir_correction_enabled', default_value='false'),
+        DeclareLaunchArgument('rgb_ir_correction_file', default_value=os.path.join(
+            get_package_share_directory('azure_kinect_ros2_driver_codex'),
+            'config', 'rgb_ir_20261202.yml')),
     ])
 
 
@@ -20,7 +25,10 @@ def generate_launch_description():
         executable="azure_kinect_node_codex",
         name="k4a_ros2_node_codex",
         namespace=LaunchConfiguration('namespace'),
-        parameters=[LaunchConfiguration('params_file')],
+        parameters=[LaunchConfiguration('params_file'), {
+            'rgb_ir_correction_enabled': ParameterValue(LaunchConfiguration('rgb_ir_correction_enabled'), value_type=bool),
+            'rgb_ir_correction_file': LaunchConfiguration('rgb_ir_correction_file'),
+        }],
         output="screen",
         emulate_tty=True
     )

@@ -1,0 +1,23 @@
+float64 s0
+float64 s1
+uint8 INSUFFICIENT_DATA=0
+uint8 NO_TRACE_SUPPORT=1
+uint8 RGB_TRACE=2
+uint8 RGBD_TRACE=3
+uint8 classification
+float64 trace_offset_m
+float64 rgb_contrast
+float64 rgb_support_fraction
+float64 rgb_depth_support_fraction
+float64 local_depth_response_m
+float64 depth_gradient
+uint32 usable_rgb_frames
+uint32 usable_depth_frames
+float64 missing_depth_fraction
+uint32 process_samples
+uint32 arc_samples
+float64 arc_fraction
+uint32 voltage_samples
+float64 voltage_support
+# A configurable support index, NOT a calibrated probability of a kerf/cut-through.
+float64 support_score

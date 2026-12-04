@@ -7,6 +7,7 @@
 #include <memory>
 #include <stdexcept>
 #include "hb_robot_perception/perception_types.hpp"
+#include "hb_robot_perception/rgbd_projection.hpp"
 
 namespace hb_perception {
 
@@ -80,7 +81,7 @@ inline PointCloud::Ptr validatedRGBDCloud(const Observation& ob, double range) {
   if (!std::isfinite(range) || range <= 0)
     throw std::invalid_argument("Invalid depth range");
   const ValidatedRGBDView view(ob);
-  const auto& info = view.info();
+  const auto rays = rawCameraRays(view.info());
   auto cloud = std::make_shared<PointCloud>();
   cloud->reserve(std::size_t(view.width()) * view.height());
   for (std::uint32_t v = 0; v < view.height(); ++v) {
@@ -88,8 +89,10 @@ inline PointCloud::Ptr validatedRGBDCloud(const Observation& ob, double range) {
       const float z = view.depthMetres(u, v);
       if (!std::isfinite(z) || z < 0.02f || z > range) continue;
       PointT point{};
-      point.x = float((double(u) - info.k[2]) * z / info.k[0]);
-      point.y = float((double(v) - info.k[5]) * z / info.k[4]);
+      const auto ray = rays->ray(u,v);
+      if (!ray.allFinite()) continue;
+      point.x = float(ray.x() * z);
+      point.y = float(ray.y() * z);
       point.z = z;
       const auto color = view.color(u, v);
       point.r = color[0]; point.g = color[1]; point.b = color[2]; point.a = 255;

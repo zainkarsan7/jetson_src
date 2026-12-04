@@ -1,4 +1,5 @@
 from launch import LaunchDescription
+from launch.conditions import IfCondition
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.substitutions import FindPackageShare
@@ -6,8 +7,17 @@ from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.actions import Node
 
 from moveit_configs_utils import MoveItConfigsBuilder
+from ament_index_python.packages import get_package_share_directory
+from pathlib import Path
+import yaml
 
 def generate_launch_description():
+    # Preserve the YAML as the default while allowing a per-run mode override.
+    relocalization_config = Path(get_package_share_directory("hb_robot_skills")) / "config" / "cut_relocalization.yaml"
+    with relocalization_config.open() as stream:
+        relocalization_defaults = yaml.safe_load(stream)["cut_profile_server"]["ros__parameters"]
+    correction_mode_default = str(relocalization_defaults.get("relocalization.correction_mode", 1))
+    registration_strategy_default = str(relocalization_defaults.get("relocalization.registration_strategy", "model_surfaces"))
     moveit_config=  (MoveItConfigsBuilder(
         "hb_robot",
         package_name="hb_robot_moveit_config"
@@ -75,8 +85,13 @@ def generate_launch_description():
         parameters = [moveit_config.to_dict(),
         PathJoinSubstitution([FindPackageShare("hb_robot_skills"), "config", "cut_relocalization.yaml"]),{
         "relocalize_cut": ParameterValue(LaunchConfiguration("relocalize_cut"), value_type=bool),
+        "relocalization.correction_mode": ParameterValue(
+            LaunchConfiguration("relocalization_correction_mode"), value_type=int),
+        "relocalization.registration_strategy": ParameterValue(
+            LaunchConfiguration("relocalization_registration_strategy"), value_type=str),
         "skip_cutting_motion": False,
         "enable_cutting_process": True,
+        "kerf_process_recording": ParameterValue(LaunchConfiguration("kerf_identification"), value_type=bool),
         "height.enable_voltage_tracking": True,
         "height.status_timeout_ms": 750,
         "height.prepare_timeout_ms": 5000,
@@ -119,6 +134,12 @@ def generate_launch_description():
         ,
     )
     return LaunchDescription([
+        DeclareLaunchArgument("relocalization_correction_mode", default_value=correction_mode_default,
+            choices=["0", "1", "2"],
+            description="Local correction: 0=depth only, 1=XYZ translation with fixed rotation, 2=full pose. Defaults to cut_relocalization.yaml."),
+        DeclareLaunchArgument("relocalization_registration_strategy", default_value=registration_strategy_default,
+            choices=["reference_projected", "model_surfaces"],
+            description="Registration source/objective, independent of correction_mode; model_surfaces uses ideal geometry and visible adjoining faces."),
         DeclareLaunchArgument("relocalize_cut", default_value="false",
             description="Measure and adapt each independent cut at its shared inspection station; set the same argument on hb_robot_bt.launch.xml."),
         DeclareLaunchArgument(
@@ -131,6 +152,16 @@ def generate_launch_description():
             description="Return to the initial robot state after the final retract."),
         DeclareLaunchArgument("inspect_cut_preview_only", default_value="false",
             description="Preview inspection views; false permits post-cut camera motion."),
+        DeclareLaunchArgument("inspect_cut_measurement_strategy", default_value="rgbd", choices=["rgbd", "laser_line"],
+            description="Frontal RGB-D station, optionally followed by an approved laser-line sweep and station return."),
+        DeclareLaunchArgument("inspect_cut_measurement_config",
+            default_value=str(Path(get_package_share_directory("hb_robot_skills"))/"config"/"inspect_cut_measurement.yaml")),
+        DeclareLaunchArgument("kerf_identification", default_value="true",
+            description="Run passive RGB-D/process kerf identification; does not verify cut-through."),
+        DeclareLaunchArgument("kerf_diagnostics", default_value="true",
+            description="Publish bounded kerf bin/ray/pixel diagnostics and write per-inspection TSV traces."),
+        DeclareLaunchArgument("kerf_diagnostics_verbosity", default_value="2",
+            description="0: files/topics only, 1: summaries, 2: bin tables, 3: every stencil ray in rosout."),
         DeclareLaunchArgument("platform_imu_2_topic", default_value="/mpu6050_2/imu",
             description="Additional platform accelerometer. Set empty for lidar-only operation."),
         DeclareLaunchArgument("platform_imu_topic", default_value="/mpu6050/imu",
@@ -188,12 +219,19 @@ def generate_launch_description():
 
 
         Node(package="hb_robot_skills", executable="revalidate_workpiece_server", output="screen"),
+        Node(package="hb_robot_skills", executable="kerf_identification_node.py", output="screen",
+             condition=IfCondition(LaunchConfiguration("kerf_identification")),
+             prefix="nice -n 10",
+             parameters=[str(Path(get_package_share_directory("hb_robot_skills"))/"config"/"kerf_identification.yaml")]),
         Node(package="hb_robot_skills", executable="inspect_cut_server", output="screen",
-             parameters=[moveit_config.to_dict(), {
+             parameters=[moveit_config.to_dict(), str(relocalization_config), LaunchConfiguration("inspect_cut_measurement_config"), {
+                 "measurement_strategy": LaunchConfiguration("inspect_cut_measurement_strategy"),
                  "preview_only": ParameterValue(LaunchConfiguration("inspect_cut_preview_only"), value_type=bool),
                  "require_plan_approval": True,
                  "skip_inspection_motion": False,
                  "enable_geometric_kerf_evidence": True,
+                 "kerf_diagnostics": ParameterValue(LaunchConfiguration("kerf_diagnostics"),value_type=bool),
+                 "kerf_diagnostics_verbosity": ParameterValue(LaunchConfiguration("kerf_diagnostics_verbosity"),value_type=int),
 
                  
                  }]),

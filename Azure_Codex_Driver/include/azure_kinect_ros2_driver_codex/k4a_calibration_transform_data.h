@@ -25,6 +25,7 @@
 // Project headers
 //
 #include "azure_kinect_ros2_driver_codex/k4a_ros_device_params.h"
+#include "azure_kinect_ros2_driver_codex/rgb_ir_correction.h"
 
 class K4ACalibrationTransformData
 {
@@ -69,6 +70,7 @@ private:
     static tf2::Vector3 getDepthToBaseTranslationCorrection();
 
     rclcpp::Node* node_;
+    azure_kinect_ros2_driver_codex::RgbIrCorrection rgb_ir_correction_;
     std::shared_ptr<tf2_ros::StaticTransformBroadcaster> static_broadcaster_;
 };
 

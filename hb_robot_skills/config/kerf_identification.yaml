@@ -1,0 +1,15 @@
+kerf_identification:
+  ros__parameters:
+    bin_size_m: 0.002
+    surface.search_half_width_mm: 6.0
+    surface.rgb_min_contrast: 0.12
+    surface.min_frame_support_fraction: 0.6
+    surface.min_usable_frames: 3
+    surface.min_depth_response_mm: 0.6
+    surface.depth_noise_multiplier: 2.0
+    # Raw analogue input volts are NOT calibrated plasma arc volts.
+    # Experimental 3-4 V reference selected by the operator; not cut-through proof.
+    voltage.enabled: true
+    voltage.source: raw_analog
+    voltage.target: 3.5
+    voltage.half_width: 0.5

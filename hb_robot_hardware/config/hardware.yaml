@@ -3,7 +3,7 @@ platform_bridge:
     port: /dev/ttyACM0  # Replace with this board's persistent device path.
     baud: 230400
     flap_open_deg: 45
-    flap_closed_deg: 5
+    flap_closed_deg: 2
 
 torch_height_bridge:
   ros__parameters:
@@ -12,7 +12,10 @@ torch_height_bridge:
     calibration_mode: false
     steps_per_mm: 40.0
     positive_direction_high: true
-    prep_distance_mm: 10.0
-    search_distance_mm: 15.0
+    # Calibrated TCP is still 10 mm from HOME; READY stops 5 mm before it.
+    prep_distance_mm: 5.0
+    search_distance_mm: 20.0
+    search_speed_mm_s: 15.0
+    search_duration_s: 4.0  # Deadline, not the travel speed.
     home_max_travel_mm: 27.0
     voltage_tracking_enabled: true

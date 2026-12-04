@@ -83,9 +83,13 @@ def run_case(executable, fake_sdk, mode):
                         assert pair.depth.header.frame_id == pair.header.frame_id
                         assert pair.rgb.encoding == 'bgra8' and pair.depth.encoding == '32FC1'
                         for image in (pair.rgb, pair.depth):
-                            assert image.width == pair.camera_info.width == 16
-                            assert image.height == pair.camera_info.height == 8
+                            assert image.width == pair.camera_info.width == 640
+                            assert image.height == pair.camera_info.height == 360
                             assert len(image.data) == image.step * image.height
+                        # The 1280x720 simulated image uses a centered principal
+                        # point. Cropping must shift K and P exactly once.
+                        assert pair.camera_info.k[2] == pair.camera_info.p[2] == 320.0
+                        assert pair.camera_info.k[5] == pair.camera_info.p[6] == 180.0
                         assert struct.unpack('<f', bytes(pair.depth.data[:4]))[0] == 1.0
                         def ns(stamp):
                             return stamp.sec * 10**9 + stamp.nanosec

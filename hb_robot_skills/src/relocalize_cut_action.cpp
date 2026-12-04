@@ -323,7 +323,8 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
         phase="local_adaptation";
         feedback->stage="adapting cut in private scene";handle->publish_feedback(feedback);
         parent=scene();
-        const auto adjusted=relocalizer_->adapt(stored.executable.cuts.front(),context,parent,computation_canceled);
+        const auto adjusted=relocalizer_->adapt(stored.executable.cuts.front(),*stored.station,context,parent,computation_canceled);
+        stored.local_context=context;result->local_context=context;
         if(computation_canceled()) throw std::runtime_error("Local adaptation canceled/invalidated");
         // Publication can block: recheck continuity after publishing previews,
         // before making the plan executable or superseding its original parent.

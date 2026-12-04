@@ -73,6 +73,9 @@ colcon build --symlink-install --packages-select azure_kinect_ros2_driver_codex
 `
 
 ## Running
+
+An optional, disabled-by-default RGB/IR correction is described in
+[RGB/IR correction and validation](docs/RGB_IR_CORRECTION.md).
 Source your workspace: `source <ROS2 ws>/install/setup.bash`
 
 `ros2 run azure_kinect_ros2_driver_codex azure_kinect_node_codex`

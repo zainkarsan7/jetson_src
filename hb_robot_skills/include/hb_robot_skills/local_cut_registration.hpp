@@ -11,6 +11,25 @@ using Vector6 = Eigen::Matrix<double,6,1>;
 using Matrix6 = Eigen::Matrix<double,6,6>;
 struct Step { Vector6 delta = Vector6::Zero(); unsigned rank = 0; };
 
+enum class CorrectionMode { DepthOnly=0, TranslationOnly=1, FullPose=2 };
+inline CorrectionMode correctionMode(int value) {
+  if(value<0 || value>2)
+    throw std::invalid_argument("relocalization.correction_mode must be 0 (depth), 1 (translation), or 2 (full pose)");
+  return static_cast<CorrectionMode>(value);
+}
+inline const char* correctionModeName(CorrectionMode mode) {
+  switch(mode) {
+    case CorrectionMode::DepthOnly: return "depth_only";
+    case CorrectionMode::TranslationOnly: return "translation_only";
+    case CorrectionMode::FullPose: return "full_pose";
+  }
+  throw std::invalid_argument("Invalid relocalization correction mode");
+}
+inline bool allowsRotation(CorrectionMode mode) { return mode==CorrectionMode::FullPose; }
+inline unsigned correctionDofs(CorrectionMode mode) {
+  return mode==CorrectionMode::DepthOnly ? 1u : (mode==CorrectionMode::TranslationOnly ? 3u : 6u);
+}
+
 struct DepthFit {
   double offset=0, rms=0, inlier_fraction=0;
   size_t inliers=0;
@@ -56,6 +75,32 @@ inline Step observableStep(const Matrix6& h, const Vector6& b, double ratio=1e-3
     ++out.rank;
   }
   return out;
+}
+
+// Solve the constrained translation problem itself. Solving all six components
+// and then discarding rotation gives a different, incorrect translation when
+// translation/rotation are coupled. A plane only observes its normal direction;
+// unsupported tangential directions stay at their nominal values.
+inline Step observableTranslationStep(const Matrix6& h,const Vector6& b,double ratio=1e-3) {
+  if(!h.allFinite() || !b.allFinite() || !(ratio>0 && ratio<1))
+    throw std::invalid_argument("Invalid translation ICP normal equations");
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(h.topLeftCorner<3,3>());
+  if(eig.info()!=Eigen::Success) throw std::runtime_error("Translation ICP eigensolver failed");
+  Step out;
+  const double largest=eig.eigenvalues().maxCoeff();
+  if(largest<=1e-12) return out;
+  for(int i=0;i<3;++i) if(eig.eigenvalues()[i]>largest*ratio) {
+    const auto axis=eig.eigenvectors().col(i);
+    out.delta.head<3>()-=axis*(axis.dot(b.head<3>())/eig.eigenvalues()[i]);
+    ++out.rank;
+  }
+  return out;
+}
+
+inline Step icpStep(const Matrix6& h,const Vector6& b,CorrectionMode mode) {
+  if(mode==CorrectionMode::TranslationOnly) return observableTranslationStep(h,b);
+  if(mode==CorrectionMode::FullPose) return observableStep(h,b);
+  throw std::invalid_argument("Depth-only correction uses the surface depth fit, not ICP");
 }
 
 inline Eigen::Matrix3d rollPitch(const Eigen::Quaterniond& q) {

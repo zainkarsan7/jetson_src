@@ -11,6 +11,11 @@ float64 camera_standoff
 uint32 samples_per_viewpoint
 # Empty context_id selects the existing independently sampled inspection route.
 CutLocalContext local_context
+# Provenance of the last arm cut attempt that actually started. Empty is legacy/unknown.
+# These intervals are diagnostic; evidence still covers the entire required feature.
+string source_plan_id
+uint64 source_execution_version
+CutInterval[] attempted_intervals
 ---
 # Success means acquisition completed, NEVER verified separation.
 bool success
@@ -33,6 +38,9 @@ uint32 viewpoints_requested
 uint32 viewpoints_captured
 sensor_msgs/PointCloud2 kerf_cloud
 KerfEvidence evidence
+# Optional laser gap evidence; does not alter the geometric separation verdict.
+string measurement_strategy
+KerfLaserProfile[] laser_profiles
 string message
 ---
 uint32 current_viewpoint

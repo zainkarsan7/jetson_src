@@ -18,6 +18,7 @@ find_package(sensor_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(image_transport REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(tf2 REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(angles REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core)
@@ -42,7 +43,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 ament_export_dependencies(rosidl_default_runtime)
 
 add_executable( azure_kinect_node_codex src/k4a_ros_node.cpp src/k4a_ros_device.cpp
-                src/k4a_ros_device_params.cpp src/k4a_calibration_transform_data.cpp)
+                src/k4a_ros_device_params.cpp src/k4a_calibration_transform_data.cpp src/rgb_ir_correction.cpp)
 
 target_include_directories(azure_kinect_node_codex PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -79,6 +80,12 @@ install(DIRECTORY
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_rgb_ir_correction test/test_rgb_ir_correction.cpp src/rgb_ir_correction.cpp)
+  target_include_directories(test_rgb_ir_correction PRIVATE include ${OpenCV_INCLUDE_DIRS})
+  ament_target_dependencies(test_rgb_ir_correction tf2)
+  target_link_libraries(test_rgb_ir_correction k4a::k4a ${OpenCV_LIBRARIES})
+  target_compile_definitions(test_rgb_ir_correction PRIVATE CORRECTION_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/config/rgb_ir_20261202.yml")
+  target_compile_features(test_rgb_ir_correction PRIVATE cxx_std_17)
   ament_add_gtest(test_timestamp_mapper test/test_timestamp_mapper.cpp)
   target_include_directories(test_timestamp_mapper PRIVATE include)
   target_compile_features(test_timestamp_mapper PRIVATE cxx_std_17)

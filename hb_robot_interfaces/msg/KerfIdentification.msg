@@ -1,0 +1,20 @@
+std_msgs/Header header
+uint64 inspection_id
+string cut_id
+string feature_id
+string source_plan_id
+string local_context_id
+uint64 source_execution_version
+uint64 geometry_version
+uint64 pose_version
+uint32 frames
+uint32 dropped_frames
+string identification
+string process_status
+float64 trace_fraction
+float64 longest_trace_fraction
+# Always NOT_ASSESSED. This message never authorizes separation or recutting.
+string through_thickness
+string voltage_source
+bool voltage_scoring_enabled
+KerfIdentificationBin[] bins

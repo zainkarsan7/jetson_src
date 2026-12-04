@@ -5,6 +5,9 @@
     color_enabled: true
     color_format: bgra
     color_resolution: 720P
+    # Restart required. Enable explicitly only with the matching candidate file.
+    rgb_ir_correction_enabled: false
+    rgb_ir_correction_file: ""
     depth_enabled: true
     depth_mode: NFOV_UNBINNED
     fps: 30
