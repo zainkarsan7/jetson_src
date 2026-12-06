@@ -22,6 +22,14 @@
 #include "hb_robot_skills/motion/cut_inspection_seed_cache.hpp"
 #include "hb_robot_interfaces/action/inspect_cut.hpp"
 #include "hb_robot_interfaces/msg/kerf_observation.hpp"
+#include "hb_robot_interfaces/msg/cut_axis_trajectory.hpp"
+#include "hb_robot_skills/kerf_axis_trajectory.hpp"
+#include <deque>
+#include <hb_robot_interfaces/msg/kerf_identification.hpp>
+#include "hb_robot_skills/kerf_support_join.hpp"
+#include "hb_robot_skills/inspection_action_result.hpp"
+#include "hb_robot_skills/kerf_inprocess.hpp"
+#include "hb_robot_skills/inspection_output_queue.hpp"
 #include "hb_robot_interfaces/msg/kerf_ray_sample.hpp"
 #include "hb_robot_interfaces/srv/evaluate_kerf.hpp"
 #include "hb_robot_interfaces/srv/approve_motion.hpp"
@@ -81,11 +89,14 @@ public:
     laser_config_.topic=declare_parameter<std::string>("laser_line.topic","/baumer/measurement");
     laser_config_.sensor_frame=declare_parameter<std::string>("laser_line.sensor_frame","baumer_link");
     laser_mount_calibrated_=declare_parameter<bool>("laser_line.mount_calibrated",false);
-    laser_config_.standoff=positive("laser_line.standoff_m",.18);
+    laser_config_.standoff=positive("laser_line.standoff_m",.22);
+    laser_config_.standoff_search_radius=declare_parameter<double>("laser_line.standoff_search_radius_m",0.);
     laser_config_.speed=positive("laser_line.speed_m_s",.005);
     laser_config_.step=positive("laser_line.cartesian_step_m",.002);
     laser_config_.joint_step=positive("laser_line.max_joint_step_rad",.15);
     laser_config_.station_delta=positive("laser_line.max_station_joint_delta_rad",1.);
+    laser_config_.in_plane_offset=declare_parameter<double>("laser_line.in_plane_search_radius_m",.01);
+    laser_config_.ik_timeout=positive("laser_line.ik_timeout_s",.03);
     laser_config_.cells=boundedCount("laser_line.samples_per_bin",3,32);
     laser_config_.min_readings=boundedCount("laser_line.min_readings_per_cell",1,100);
     laser_config_.cross_track=positive("laser_line.max_cross_track_m",.005);
@@ -172,6 +183,10 @@ public:
       worker_.join();
     laser_receiver_.reset();
     if (supervision_receiver_) supervision_receiver_->stop();
+    if (process_receiver_) process_receiver_->stop();
+    process_receiver_.reset();
+    inference_.reset();
+    diagnostic_output_.reset();
     platform_timer_.reset();
     stability_.reset();
     supervision_receiver_.reset();
@@ -203,6 +218,8 @@ public:
     listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_);
     laser_sample_pub_=create_publisher<hb_robot_interfaces::msg::KerfLaserSample>("~/laser_samples",rclcpp::QoS(100).best_effort());
     laser_profile_pub_=create_publisher<hb_robot_interfaces::msg::KerfLaserProfile>("~/laser_profile",rclcpp::QoS(10).reliable().transient_local());
+    laser_markers_pub_=create_publisher<visualization_msgs::msg::MarkerArray>(
+        "~/laser_planning_markers",rclcpp::QoS(1).reliable().transient_local());
     if(measurement_strategy_=="laser_line") {
       if(!laser_mount_calibrated_)
         throw std::runtime_error("laser_line mount is uncalibrated: replace the provisional Baumer pose/housing and set laser_line.mount_calibrated=true");
@@ -281,13 +298,34 @@ public:
                                                                  rclcpp::QoS(1).transient_local());
     link_poses_pub_ = create_publisher<geometry_msgs::msg::PoseArray>(
         "~/camera_link_viewpoints", rclcpp::QoS(1).transient_local());
+    diagnostic_output_=std::make_unique<InspectionOutputQueue>(get_logger());
     observation_pub_ =
         create_publisher<hb_robot_interfaces::msg::KerfObservation>("~/observations", 10);
     depth_profile_pub_ = create_publisher<hb_robot_interfaces::msg::KerfDepthProfile>(
         "~/depth_profile", rclcpp::QoS(5).best_effort());
     rays_pub_ = create_publisher<hb_robot_interfaces::msg::KerfRaySample>(
         "~/ray_samples", rclcpp::QoS(100).best_effort());
+    kerf_support_policy_=declare_parameter<bool>("kerf_support_policy",true);
+    support_wait_s_=declare_parameter<double>("kerf_support_result_wait_s",30.);
+    if(!std::isfinite(support_wait_s_) || support_wait_s_<0 || support_wait_s_>120.)
+      throw std::invalid_argument("kerf_support_result_wait_s outside 0..120");
+    return_station_for_recut_=declare_parameter<bool>("return_station_for_recut",true);
+    if(kerf_support_policy_) {
+      inference_=std::make_unique<KerfInProcess>(*this);
+      process_receiver_=std::make_unique<IsolatedCallbackNode>(*this,"_kerf_process_receiver");
+      process_sub_=process_receiver_->node().create_subscription<hb_robot_interfaces::msg::KerfProcessHistory>(
+          "/cut_profile/kerf_process_history",rclcpp::QoS(16).best_effort().transient_local(),
+          [this](hb_robot_interfaces::msg::KerfProcessHistory::ConstSharedPtr message){inference_->history(message);});
+      process_receiver_->start();
+    }
     diagnostics_=std::make_unique<KerfDiagnostics>(*this,frame_,ray_config_);
+    axis_trajectory_sub_=create_subscription<hb_robot_interfaces::msg::CutAxisTrajectory>(
+        "/cut_profile/axis_trajectory",rclcpp::QoS(16).best_effort().transient_local(),
+        [this](hb_robot_interfaces::msg::CutAxisTrajectory::ConstSharedPtr path) {
+          if(path->plan_id.empty() || path->feature_id.empty() || path->trajectory.joint_trajectory.points.size()>20000) return;
+          std::lock_guard<std::mutex> lock(seed_mutex_);
+          axis_paths_.push_back(path);while(axis_paths_.size()>32) axis_paths_.pop_front();
+        });
       cut_seeds_sub_ = create_subscription<hb_robot_interfaces::msg::CutInspectionSeeds>(
       "/cut_profile/inspection_seeds", rclcpp::QoS(1).reliable().transient_local(),
       [this](hb_robot_interfaces::msg::CutInspectionSeeds::ConstSharedPtr seeds) {
@@ -613,13 +651,13 @@ private:
 
   template<class Publisher, class Message>
   void publishInspectionData(const Publisher& publisher, const Message& message) {
-    const auto began = Clock::now();
-    publisher->publish(message);
-    timing_.publishDuration(began);
-    const auto elapsed = SchedulingStats::ms(began, Clock::now());
-    if (elapsed > 100.0)
-      RCLCPP_WARN(get_logger(), "[KERF PUBLISH DELAY] topic=%s phase=%s elapsed_ms=%.1f; supervision receiver has independent context",
-          publisher->get_topic_name(), inspection_phase_.load(), elapsed);
+    auto copy=std::make_shared<Message>(message);
+    diagnostic_output_->post(publisher->get_topic_name(),[publisher,copy]{publisher->publish(*copy);});
+  }
+
+  void updateSupport(const std::vector<KerfInProcess::Result>& results) {
+    for(const auto& id:results) support_results_[{id.inspection_id,id.feature_id}]=id;
+    while(support_results_.size()>16) support_results_.erase(support_results_.begin());
   }
 
   // ApproveMotion.message is bool in the supplied interface; some deployed
@@ -754,8 +792,8 @@ private:
 
   hb_robot_interfaces::msg::KerfLaserProfile executeLaserSweep(const LaserSweepPlan& sweep,
       const Action::Goal& goal,const std::string& feature,
-      const hb_robot::recovery::Evidence& evidence,const std::function<bool()>& canceled) {
-    hb_robot_interfaces::msg::KerfLaserProfile profile;
+      const hb_robot::recovery::Evidence& evidence,const std::function<bool()>& canceled,uint64_t inspection_id) {
+    hb_robot_interfaces::msg::KerfLaserProfile profile;profile.inspection_id=inspection_id;
     profile.cut_id=goal.cut_id;profile.feature_id=feature;profile.source_plan_id=goal.source_plan_id;
     profile.local_context_id=goal.local_context.context_id;profile.geometry_version=goal.geometry_version;
     profile.pose_version=goal.pose_version;profile.execution_version=goal.execution_version;
@@ -833,7 +871,8 @@ private:
           const auto pose=pose_at(midpoint),first=pose_at(early),last=pose_at(reply);
           const double uncertainty=.5*((last.translation()-first.translation()).norm()+
               laser_config_.standoff*Eigen::AngleAxisd(last.linear()*first.linear().transpose()).angle());
-          sample=locateLaserReading(raw,sweep.geometry,pose,laser_config_,evidence.segments,feature,uncertainty);
+          auto measurement_config=laser_config_;measurement_config.standoff=sweep.standoff;
+          sample=locateLaserReading(raw,sweep.geometry,pose,measurement_config,evidence.segments,feature,uncertainty,sweep.cross_track_offset);
           ++located;
         } catch(const tf2::TransformException&) {sample.reason="exposure_time_tf_unavailable";}
       }
@@ -849,19 +888,27 @@ private:
     profile.header.frame_id=frame_;profile.header.stamp=end;profile.bins=bins.finish();
     profile.registration_valid=located>0;profile.cut_through_verified=false;
     profile.message="Laser sweep complete: gap-edge evidence only; missing/invalid cells unknown; no separation verdict";
+    profile.message+="; planned_cross_track_m="+std::to_string(sweep.cross_track_offset);
+    profile.message+="; planned_standoff_m="+std::to_string(sweep.standoff);
+    RCLCPP_INFO(get_logger(),"[KERF LASER MAPPING] feature=%s planned_cross_track_mm=%.3f tracking_tolerance_mm=%.3f; sample.cross_track_m retains absolute offset; s uses original feature, scalar width has no gap-centre output",
+        feature.c_str(),sweep.cross_track_offset*1000,laser_config_.cross_track*1000);
     RCLCPP_INFO(get_logger(),"[KERF LASER] feature=%s received=%u accepted=%u dropped=%u bins=%zu standoff_mm=%.1f; returned_to_station=1 cut_through_verified=0",
         feature.c_str(),profile.received_readings,profile.accepted_readings,profile.dropped_readings,profile.bins.size(),laser_config_.standoff*1000);
     for(const auto& reason:reasons) RCLCPP_INFO(get_logger(),"[KERF LASER REASON] feature=%s predicate=%s count=%zu",feature.c_str(),reason.first.c_str(),reason.second);
-    for(const auto& bin:profile.bins) RCLCPP_INFO(get_logger(),
+    for(const auto& bin:profile.bins) RCLCPP_DEBUG(get_logger(),
         "[KERF LASER BIN] feature=%s s=[%.5f,%.5f] cells=%u/%u valid=%u rejected=%u width_mm=%.3f min_mm=%.3f max_mm=%.3f through=0",
         feature.c_str(),bin.interval.s0,bin.interval.s1,bin.covered_cells,bin.sample_cells,bin.accepted_readings,
         bin.rejected_readings,bin.median_width_m*1000,bin.min_width_m*1000,bin.max_width_m*1000);
-    laser_profile_pub_->publish(profile);
+    if(inference_) updateSupport(inference_->laser(profile));
+    publishInspectionData(laser_profile_pub_,profile);
     return profile;
   }
 
   void run(const std::shared_ptr<Handle> &handle) {
     auto result = std::make_shared<Action::Result>();
+    std::vector<LaserSweepDiagnostic> laser_diagnostics;
+    size_t laser_next_candidate=0;
+    laser_markers_pub_->publish(laserSweepMarkers(laser_diagnostics,frame_,now()));
     result->measurement_strategy=measurement_strategy_;
     const auto diagnostic_goal=handle->get_goal();
     diagnostics_->begin(diagnostic_goal->cut_id,
@@ -921,24 +968,47 @@ private:
           result->message += "; interruption: " + interruption_reason_;
       }
       }
+      const auto candidates=kerfRecutSummary(result->evidence);
+      if(result->success && result->evidence.use_kerf_support)
+        result->message+="; recut_candidates={"+candidates+
+            "} coordinates=original_feature policy=red_or_unknown approval=required_for_recut";
       diagnostics_->finish(result->evidence,result->message);
       for(auto& profile:result->laser_profiles) {
         profile.registration_valid=profile.registration_valid&&result->success;
         if(!result->success) profile.message+="; inspection interrupted: "+result->message;
-        laser_profile_pub_->publish(profile);
+        if(inference_) {
+          try {updateSupport(inference_->laser(profile));}
+          catch(const std::exception& e) {RCLCPP_WARN(get_logger(),"[KERF FINAL DIAGNOSTIC] %s",e.what());}
+        }
+        publishInspectionData(laser_profile_pub_,profile);
       }
+      // Diagnostic topics retain the full cloud/profile. The BT consumes only
+      // evidence; never send the same multi-megabyte cloud in its action reply.
+      const auto payload=compactInspectionReply(*result);
       if (result->success)
         RCLCPP_INFO(get_logger(), "[KERF RESULT] %s", result->message.c_str());
       else
         RCLCPP_ERROR(get_logger(), "[KERF RESULT] code=%u views=%u/%u points=%zu: %s",
                      static_cast<unsigned>(result->result_code), result->viewpoints_captured,
                      result->viewpoints_requested, cloud.size(), result->message.c_str());
+      inspection_phase_.store("result_dispatch");
+      const auto dispatch_started=Clock::now();
+      RCLCPP_INFO(get_logger(),"[KERF ACTION RESULT SEND] cut=%s feature=%s inspection=%llu success=%d code=%u "
+          "payload_bytes=%zu diagnostic_cloud_bytes=%zu diagnostic_laser_profiles=%zu "
+          "recut_candidates={%s}; cloud=/inspect_cut_server/kerf_cloud laser=/inspect_cut_server/laser_profile",
+          goal->cut_id.c_str(),goal->required_segments.size()==1?goal->required_segments.front().c_str():"multiple",
+          static_cast<unsigned long long>(result->evidence.identifications.empty()?0:result->evidence.identifications.front().inspection_id),
+          int(result->success),unsigned(result->result_code),payload.serialized_bytes,
+          payload.diagnostic_cloud_bytes,payload.diagnostic_laser_profiles,candidates.c_str());
       if (handle->is_canceling())
         handle->canceled(result);
       else if (result->success)
         handle->succeed(result);
       else
         handle->abort(result);
+      RCLCPP_INFO(get_logger(),"[KERF ACTION RESULT SENT] cut=%s elapsed_ms=%.1f "
+          "terminal_call_returned=1; BT must log KERF ACTION RESULT RECEIVED",
+          goal->cut_id.c_str(),std::chrono::duration<double,std::milli>(Clock::now()-dispatch_started).count());
     };
     auto canceled = [&] {
       if (handle->is_canceling())
@@ -962,6 +1032,7 @@ private:
       }
       auto profile = *hb_perception::ProfileLibrary::find(goal->estimate.profile_name);
       result->evidence = initializeEvidence(profile, goal->required_segments, ray_config_);
+      result->evidence.use_kerf_support=kerf_support_policy_;
       result->evidence.cut_id=goal->cut_id;
       result->evidence.geometry_version=goal->geometry_version;
       result->evidence.pose_version=goal->pose_version;
@@ -978,8 +1049,23 @@ private:
           profile.cut_features.end());
       Eigen::Isometry3d world_from_cut;
       tf2::fromMsg(goal->estimate.pose, world_from_cut);
-      const auto projection=kerfProjectionGeometry(world_from_cut,goal->local_context,
+      auto projection=kerfProjectionGeometry(world_from_cut,goal->local_context,
           goal->source_plan_id,goal->source_execution_version,goal->attempted_intervals);
+      for(const auto& feature:goal->required_segments) {
+        hb_robot_interfaces::msg::CutAxisTrajectory::ConstSharedPtr saved;
+        {std::lock_guard<std::mutex> lock(seed_mutex_);
+          for(auto it=axis_paths_.rbegin();it!=axis_paths_.rend();++it)
+            if((*it)->plan_id==goal->source_plan_id && (*it)->feature_id==feature &&
+                (*it)->cut_id==goal->cut_id && (*it)->execution_version==goal->source_execution_version &&
+                (*it)->geometry_version==goal->geometry_version && (*it)->pose_version==goal->pose_version) {saved=*it;break;}
+        }
+        if(saved && saved->header.frame_id==frame_) {
+          try {projection.axis_paths.push_back(kerfAxisTrajectory(*saved,move_->getRobotModel(),group_));}
+          catch(const std::exception& e) {RCLCPP_WARN(get_logger(),"[KERF AXIS OVERLAY] unavailable: %s",e.what());}
+        }
+      }
+      RCLCPP_INFO(get_logger(),"[KERF AXIS OVERLAY] plan=%s matched_paths=%zu source=executable_planned_fk; not measured kerf or arc proof",
+          goal->source_plan_id.c_str(),projection.axis_paths.size());
       RCLCPP_INFO(get_logger(),"[KERF PROJECTION SOURCE] plan=%s motion_execution=%llu context=%s evidence_scope=full_feature attempted_intervals=%zu",
           goal->source_plan_id.c_str(),static_cast<unsigned long long>(goal->source_execution_version),
           goal->local_context.context_id.c_str(),goal->attempted_intervals.size());
@@ -1507,8 +1593,31 @@ private:
                     declarePlanningPipeline(*this,group.getPlanningPipelineId());
                     return private_planner_->plan(group,candidate,scene);
                   };
+                  std::vector<LaserSweepSeed> laser_seeds;
+                  if(cached) for(size_t k=0;k<cached->states.size();++k) {
+                    if(cached->features[k]!=stations[index].feature) continue;
+                    if(auto hint=motion::inspectionSeedState(cached->states[k],*states[edge.to],jmg))
+                      laser_seeds.push_back({laser_seeds.empty()?"cut_approach_hint":"cut_retract_hint",*hint});
+                    if(laser_seeds.size()==2) break;
+                  }
+                  if(laser_seeds.size()==2) {
+                    auto mid=laser_seeds.front().state;
+                    laser_seeds.front().state.interpolate(laser_seeds.back().state,.5,mid);mid.update();
+                    laser_seeds.insert(laser_seeds.begin(),{"cut_midpoint_hint",std::move(mid)});
+                  }
+                  const size_t diagnostic_base=laser_next_candidate;
+                  const auto observe=[&,diagnostic_base](const LaserSweepDiagnostic& event) {
+                    auto d=event;d.candidate+=diagnostic_base;
+                    laser_next_candidate=std::max(laser_next_candidate,d.candidate+1);
+                    auto found=std::find_if(laser_diagnostics.begin(),laser_diagnostics.end(),
+                        [&](const auto& old){return old.candidate==d.candidate;});
+                    if(found==laser_diagnostics.end()) laser_diagnostics.push_back(d);else *found=d;
+                    if(laser_diagnostics.size()>80) laser_diagnostics.erase(laser_diagnostics.begin());
+                    laser_markers_pub_->publish(laserSweepMarkers(laser_diagnostics,frame_,now()));
+                  };
                   laser_sweeps.emplace(edge.to,planLaserSweep(*move_,get_logger(),camera_,
-                      LaserLineGeometry(*feature,world_from_cut),*states[edge.to],laser_config_,laser_options,nominal_scene));
+                      LaserLineGeometry(*feature,world_from_cut),*states[edge.to],laser_config_,laser_options,nominal_scene,
+                      laser_seeds,observe,stations[index].feature));
                 } catch(const motion::PlanningInterrupted&) {throw;}
                   catch(const std::exception& error) {laser_failures[edge.to]=error.what();}
               }
@@ -1525,7 +1634,9 @@ private:
               last_route_failure=detail.str();
               RCLCPP_WARN(get_logger(),"[KERF TRANSIT REJECT] %s",last_route_failure.c_str());
               if(reuse_station) {
-                finish(Action::Result::PLANNING_FAILED,"Saved inspection route rejected: "+last_route_failure);
+                if(plan&&travel_ok&&corrected_ok&&nominal_ok&&!laser_ok)
+                  finish(Action::Result::PLANNING_FAILED,"Saved inspection station route is valid; the additional laser sweep failed: "+laser_failures.at(edge.to));
+                else finish(Action::Result::PLANNING_FAILED,"Saved inspection route rejected: "+last_route_failure);
                 return;
               }
               edge.status=motion::TransitStatus::Invalid;
@@ -1592,8 +1703,8 @@ private:
       }
       const auto approval = waitForInspectionApproval(display,
           measurement_strategy_=="laser_line"?
-          "complete frontal RGB-D and laser sweep route, including station round trip and return to inspection_home":
-          "complete frontal RGB-D inspection route, including return to inspection_home", canceled);
+          "complete frontal RGB-D and laser sweep route, including station round trip; stay at station if recut required, otherwise return home":
+          "complete frontal RGB-D inspection route; stay at station if recut required, otherwise return home", canceled);
       if (approval != ApprovalOutcome::Approved) {
         finish(Action::Result::CANCELLED, approval == ApprovalOutcome::Rejected
             ? "Operator rejected kerf inspection route" : "Inspection approval invalidated or canceled");
@@ -1604,6 +1715,54 @@ private:
       exception_code = Action::Result::MOTION_FAILED;
       const auto samples = std::max<uint32_t>(goal->samples_per_viewpoint, min_capture_frames_);
       std::set<std::size_t> captured_stations;
+      bool support_collected=false,held_for_recut=false;
+      moveit::core::RobotStatePtr final_endpoint=home;
+      const auto collect_support=[&] {
+        exception_code=Action::Result::ACQUISITION_FAILED;
+      result->evidence.use_kerf_support=kerf_support_policy_;
+      if(kerf_support_policy_) {
+        inspection_phase_.store("kerf_support_result");
+        const auto until=std::chrono::steady_clock::now()+std::chrono::duration<double>(support_wait_s_);
+        bool complete=false;
+        std::string previous_predicates;
+        while(rclcpp::ok() && !canceled()) {
+          result->evidence.identifications.clear();complete=true;
+          std::string predicates;
+          {
+            updateSupport(inference_->refresh());
+            for(const auto& feature:goal->required_segments) {
+              const auto it=support_results_.find({inspection_id,feature});
+              if(it==support_results_.end()) {complete=false;predicates+=feature+":missing_result ";continue;}
+              const auto& id=it->second;
+              hb_robot_interfaces::msg::KerfObservation expected;
+              expected.inspection_id=inspection_id;expected.cut_id=goal->cut_id;expected.feature_name=feature;
+              expected.source_plan_id=goal->source_plan_id;expected.source_execution_version=goal->source_execution_version;
+              expected.geometry_version=goal->geometry_version;expected.pose_version=goal->pose_version;
+              expected.local_context=goal->local_context;
+              const auto mismatch=kerfSupportMismatch(id,expected);
+              if(mismatch!="none") {complete=false;predicates+=feature+":"+mismatch+" ";continue;}
+              result->evidence.identifications.push_back(id);
+              complete=complete && id.process_complete && (measurement_strategy_!="laser_line" || id.laser_complete);
+              if(!id.process_complete) predicates+=feature+":process_history_incomplete ";
+              if(measurement_strategy_=="laser_line"&&!id.laser_complete) predicates+=feature+":laser_profile_incomplete ";
+            }
+          }
+          if(predicates!=previous_predicates) {
+            RCLCPP_INFO(get_logger(),"[KERF PROCESS HISTORY WAIT] inspection=%llu predicate=%s retained_features=%zu/%zu",
+                static_cast<unsigned long long>(inspection_id),predicates.empty()?"none":predicates.c_str(),
+                result->evidence.identifications.size(),goal->required_segments.size());
+            previous_predicates=predicates;
+          }
+          if(complete || std::chrono::steady_clock::now()>=until) break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+
+        RCLCPP_INFO(get_logger(),"[KERF LOCAL RESULT] inspection=%llu features=%zu/%zu complete=%d policy=P_G_min through_thickness=NOT_ASSESSED",
+            static_cast<unsigned long long>(inspection_id),result->evidence.identifications.size(),goal->required_segments.size(),int(complete));
+      }
+        support_collected=true;
+      };
+
       for (const auto edge_id : route.edges) {
         const auto &edge = graph.edge(edge_id);
         if (edge.to == sink)
@@ -1618,6 +1777,26 @@ private:
         if (!current || current->distance(*states[edge.from], jmg) > 0.05) {
           finish(Action::Result::MOTION_FAILED, "Robot moved since route planning");
           return;
+        }
+        // Infer while still at the saved feature station. A recut result selects
+        // the stationary endpoint only; the BT still plans and approves the recut.
+        if(station_ids[edge.to]==no_capture && states[edge.to]->distance(*home,jmg)<0.005 &&
+            captured_stations.size()==stations.size()) {
+          collect_support();
+          if(canceled()) {finish(Action::Result::CANCELLED,"Interrupted finalizing station evidence");return;}
+          current=move_->getCurrentState(2.0);
+          if(!current || current->distance(*states[edge.from],jmg)>0.05) {
+            finish(Action::Result::MOTION_FAILED,"Robot moved while finalizing station evidence");return;
+          }
+          if(return_station_for_recut_ && stations.size()==1 && goal->required_segments.size()==1 &&
+              kerfStationRecutRequired(result->evidence)) {
+            held_for_recut=true;final_endpoint=states[edge.from];
+            RCLCPP_INFO(get_logger(),"[KERF RETURN] destination=saved_inspection_station feature=%s "
+                "reason=recut_candidates policy=red_or_unknown recut_candidates={%s} "
+                "recut_approval=required home_leg=skipped; BT recut planning not yet confirmed",
+                goal->required_segments.front().c_str(),kerfRecutSummary(result->evidence).c_str());
+            break;
+          }
         }
         {
           planning_scene_monitor::LockedPlanningSceneRO locked(scene_monitor_);
@@ -1869,7 +2048,23 @@ private:
           record.rgb = *ob->rgb;
           record.depth = *ob->depth_to_rgb;
           record.camera_info = *ob->rgb_camera_info;
-          publishInspectionData(observation_pub_, record);
+          if(inference_) {
+            inspection_phase_.store("local_inference");
+            exception_code=Action::Result::ACQUISITION_FAILED;
+            const auto began=std::chrono::steady_clock::now();
+            const auto id=inference_->observe(record);
+            if(canceled()) break; // Supervision remains independent during CPU work.
+            updateSupport({id});
+            auto& ids=result->evidence.identifications;
+            auto previous=std::find_if(ids.begin(),ids.end(),[&](const auto& item){return item.feature_id==id.feature_id;});
+            if(previous==ids.end()) ids.push_back(id);else *previous=id;
+            diagnostics_->supportSnapshot(result->evidence);
+            RCLCPP_INFO(get_logger(),"[KERF INFERENCE COMPLETE] feature=%s sample=%u/%u stamp=%d.%09u elapsed_ms=%.1f frames=%u result=%s transport=in_process",
+                record.feature_name.c_str(),sample+1,static_cast<unsigned>(samples),record.header.stamp.sec,record.header.stamp.nanosec,
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count(),id.frames,id.identification.c_str());
+          }
+          // Optional diagnostic output cannot acknowledge, reject or stall inference.
+          publishInspectionData(observation_pub_,record);
           auto feedback = std::make_shared<Action::Feedback>();
           feedback->current_viewpoint = result->viewpoints_captured;
           feedback->total_viewpoints = stations.size();
@@ -1925,23 +2120,23 @@ private:
         if(sweep!=laser_sweeps.end()) {
           exception_code=Action::Result::MOTION_FAILED;
           result->laser_profiles.push_back(executeLaserSweep(sweep->second,*goal,
-              stations[index].feature,result->evidence,canceled));
+              stations[index].feature,result->evidence,canceled,inspection_id));
         }
       }
       if (canceled()) {
         finish(Action::Result::CANCELLED, "Canceled");
         return;
       }
-      inspection_phase_.store("home_confirmation");
+      inspection_phase_.store(held_for_recut?"station_confirmation":"home_confirmation");
       if (!stability_->waitForStable(
               std::chrono::milliseconds(static_cast<int64_t>(stability_timeout_ * 1000.0)), canceled)) {
         finish(canceled() ? Action::Result::CANCELLED : Action::Result::STABILITY_TIMEOUT,
-               "Platform not stable after return home");
+               "Platform not stable at inspection endpoint");
         return;
       }
       auto final_state = move_->getCurrentState(2.0);
-      if (!final_state || final_state->distance(*home, jmg) > 0.05) {
-        finish(Action::Result::MOTION_FAILED, "Return to inspection_home not confirmed");
+      if (!final_state || final_state->distance(*final_endpoint, jmg) > 0.05) {
+        finish(Action::Result::MOTION_FAILED, held_for_recut?"Saved inspection station not confirmed":"Return to inspection_home not confirmed");
         return;
       }
       if (result->viewpoints_captured != result->viewpoints_requested) {
@@ -1953,7 +2148,10 @@ private:
                "No measured points in kerf band; missing depth is not free space");
         return;
       }
+      if(!support_collected) collect_support();
+      if(canceled()) {finish(Action::Result::CANCELLED,"Interrupted while finalizing local evidence");return;}
       finish(Action::Result::SUCCESS,
+             held_for_recut?"Inspection complete at saved feature station; recut required, separate recut approval remains mandatory":
              measurement_strategy_=="laser_line"?
              "Post-cut RGB-D and laser acquisition complete; laser gaps do not verify cut-through":infer_evidence_?
              "Post-cut acquisition complete; geometric bins computed, final verdict belongs to BT evidence evaluation":
@@ -1981,6 +2179,7 @@ private:
   std::unique_ptr<LaserLineReceiver> laser_receiver_;
   rclcpp::Publisher<hb_robot_interfaces::msg::KerfLaserSample>::SharedPtr laser_sample_pub_;
   rclcpp::Publisher<hb_robot_interfaces::msg::KerfLaserProfile>::SharedPtr laser_profile_pub_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr laser_markers_pub_;
   std::size_t min_capture_frames_, min_feature_points_, depth_pixel_stride_;
   std::mutex state_mutex_;
   std::mutex motion_command_mutex_;
@@ -1992,6 +2191,14 @@ private:
 
 
   rclcpp::Publisher<hb_robot_interfaces::msg::KerfDepthProfile>::SharedPtr depth_profile_pub_;
+  bool kerf_support_policy_=true;
+  double support_wait_s_=30.;
+  bool return_station_for_recut_=true;
+  std::unique_ptr<KerfInProcess> inference_;
+  std::unique_ptr<InspectionOutputQueue> diagnostic_output_;
+  std::unique_ptr<IsolatedCallbackNode> process_receiver_;
+  std::map<std::pair<uint64_t,std::string>,hb_robot_interfaces::msg::KerfIdentification> support_results_;
+  rclcpp::Subscription<hb_robot_interfaces::msg::KerfProcessHistory>::SharedPtr process_sub_;
   std::unique_ptr<KerfDiagnostics> diagnostics_;
   rclcpp::Publisher<hb_robot_interfaces::msg::KerfRaySample>::SharedPtr rays_pub_;
   rclcpp::Service<hb_robot_interfaces::srv::EvaluateKerf>::SharedPtr evaluate_service_;
@@ -2008,6 +2215,8 @@ private:
   double transit_budget_ = 15.0;
   std::vector<std::string> direction_seed_names_;
   std::mutex seed_mutex_;
+  std::deque<hb_robot_interfaces::msg::CutAxisTrajectory::ConstSharedPtr> axis_paths_;
+  rclcpp::Subscription<hb_robot_interfaces::msg::CutAxisTrajectory>::SharedPtr axis_trajectory_sub_;
   hb_robot_interfaces::msg::CutInspectionSeeds::ConstSharedPtr cut_seeds_;
   rclcpp::Subscription<hb_robot_interfaces::msg::CutInspectionSeeds>::SharedPtr cut_seeds_sub_;
   motion::ExplorationRequest view_request_;

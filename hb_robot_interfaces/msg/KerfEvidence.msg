@@ -11,3 +11,6 @@ KerfSegmentEvidence[] segments
 float64 observed_fraction
 float64 open_fraction
 float64 unknown_fraction
+# Opt-in operational kerf policy; separate from geometric separation verification.
+bool use_kerf_support
+KerfIdentification[] identifications

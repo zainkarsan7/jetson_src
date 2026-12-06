@@ -1,6 +1,7 @@
 #pragma once
 #include "hb_robot_skills/kerf_depth_profile.hpp"
 #include "hb_robot_skills/kerf_projection.hpp"
+#include "hb_robot_skills/inspection_output_queue.hpp"
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
@@ -89,6 +90,16 @@ inline sensor_msgs::msg::PointCloud2 kerfDiagnosticCloud(const std::vector<KerfR
 inline std::string kerfBinTable(const hb_robot::recovery::Evidence& evidence,
     const hb_robot::recovery::Evidence* previous=nullptr) {
   std::ostringstream out;out<<std::setprecision(9);
+  if(evidence.use_kerf_support) {
+    out<<"SUPPORT_BIN\tfeature\ts0\ts1\tverdict\tP\tG\tS\tP_coverage\tG_coverage\ttrace_located\ttrace_offset_m\treason\n";
+    for(const auto& id:evidence.identifications) for(const auto& b:id.bins)
+      out<<"SUPPORT_BIN\t"<<id.feature_id<<'\t'<<b.s0<<'\t'<<b.s1<<'\t'
+         <<(b.verdict==b.KERF?"KERF":b.verdict==b.NO_SUPPORT?"NO_SUPPORT":"UNKNOWN")<<'\t'
+         <<b.process_support<<'\t'<<b.gap_support<<'\t'<<b.combined_support<<'\t'
+         <<b.process_coverage<<'\t'<<b.gap_coverage<<'\t'<<b.trace_located<<'\t'
+         <<b.trace_offset_m<<'\t'<<b.reason<<'\n';
+    return out.str();
+  }
   out<<"BIN\tindex\tfeature\ts0\ts1\tclass\tobserved\topen\tresidual\trule_confidence\tthrough_thickness\tupdate\n";
   for(size_t i=0;i<evidence.segments.size();++i) {
     const auto& b=evidence.segments[i];
@@ -119,9 +130,9 @@ inline std::string kerfRayTable(const std::vector<KerfRayTrace>& rays) {
 class KerfDiagnostics {
  public:
   KerfDiagnostics(rclcpp::Node& node,std::string frame,const KerfRayConfig& config)
-      :node_(node),frame_(std::move(frame)),config_(config) {
+      :node_(node),frame_(std::move(frame)),config_(config),publish_queue_(node.get_logger()) {
     enabled_=node_.declare_parameter<bool>("kerf_diagnostics",true);
-    verbosity_=node_.declare_parameter<int>("kerf_diagnostics_verbosity",2);
+    verbosity_=node_.declare_parameter<int>("kerf_diagnostics_verbosity",1);
     const int cap=node_.declare_parameter<int>("kerf_diagnostics_cloud_points",6000);
     if(verbosity_<0 || verbosity_>3 || cap<100 || cap>50000)
       throw std::invalid_argument("Kerf diagnostics: verbosity must be 0..3, cloud_points 100..50000");
@@ -134,10 +145,11 @@ class KerfDiagnostics {
     bins_=node_.create_publisher<sensor_msgs::msg::PointCloud2>("~/diagnostics/bin_cloud",qos);
     categories_=node_.create_publisher<sensor_msgs::msg::PointCloud2>("~/diagnostics/class_cloud",qos);
     rays_=node_.create_publisher<sensor_msgs::msg::PointCloud2>("~/diagnostics/ray_cloud",qos);
-    markers_=node_.create_publisher<visualization_msgs::msg::MarkerArray>("~/diagnostics/bins",qos);
+    const bool operational=node_.has_parameter("kerf_support_policy") && node_.get_parameter("kerf_support_policy").as_bool();
+    markers_=node_.create_publisher<visualization_msgs::msg::MarkerArray>(operational?"~/diagnostics/geometric_bins":"~/diagnostics/bins",qos);
     report_=node_.create_publisher<std_msgs::msg::String>("~/diagnostics/report",qos);
     evidence_=node_.create_publisher<hb_robot::recovery::Evidence>("~/diagnostics/evidence",qos);
-    pixels_=node_.create_publisher<sensor_msgs::msg::CompressedImage>("~/diagnostics/pixel_overlay/compressed",qos);
+    pixels_=node_.create_publisher<sensor_msgs::msg::CompressedImage>(operational?"~/diagnostics/geometric_pixel_overlay/compressed":"~/diagnostics/pixel_overlay/compressed",qos);
     rgb_=node_.create_publisher<sensor_msgs::msg::CompressedImage>("~/diagnostics/rgb/compressed",qos);
   }
   bool enabled() const {return enabled_;}
@@ -158,14 +170,14 @@ class KerfDiagnostics {
       } catch(const std::exception& e) {output_.close();warn(e);}
       std_msgs::msg::Header h;h.frame_id=frame_;h.stamp=node_.now();
       auto empty=kerfDiagnosticCloud({},Eigen::Isometry3d::Identity(),h,config_.depth_uncertainty,false,false);
-      bins_->publish(empty);categories_->publish(empty);rays_->publish(empty);
-      visualization_msgs::msg::MarkerArray clear;clear.markers.emplace_back().action=3;markers_->publish(clear);
+      publish(bins_,empty);publish(categories_,empty);publish(rays_,empty);
+      visualization_msgs::msg::MarkerArray clear;clear.markers.emplace_back().action=3;publish(markers_,clear);
       hb_robot::recovery::Evidence blank;blank.header=h;blank.cut_id=cut;blank.execution_version=epoch;
-      blank.local_context_id=context;evidence_->publish(blank);
+      blank.local_context_id=context;publish(evidence_,blank);
       sensor_msgs::msg::CompressedImage image;image.header=h;image.format="bgr8; jpeg compressed bgr8";
       cv::Mat waiting=cv::Mat::zeros(80,640,CV_8UC3);
       cv::putText(waiting,"Awaiting kerf capture",cv::Point(12,40),cv::FONT_HERSHEY_SIMPLEX,.6,cv::Scalar(180,180,180),1);
-      if(cv::imencode(".jpg",waiting,image.data)) {pixels_->publish(image);rgb_->publish(image);}
+      if(cv::imencode(".jpg",waiting,image.data)) {publish(pixels_,image);publish(rgb_,image);}
       write("BEGIN "+identity_+"\n");
     } catch(const std::exception& e) {warn(e);}
   }
@@ -176,15 +188,15 @@ class KerfDiagnostics {
     if(!enabled_) return;
     try {
       std_msgs::msg::Header h;h.frame_id=frame_;h.stamp=ob.stamp;
-      bins_->publish(kerfDiagnosticCloud(data.dense,world_from_cut,h,config_.depth_uncertainty,true,true));
-      categories_->publish(kerfDiagnosticCloud(data.dense,world_from_cut,h,config_.depth_uncertainty,false,true));
+      publish(bins_,kerfDiagnosticCloud(data.dense,world_from_cut,h,config_.depth_uncertainty,true,true));
+      publish(categories_,kerfDiagnosticCloud(data.dense,world_from_cut,h,config_.depth_uncertainty,false,true));
       auto visible_rays=data.rays;
       for(const auto& r:data.rays) if(r.bin>=0 && static_cast<size_t>(r.bin)<evidence.segments.size() &&
           evidence.segments[r.bin].residual_fraction>0 && before.segments[r.bin].residual_fraction==0)
         material_rays_[r.bin].push_back(r);
       for(const auto& item:material_rays_) if(before.segments[item.first].residual_fraction>0)
         for(auto r:item.second) {r.retained=true;visible_rays.push_back(r);}
-      rays_->publish(kerfDiagnosticCloud(visible_rays,world_from_cut,h,config_.depth_uncertainty,false,false));
+      publish(rays_,kerfDiagnosticCloud(visible_rays,world_from_cut,h,config_.depth_uncertainty,false,false));
       visualization_msgs::msg::MarkerArray markers;markers.markers.emplace_back().action=3;
       for(size_t i=0;i<evidence.segments.size();++i) {
         const auto& bin=evidence.segments[i];
@@ -206,7 +218,7 @@ class KerfDiagnostics {
           m.pose.position=m.points.front();m.points.clear();m.text=std::to_string(i);markers.markers.push_back(m);
         }
       }
-      markers_->publish(markers);evidence_->publish(evidence);
+      publish(markers_,markers);publish(evidence_,evidence);
       std::array<size_t,14> reasons{};for(const auto& r:data.rays) ++reasons[static_cast<size_t>(r.reason)];
       std::map<std::pair<int,int>,std::vector<std::pair<int,int>>> pixels;
       for(const auto& r:data.rays) if(r.direction_valid) pixels[{r.u,r.v}].push_back({r.bin,r.sample});
@@ -243,7 +255,8 @@ class KerfDiagnostics {
       const auto lines=kerfProjectedLines(model,ob,world_from_cut,geometry,config_.half_kerf_width);
       meta<<kerfProjectionTable(lines,geometry);
       write(meta.str()+aliases.str()+bins+rays);
-      if(verbosity_>=1) RCLCPP_INFO(node_.get_logger(),"[KERF EVIDENCE FRAME] %s",meta.str().c_str());
+      if(verbosity_>=1) RCLCPP_INFO(node_.get_logger(),"[KERF EVIDENCE FRAME] station=%zu sample=%zu bins=%zu detail=diagnostic_report_and_tsv",station,sample,evidence.segments.size());
+      if(verbosity_>=2) RCLCPP_INFO(node_.get_logger(),"[KERF PROJECTION DETAIL] %s",meta.str().c_str());
       if(verbosity_>=2) RCLCPP_INFO(node_.get_logger(),"[KERF BINS] %s station=%zu sample=%zu\n%s",
           identity_.c_str(),station,sample,bins.c_str());
       if(verbosity_>=3) RCLCPP_INFO(node_.get_logger(),"[KERF RAYS] %s station=%zu sample=%zu\n%s",
@@ -254,7 +267,7 @@ class KerfDiagnostics {
       cv::Mat overlay;const double scale=std::min(1.0,640.0/rgb->image.cols);
       cv::resize(rgb->image,overlay,cv::Size(),scale,scale,cv::INTER_AREA);
       sensor_msgs::msg::CompressedImage clean;clean.header=ob.rgb->header;clean.format="bgr8; jpeg compressed bgr8";
-      if(cv::imencode(".jpg",overlay,clean.data,{cv::IMWRITE_JPEG_QUALITY,90})) rgb_->publish(clean);
+      if(cv::imencode(".jpg",overlay,clean.data,{cv::IMWRITE_JPEG_QUALITY,90})) publish(rgb_,clean);
       drawKerfProjectedLines(overlay,scale,lines,geometry);
       for(const auto& r:data.rays) {
         if(!r.direction_valid) continue;
@@ -266,32 +279,43 @@ class KerfDiagnostics {
       }
       sensor_msgs::msg::CompressedImage image;image.header=ob.rgb->header;
       image.format="bgr8; jpeg compressed bgr8";
-      if(cv::imencode(".jpg",overlay,image.data,{cv::IMWRITE_JPEG_QUALITY,80})) pixels_->publish(image);
+      if(cv::imencode(".jpg",overlay,image.data,{cv::IMWRITE_JPEG_QUALITY,80})) publish(pixels_,image);
     } catch(const std::exception& e) {warn(e);}
+  }
+  void supportSnapshot(const hb_robot::recovery::Evidence& evidence) noexcept {
+    if(!enabled_) return;
+    try {publish(evidence_,evidence);} catch(const std::exception& e) {warn(e);}
   }
   void finish(const hb_robot::recovery::Evidence& evidence,const std::string& message) noexcept {
     if(!enabled_) return;
     try {
-      evidence_->publish(evidence);
+      publish(evidence_,evidence);
       const auto text="FINAL "+identity_+" registration_valid="+std::to_string(evidence.registration_valid)+
           " message="+message+"\n"+kerfBinTable(evidence);
-      write(text);if(verbosity_>=1) RCLCPP_INFO(node_.get_logger(),"[KERF EVIDENCE FINAL] %s",text.c_str());
+      write(text);if(verbosity_>=1) RCLCPP_INFO(node_.get_logger(),"[KERF EVIDENCE FINAL] %s registration_valid=%d bins=%zu result=%s",identity_.c_str(),int(evidence.registration_valid),evidence.segments.size(),message.c_str());
+      if(verbosity_>=2) RCLCPP_INFO(node_.get_logger(),"[KERF BINS FINAL] %s",text.c_str());
       output_.close();
     } catch(const std::exception& e) {warn(e);}
   }
  private:
+  template<class Publisher,class Message>
+  void publish(const Publisher& pub,const Message& message) {
+    auto copy=std::make_shared<Message>(message);
+    publish_queue_.post(pub->get_topic_name(),[pub,copy]{pub->publish(*copy);});
+  }
   void write(const std::string& text) {
-    std_msgs::msg::String m;m.data=text;report_->publish(m);
+    std_msgs::msg::String m;m.data=text;publish(report_,m);
     if(output_.is_open()) {output_<<text;output_.flush();if(!output_) throw std::runtime_error("Diagnostic file write failed");}
   }
   void warn(const std::exception& e) {RCLCPP_WARN(node_.get_logger(),"[KERF DIAGNOSTICS ERROR] %s",e.what());}
   rclcpp::Node& node_;std::string frame_,identity_,directory_;KerfRayConfig config_;
-  bool enabled_=true;int verbosity_=2;size_t limit_=6000;std::ofstream output_;
+  bool enabled_=true;int verbosity_=1;size_t limit_=6000;std::ofstream output_;
   std::map<int,std::vector<KerfRayTrace>> material_rays_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr bins_,categories_,rays_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr markers_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr report_;
   rclcpp::Publisher<hb_robot::recovery::Evidence>::SharedPtr evidence_;
   rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr pixels_,rgb_;
+  InspectionOutputQueue publish_queue_;
 };
 } // namespace hb_robot_skills

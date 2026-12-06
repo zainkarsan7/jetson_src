@@ -1,5 +1,6 @@
 #pragma once
 #include "hb_robot_skills/laser_line_evidence.hpp"
+#include "hb_robot_skills/laser_planning_diagnostics.hpp"
 #include "hb_robot_skills/isolated_callback_node.hpp"
 #include "hb_robot_skills/motion/transit_planner.hpp"
 #include "hb_robot_skills/motion/planning_budget.hpp"
@@ -9,13 +10,18 @@
 #include <deque>
 #include <mutex>
 #include <set>
+#include <map>
+#include <moveit/kinematics_base/kinematics_base.h>
 
 namespace hb_robot_skills {
 using LaserPlan=moveit::planning_interface::MoveGroupInterface::Plan;
 struct LaserSweepPlan {
   LaserLineGeometry geometry;
   std::vector<LaserPlan> legs; // station->start, measured LIN, end->same station
+  double cross_track_offset=0.;
+  double standoff=0.;
 };
+struct LaserSweepSeed {std::string name;moveit::core::RobotState state;};
 
 inline double laserJointDelta(const moveit::core::RobotState& a,const moveit::core::RobotState& b,
     const moveit::core::JointModelGroup* group) {
@@ -33,82 +39,256 @@ inline const moveit::core::LinkModel* rigidAssembly(const moveit::core::LinkMode
   return link;
 }
 
+// KDL may return the same physical solution one turn away from its seed.
+// Select only equivalent angles inside the actual URDF bounds; all subsequent
+// unwrapped travel, collision and continuity checks remain unchanged.
+inline void laserNearestEquivalent(moveit::core::RobotState& state,
+    const moveit::core::RobotState& seed,const moveit::core::JointModelGroup* group) {
+  for(const auto* joint:group->getActiveJointModels()) {
+    if(joint->getType()!=moveit::core::JointModel::REVOLUTE || joint->getVariableCount()!=1) continue;
+    const auto& name=joint->getVariableNames().front();const auto& bounds=joint->getVariableBounds().front();
+    const double q=state.getVariablePosition(name),near=seed.getVariablePosition(name);
+    double best=q;
+    const int centre=static_cast<int>(std::round((near-q)/(2*M_PI)));
+    for(int k=centre-1;k<=centre+1;++k) {
+      const double candidate=q+2*M_PI*k;
+      if(bounds.position_bounded_&&(candidate<bounds.min_position_||candidate>bounds.max_position_)) continue;
+      if(std::abs(candidate-near)<std::abs(best-near)) best=candidate;
+    }
+    state.setVariablePosition(name,best);
+  }
+  state.update();
+}
+
+struct LaserSweepGeometryChoice { double standoff,tilt; };
+inline std::vector<LaserSweepGeometryChoice> laserGeometryChoices(const LaserLineConfig& config) {
+  std::vector<LaserSweepGeometryChoice> out{{config.standoff,0.}};
+  // Preserve the normal, nominal 220 mm attempt first. Incidence uses the
+  // existing measurement tolerance with a margin, never a free roll angle.
+  for(double delta:{0.,-.5*config.standoff_search_radius,-config.standoff_search_radius,
+                         .5*config.standoff_search_radius,config.standoff_search_radius}) {
+    const double standoff=config.standoff+delta;
+    if(standoff<.15||standoff>.25) continue;
+    for(double tilt:{0.,-.99*config.axis_angle,.99*config.axis_angle}) {
+      if(std::none_of(out.begin(),out.end(),[&](const auto& c){return std::abs(c.standoff-standoff)<1e-9&&std::abs(c.tilt-tilt)<1e-9;}))
+        out.push_back({standoff,tilt});
+    }
+  }
+  return out;
+}
+
 inline LaserSweepPlan planLaserSweep(moveit::planning_interface::MoveGroupInterface& move,
     const rclcpp::Logger& logger,const std::string& ik_link,const LaserLineGeometry& geometry,
     const moveit::core::RobotState& station,const LaserLineConfig& config,
-    const motion::TransitPlannerOptions& transit,const planning_scene::PlanningSceneConstPtr& nominal) {
+    const motion::TransitPlannerOptions& transit,const planning_scene::PlanningSceneConstPtr& nominal,
+    const std::vector<LaserSweepSeed>& extra_seeds={},const LaserSweepObserver& observer={},
+    const std::string& feature="") {
   const auto* group=station.getJointModelGroup(move.getName());
   const auto* sensor=station.getRobotModel()->getLinkModel(config.sensor_frame);
   const auto* ik=station.getRobotModel()->getLinkModel(ik_link);
-  if(!group||!sensor||!ik||rigidAssembly(sensor)!=rigidAssembly(ik))
+  config.validate();
+  if(!group||!sensor||!ik||!transit.scene||rigidAssembly(sensor)!=rigidAssembly(ik))
     throw std::runtime_error("laser_line requires a calibrated URDF sensor link rigidly attached to the camera IK assembly");
+  if(!group->getSolverInstance()) throw std::runtime_error("laser_line IK solver absent for group="+move.getName());
   const Eigen::Isometry3d link_from_sensor=station.getGlobalLinkTransform(ik_link).inverse()*
       station.getGlobalLinkTransform(config.sensor_frame);
-  const auto valid=[&](const moveit::core::RobotState& q) {
-    return q.satisfiesBounds(group)&&!transit.scene->isStateColliding(q,move.getName())&&
-        (!nominal||!nominal->isStateColliding(q,move.getName()));
+  RCLCPP_INFO(logger,"[KERF LASER AXES] frame=%s forward=+X line=+Z roll_about_X=fixed_per_sweep alternatives_deg=[0,180]; line perpendicular to kerf",
+      config.sensor_frame.c_str());
+  const auto stateFailure=[&](const moveit::core::RobotState& q) -> std::string {
+    if(!q.satisfiesBounds(group)) return "joint_bounds";
+    const auto collision=[&](const planning_scene::PlanningSceneConstPtr& scene,const char* label) {
+      if(!scene||!scene->isStateColliding(q,move.getName())) return std::string{};
+      collision_detection::CollisionRequest request;collision_detection::CollisionResult result;
+      request.group_name=move.getName();request.contacts=true;request.max_contacts=3;request.max_contacts_per_pair=1;
+      scene->checkCollision(request,result,q);
+      std::ostringstream text;text<<label;
+      for(const auto& pair:result.contacts) text<<' '<<pair.first.first<<'/'<<pair.first.second;
+      return text.str();
+    };
+    auto why=collision(transit.scene,"corrected_scene_collision");
+    return why.empty()?collision(nominal,"nominal_scene_collision"):why;
   };
+  std::string validation_failure;
   const auto validatePlan=[&](const LaserPlan& plan) {
-    if(!transit.scene->isPathValid(plan.start_state_,plan.trajectory_,move.getName())||
-       (nominal&&!nominal->isPathValid(plan.start_state_,plan.trajectory_,move.getName()))) return false;
+    validation_failure.clear();
+    if(!transit.scene->isPathValid(plan.start_state_,plan.trajectory_,move.getName())) {
+      validation_failure="corrected_scene_path";return false;
+    }
+    if(nominal&&!nominal->isPathValid(plan.start_state_,plan.trajectory_,move.getName())) {
+      validation_failure="nominal_scene_path";return false;
+    }
     robot_trajectory::RobotTrajectory trajectory(move.getRobotModel(),move.getName());
     trajectory.setRobotTrajectoryMsg(station,plan.start_state_,plan.trajectory_);
-    if(trajectory.empty()) return false;
+    if(trajectory.empty()) {validation_failure="empty_trajectory";return false;}
     for(size_t i=0;i<trajectory.getWayPointCount();++i) {
       const auto& q=trajectory.getWayPoint(i);
-      if(laserJointDelta(q,station,group)>config.station_delta||!valid(q)) return false;
+      if(laserJointDelta(q,station,group)>config.station_delta) {
+        validation_failure="station_joint_delta waypoint="+std::to_string(i);return false;
+      }
+      const auto why=stateFailure(q);
+      if(!why.empty()) {validation_failure=why+" waypoint="+std::to_string(i);return false;}
       if(i) {
         const auto& prev=trajectory.getWayPoint(i-1);
         const auto steps=std::max<size_t>(1,std::ceil(laserJointDelta(prev,q,group)/.01));
         for(size_t j=1;j<steps;++j) {
           auto between=prev;prev.interpolate(q,double(j)/steps,between);between.update();
-          if(!valid(between)) return false;
+          const auto why=stateFailure(between);
+          if(!why.empty()) {validation_failure=why+" interpolation_after="+std::to_string(i-1);return false;}
         }
       }
     }
     return true;
   };
-  std::string failure="no continuous IK branch";
-  for(bool flip:{false,true}) {
+  std::vector<LaserSweepSeed> seeds{{"saved_station",station}};
+  for(const auto& seed:extra_seeds) {
+    if(seeds.size()>=4) break;
+    if(seed.state.getRobotModel()!=station.getRobotModel()||!seed.state.satisfiesBounds(group)) continue;
+    if(std::none_of(seeds.begin(),seeds.end(),[&](const auto& old){return laserJointDelta(old.state,seed.state,group)<1e-5;}))
+      seeds.push_back(seed);
+  }
+  const auto offsets=laserSweepOffsets(config.in_plane_offset);
+  for(const auto& seed:seeds) {
+    std::ostringstream text;
+    for(const auto& name:group->getVariableNames()) text<<name<<'='<<seed.state.getVariablePosition(name)<<' ';
+    RCLCPP_INFO(logger,"[KERF LASER SEED] feature=%s name=%s joints_rad={%s}",feature.c_str(),seed.name.c_str(),text.str().c_str());
+  }
+  const auto steps=std::max<size_t>(1,std::ceil(geometry.length/config.step));
+  if(steps>2000) throw std::runtime_error("Laser sweep exceeds waypoint budget");
+  const auto choices=laserGeometryChoices(config);
+  RCLCPP_INFO(logger,"[KERF LASER SEARCH] feature=%s standoff_mm=%.1f in_plane_radius_mm=%.1f seeds=%zu candidates_max=%zu ik_timeout_ms=%.1f step_mm=%.1f station_delta_rad=%.3f joint_step_rad=%.3f; full feature retained, no free roll",
+      feature.c_str(),config.standoff*1000,config.in_plane_offset*1000,seeds.size(),choices.size()*2*seeds.size()*offsets.size(),
+      config.ik_timeout*1000,config.step*1000,config.station_delta,config.joint_step);
+  RCLCPP_INFO(logger,"[KERF LASER SEARCH BOUNDS] geometry_choices=%zu standoff_search_radius_mm=%.1f incidence_limit_deg=%.3f station_joint_limit_unchanged=%.3f",
+      choices.size(),config.standoff_search_radius*1000,config.axis_angle*180/M_PI,config.station_delta);
+  std::vector<std::string> failures;size_t candidate=0,furthest=0;
+  std::map<std::string,size_t> failure_counts;
+  const auto solver=group->getSolverInstance();
+  RCLCPP_INFO(logger,"[KERF LASER IK CONFIG] group=%s target_link=%s solver_base=%s solver_tip=%s per_call_budget_ms=%.1f; IK search failure is not proof of unreachability",
+      move.getName().c_str(),ik_link.c_str(),solver->getBaseFrame().c_str(),solver->getTipFrame().c_str(),config.ik_timeout*1000);
+  for(const auto& choice:choices) for(double offset:offsets) for(bool flip:{false,true}) for(const auto& seed:seeds) {
+    // A single parallel offset and fixed roll branch for the entire measured leg.
+    const auto begun=std::chrono::steady_clock::now();
+    LaserSweepDiagnostic d;d.candidate=candidate++;d.feature=feature;d.seed=seed.name;
+    d.flip=flip;d.offset=offset;d.steps=steps;d.standoff=choice.standoff;d.incidence_tilt=choice.tilt;
+    const auto wantedPose=[&](double s){return geometry.pose(s,choice.standoff,flip,offset,choice.tilt);};
+    for(double s:{0.,.5,1.}) d.targets.push_back(wantedPose(s));
+    d.target=d.targets.front();
+    const auto emit=[&](bool rejected) {
+      d.elapsed_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begun).count();
+      const auto text=laserSweepDiagnosticText(d);
+      if(rejected) {
+        ++failure_counts[d.predicate];furthest=std::max(furthest,d.waypoint);
+        RCLCPP_WARN(logger,"[KERF LASER REJECT] %s",text.c_str());
+        std::ostringstream compact;compact<<'#'<<d.candidate<<" roll="<<(d.flip?180:0)<<" offset_mm="<<d.offset*1000
+            <<" seed="<<d.seed<<' '<<d.stage<<'/'<<d.predicate<<" waypoint="<<d.waypoint<<'/'<<d.steps;
+        failures.push_back(compact.str());
+      }
+      else RCLCPP_INFO(logger,"[KERF LASER CANDIDATE] %s",text.c_str());
+      if(observer) observer(d);
+    };
+    emit(false);
+    try {
     motion::PlanningBudgetScope::check("laser sweep sampling");
+    const auto inspect=[&](const moveit::core::RobotState& q,const moveit::core::RobotState& previous,
+        const Eigen::Isometry3d& wanted) {
+      d.target=wanted;d.actual=q.getGlobalLinkTransform(config.sensor_frame);d.has_actual=true;
+      d.position_error=(d.actual.translation()-wanted.translation()).norm();
+      d.normal_error=std::abs((d.actual.translation()-wanted.translation()).dot(geometry.outward));
+      d.angle_error=Eigen::AngleAxisd(d.actual.linear()*wanted.linear().transpose()).angle();
+      d.station_delta=0;d.step_delta=0;d.station_joint.clear();d.step_joint.clear();
+      for(const auto& name:group->getVariableNames()) {
+        const double a=std::abs(q.getVariablePosition(name)-station.getVariablePosition(name));
+        const double b=std::abs(q.getVariablePosition(name)-previous.getVariablePosition(name));
+        if(a>d.station_delta) {d.station_delta=a;d.station_joint=name;}
+        if(b>d.step_delta) {d.step_delta=b;d.step_joint=name;}
+      }
+    };
     robot_trajectory::RobotTrajectory linear(move.getRobotModel(),move.getName());
-    auto state=station;bool solved=true;
-    const auto steps=std::max<size_t>(1,std::ceil(geometry.length/config.step));
-    if(steps>2000) throw std::runtime_error("Laser sweep exceeds waypoint budget");
+    auto state=seed.state;bool solved=true;
     for(size_t i=0;i<=steps;++i) {
       motion::PlanningBudgetScope::check("laser sweep IK");
       const auto previous=state;
-      const auto target=geometry.pose(double(i)/steps,config.standoff,flip);
+      d.waypoint=i;d.s=double(i)/steps;d.stage="linear_ik";d.has_actual=false;
+      const auto target=wantedPose(d.s);d.target=target;
       const Eigen::Isometry3d body=target*link_from_sensor.inverse();
-      if(!state.setFromIK(group,body,ik_link,.03)) {failure="linear_ik";solved=false;break;}
-      state.update();
-      const Eigen::Isometry3d actual=state.getGlobalLinkTransform(config.sensor_frame);
-      if((actual.translation()-target.translation()).norm()>.0005||
-          Eigen::AngleAxisd(actual.linear()*target.linear().transpose()).angle()>.005||
-          laserJointDelta(state,station,group)>config.station_delta||
-          (i&&laserJointDelta(state,previous,group)>config.joint_step)||!valid(state)) {
-        failure="pose_joint_or_collision_bound";solved=false;break;
+      const double ik_budget=motion::PlanningBudgetScope::slice(config.ik_timeout,"laser sweep IK");
+      const auto ik_begin=std::chrono::steady_clock::now();
+      size_t rejected_branches=0,rejected_bounds=0,rejected_station=0,rejected_step=0;
+      double rejected_delta=0.,rejected_step_delta=0.;std::string rejected_joint,rejected_step_joint;
+      const moveit::core::GroupStateValidityCallbackFn near_branch=[&](moveit::core::RobotState* q,
+          const moveit::core::JointModelGroup* g,const double* values) {
+        q->setJointGroupPositions(g,values);laserNearestEquivalent(*q,previous,g);
+        double station_delta=0.,step_delta=0.;std::string joint,step_joint;
+        for(const auto& name:g->getVariableNames()) {
+          const double delta=std::abs(q->getVariablePosition(name)-station.getVariablePosition(name));
+          if(delta>station_delta) {station_delta=delta;joint=name;}
+          const double step=std::abs(q->getVariablePosition(name)-previous.getVariablePosition(name));
+          if(step>step_delta) {step_delta=step;step_joint=name;}
+        }
+        const bool bounds_ok=q->satisfiesBounds(g),station_ok=station_delta<=config.station_delta;
+        const bool step_ok=!i||step_delta<=config.joint_step;
+        rejected_bounds+=!bounds_ok;rejected_station+=!station_ok;rejected_step+=!step_ok;
+        const bool acceptable=bounds_ok&&station_ok&&step_ok;
+        if(!acceptable) {
+          ++rejected_branches;
+          if(station_delta>rejected_delta){rejected_delta=station_delta;rejected_joint=joint;}
+          if(!step_ok&&step_delta>rejected_step_delta){rejected_step_delta=step_delta;rejected_step_joint=step_joint;}
+        }
+        return acceptable;
+      };
+      if(!state.setFromIK(group,body,ik_link,ik_budget,near_branch)) {
+        const auto seed_pose=previous.getGlobalLinkTransform(config.sensor_frame);
+        std::ostringstream detail;
+        detail<<"No IK solution returned within search budget; NOT a collision rejection or proof of unreachable pose. budget_ms="<<ik_budget*1000
+              <<" elapsed_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-ik_begin).count()
+              <<" seed_to_target_mm="<<(seed_pose.translation()-target.translation()).norm()*1000
+              <<" seed_to_target_deg="<<Eigen::AngleAxisd(target.linear()*seed_pose.linear().transpose()).angle()*180/M_PI
+              <<" collision_checked=0 rejected_joint_branches="<<rejected_branches
+              <<" joint_bounds_rejections="<<rejected_bounds<<" station_travel_rejections="<<rejected_station
+              <<" adjacent_step_rejections="<<rejected_step;
+        if(rejected_branches) detail<<" largest_station_delta_rad="<<rejected_delta<<" joint="<<rejected_joint
+              <<" station_limit_rad="<<config.station_delta<<" adjacent_limit_rad="<<config.joint_step;
+        if(rejected_step) detail<<" largest_adjacent_delta_rad="<<rejected_step_delta<<" adjacent_joint="<<rejected_step_joint;
+        d.detail=detail.str();d.predicate=rejected_branches?"ik_joint_branch_rejected":"ik_search_no_solution";solved=false;break;
+      }
+      laserNearestEquivalent(state,previous,group);
+      inspect(state,previous,target);d.stage="waypoint_validation";d.predicate.clear();d.detail.clear();
+      if(d.position_error>.0005) d.predicate="position_error";
+      else if(d.angle_error>.005) d.predicate="orientation_error";
+      else if(d.station_delta>config.station_delta) d.predicate="station_joint_delta";
+      else if(i&&d.step_delta>config.joint_step) d.predicate="adjacent_joint_delta";
+      else if(!(d.detail=stateFailure(state)).empty()) d.predicate=d.detail.substr(0,d.detail.find(' '));
+      if(!d.predicate.empty()) {
+        if(d.predicate=="station_joint_delta") d.detail="IK solved, but joint="+d.station_joint+" delta_rad="+
+            std::to_string(d.station_delta)+" exceeds station_limit_rad="+std::to_string(config.station_delta)+"; joint travel rejected before collision checking";
+        else if(d.predicate=="adjacent_joint_delta") d.detail="IK solved, but joint="+d.step_joint+" step_rad="+
+            std::to_string(d.step_delta)+" exceeds adjacent_limit_rad="+std::to_string(config.joint_step);
+        solved=false;break;
       }
       if(i) {
         // Joint interpolation between Cartesian samples must also remain on the line.
         const auto n=std::max<size_t>(2,std::ceil(laserJointDelta(previous,state,group)/.01));
         for(size_t k=1;k<n;++k) {
           auto mid=previous;previous.interpolate(state,double(k)/n,mid);mid.update();
-          const auto wanted=geometry.pose((i-1+double(k)/n)/steps,config.standoff,flip);
-          const auto pose=mid.getGlobalLinkTransform(config.sensor_frame);
-          if(!valid(mid)||(pose.translation()-wanted.translation()).norm()>.001||
-              Eigen::AngleAxisd(pose.linear()*wanted.linear().transpose()).angle()>.01) {
-            failure="linear_interpolation_or_collision";solved=false;break;
-          }
+          d.s=(i-1+double(k)/n)/steps;d.stage="linear_interpolation";
+          const auto wanted=wantedPose(d.s);inspect(mid,previous,wanted);
+          d.detail=stateFailure(mid);
+          if(!d.detail.empty()) d.predicate=d.detail.substr(0,d.detail.find(' '));
+          else if(d.position_error>.001) d.predicate="interpolated_position_error";
+          else if(d.angle_error>.01) d.predicate="interpolated_orientation_error";
+          else if(d.station_delta>config.station_delta) d.predicate="interpolated_station_joint_delta";
+          if(!d.predicate.empty()) {solved=false;break;}
         }
         if(!solved) break;
       }
       linear.addSuffixWayPoint(state,0.);
+      furthest=std::max(furthest,i);
     }
-    if(!solved) continue;
+    if(!solved) {emit(true);continue;}
+    d.stage="time_parameterization";
     trajectory_processing::IterativeParabolicTimeParameterization timing;
     if(!timing.computeTimeStamps(linear,transit.velocity_scaling,transit.acceleration_scaling)) {
-      failure="linear_time_parameterization";continue;
+      d.predicate="time_parameterization_failed";emit(true);continue;
     }
     LaserPlan scan;moveit::core::robotStateToRobotStateMsg(linear.getFirstWayPoint(),scan.start_state_);
     linear.getRobotTrajectoryMsg(scan.trajectory_);
@@ -135,19 +315,42 @@ inline LaserSweepPlan planLaserSweep(moveit::planning_interface::MoveGroupInterf
       for(auto& a:point.accelerations) a/=(stretch*stretch);
     }
     const double duration=rclcpp::Duration(scan.trajectory_.joint_trajectory.points.back().time_from_start).seconds();
-    if(duration>config.max_duration) {failure="sweep_duration_limit";continue;}
+    if(duration>config.max_duration) {d.predicate="sweep_duration_limit";d.detail="duration_s="+std::to_string(duration);emit(true);continue;}
     auto options=transit;options.home_joints.clear();
-    options.validate=[&](const auto& p){return (!transit.validate||transit.validate(p))&&validatePlan(p);};
+    options.validate=[&](const auto& p){
+      if(transit.validate&&!transit.validate(p)) {validation_failure="transit_travel_bound";return false;}
+      return validatePlan(p);
+    };
+    d.stage="station_to_laser_start";d.waypoint=0;d.s=0.;d.target=d.targets.front();d.has_actual=false;validation_failure.clear();
     auto entry=motion::planTransit(move,logger,station,linear.getFirstWayPoint(),options);
-    if(!entry) {failure="station_to_laser_start";continue;}
+    if(!entry) {d.predicate="transit_no_plan";d.detail=validation_failure;emit(true);continue;}
+    d.stage="laser_end_to_station";d.waypoint=steps;d.s=1.;d.target=d.targets.back();validation_failure.clear();
     auto exit=motion::planTransit(move,logger,linear.getLastWayPoint(),station,options);
-    if(!exit) {failure="laser_end_to_station";continue;}
-    if(!validatePlan(*entry)||!validatePlan(scan)||!validatePlan(*exit)) {failure="sweep_scene_or_branch";continue;}
-    RCLCPP_INFO(logger,"[KERF LASER PLAN] length_mm=%.1f standoff_mm=%.1f speed_mm_s=%.2f duration_s=%.2f points=%zu flip=%d; station round trip included",
-        geometry.length*1000,config.standoff*1000,config.speed*1000,duration,linear.getWayPointCount(),int(flip));
-    return {geometry,{*entry,scan,*exit}};
+    if(!exit) {d.predicate="transit_no_plan";d.detail=validation_failure;emit(true);continue;}
+    d.stage="final_validation";
+    if(!validatePlan(*entry)||!validatePlan(scan)||!validatePlan(*exit)) {
+      d.predicate="path_validation";d.detail=validation_failure;emit(true);continue;
+    }
+    d.predicate="accepted";d.detail.clear();
+    for(size_t i=0;i<linear.getWayPointCount();++i)
+      if(i==0||i+1==linear.getWayPointCount()||i%std::max<size_t>(1,linear.getWayPointCount()/64)==0)
+        d.solved_path.push_back(linear.getWayPoint(i).getGlobalLinkTransform(config.sensor_frame));
+    emit(false);
+    RCLCPP_INFO(logger,"[KERF LASER PLAN] length_mm=%.1f standoff_mm=%.1f speed_mm_s=%.2f duration_s=%.2f points=%zu flip=%d roll_deg=%d forward=+X line=+Z; station round trip included",
+        geometry.length*1000,choice.standoff*1000,config.speed*1000,duration,linear.getWayPointCount(),int(flip),flip?180:0);
+    return {geometry,{*entry,scan,*exit},offset,choice.standoff};
+    } catch(const motion::PlanningInterrupted& stopped) {
+      d.predicate=stopped.reason==motion::PlanningInterrupted::Reason::Canceled?"planning_canceled":"planning_deadline";
+      d.detail=stopped.what();emit(true);throw;
+    }
   }
-  throw std::runtime_error("Laser sweep planning failed: predicate="+failure);
+  std::ostringstream summary;summary<<"No acceptable full laser sweep: candidates="<<failures.size()
+      <<" furthest_waypoint="<<furthest<<'/'<<steps<<" nominal_standoff_mm="<<config.standoff*1000
+      <<" standoff_search_mm="<<config.standoff_search_radius*1000<<" incidence_limit_deg="<<config.axis_angle*180/M_PI
+      <<"; rejections={";
+  for(const auto& item:failure_counts) summary<<item.first<<':'<<item.second<<' ';
+  summary<<"}; IK search failures do not establish unreachability. Candidate poses and exact predicates are in KERF LASER REJECT logs and laser_planning_markers.";
+  throw std::runtime_error(summary.str());
 }
 
 // This context carries only small scalar messages; never share the cloud/action

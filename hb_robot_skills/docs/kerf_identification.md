@@ -1,121 +1,118 @@
-# Multimodal kerf identification
+# Kerf identification owned by InspectCut
 
-`skills.launch.py` starts `kerf_identification_node.py` with
-`kerf_identification:=true` (default). Set it false to disable both this worker
-and the new passive cut-process recording. The existing evaluator is separate.
-This output identifies a **kerf-like surface trace**, not piercing, cut-through,
-separation, or the absence of bridges. It does not clear a BT inspection gate,
-generate residual intervals or authorize recutting.
+Production InspectCut calls the shared numerical engine synchronously in its own
+process after `CroppedRGBDAcquisition::acquireAfter`. The C++/Python boundary uses
+in-memory ROS serialization; it has no DDS observation/result round trip, frame
+acknowledgement, retry publication or separate identifier process. The platform
+receiver and motion watchdogs remain independent and unchanged.
 
-## Inputs and geometry
+`skills.launch.py` enables this with `kerf_identification:=true` and no longer
+starts `kerf_identification_node.py`. That executable remains an optional offline
+replay adapter; do not launch it beside production InspectCut.
 
-Each accepted `/inspect_cut_server/observations` message contains raw aligned
-RGB/depth, CameraInfo, exposure-time camera TF, corrected cut pose, physical
-feature coordinates, inspection ID and attempted-plan lineage. Feature `s=0..1`
-uses the same convention as the overlay/evidence code, including the existing
-12.5 mm web-end clearances. Junctions outside that interval are not assessed.
+## Evidence and geometry
 
-The node projects a metric strip around that corrected surface into raw RGB
-using the rational/plumb-bob distortion model. It searches +/-6 mm across the
-cut, using dark-line contrast against both shoulders and a bounded-continuity
-dynamic-programming path. A path can cross unsupported bins; those bins remain
-unsupported. This is not segmentation/skeletonization or a trained model.
+Each unique exposure includes aligned RGB/depth, intrinsics, exposure-time TF,
+corrected feature coordinates and exact inspection/attempt lineage. The engine
+projects a metric ribbon into RGB using the camera distortion model, then uses
+contrast, local depth and bounded trace continuity to locate kerf-like support.
+Depth uses unique source pixels and a measured local shoulder plane, not an
+idealized back face. These measurements do not establish through-thickness
+separation. Existing normalized feature coordinates and web-end offsets remain.
 
-Depth comes directly from unique source pixels in that strip. It does **not**
-require intersection with the idealized solid extrusion or a modeled back face.
-A robust plane fitted to measurements on both sides removes local surface
-translation/tilt. Each bin reports depth response, transverse depth derivative,
-missing-data fraction and repeatable RGB/depth co-support. Missing depth never
-votes for an opening. A groove or paint mark can still look like a kerf.
+The three-frame RGB localization threshold is unchanged. Failure to locate an
+image trace is a valid result, not an acquisition or transport failure. The
+fallback is the current corrected planned line, labelled **projected, not
+observed**. A found trace updates diagnostic location only; it does not change
+robot paths or the global scene.
 
-## Process correspondence
+Laser profiles are passed directly from the completed sweep to local inference.
+The remaining external input is the small, scoped cut-process history, received
+independently of action traffic. The engine returns typed per-bin results to
+the action directly. Large diagnostic messages are optional asynchronous
+outputs, not acknowledgements. Slow subscribers may lose intermediate snapshots;
+full geometric rows remain in the local TSV.
 
-The cut server records at most 2,400 samples at 10 Hz while the arm-cut trajectory
-is requested. It reads existing measured-joint/FK and torch snapshots, and
-publishes `/cut_profile/kerf_process_history` after the shutdown sequence.
-The worker is signaled to stop without joining it before torch shutdown. It
-issues no services, motion or I/O commands. Its failures cannot stop a cut.
+## Operational per-bin rule
 
-Samples are used only when cut ID, plan ID, feature, geometry/pose versions,
-execution epoch and frame match the observation. Measured TCP positions are
-mapped into the corrected feature coordinates; telemetry is never smeared
-across the planned or recut interval. The snapshots must be fresh (250 ms) and
-within 150 ms of each other. These are diagnostic data-validity checks, not
-changes to motion watchdogs. Unobserved bins retain unavailable process support.
-A later attempt cannot overwrite the process evidence of an earlier inspection:
-history selection also requires an attempt timestamp preceding that inspection.
-10 Hz is coarse process evidence and cannot resolve every short transfer pulse.
-The recorded position is FK of the calibrated plasma link from measured arm
-joints; it does not include height-slide extension. Normal extension does not
-change the along-feature coordinate, but a tilted slide can introduce an
-along-feature error. Read this as approximate spatial corroboration, not an
-independent measurement of the physical cutting point.
+Configuration remains in `config/kerf_identification.yaml`, selected through
+`kerf_identification_config`. Raw analog support is currently **2-6 V**, with
+acceptance threshold **0.8**. The voltage band and all verdict thresholds are
+unchanged by the ownership revision.
 
-Raw analog input volts and calibrated plasma arc voltage are distinct. The launch
-configuration enables the operator-selected **3-4 V raw analog reference**:
+P is spatial process support, G is assessed gap-cell support, and S=min(P,G).
+Green means supported kerf, red means assessed insufficient support, and grey
+means insufficient observations. With three assessed laser cells, two supporting
+a gap and one reporting no edge produce G=2/3, below 0.8: a recut candidate.
+A missing reading is not a zero-width measurement or a measured no-edge result.
 
-```yaml
-voltage.enabled: true
-voltage.source: raw_analog  # or arc_voltage, requiring arc_voltage_valid
-voltage.target: 3.5
-voltage.half_width: 0.5
-```
+The BT and InspectCut share the same operational evaluation: green bins remain
+accepted, while **red and unknown bins both become recut candidates**. Unknown
+remains grey in diagnostic data; it is not relabelled as observed material or a
+zero-width gap. Adjacent candidates merge into normalized `s0–s1` intervals;
+green gaps between candidates are preserved. An entirely unsupported edge yields
+one full `[0,1]` recut interval. A completed attempt with no dispatched cutting
+path supplies known zero process support; missing or truncated history does not.
+This follows the existing coverage algorithm without a separate image-dependent
+pre-cut verdict branch. P/G/S are coverage indices, not probabilities.
 
-This is an experimental reference, not a calibrated cut-quality range. Set
-`voltage.enabled: false` to exclude voltage; the standalone node also defaults
-to disabled when launched without this configuration.
+## Endpoint and approval
 
-For raw analog, the sample must have a valid voltage-domain input. For arc
-voltage, the explicit validity flag must be true; this implementation does not
-invent a conversion or force that flag. A Gaussian proximity score is evaluated
-only for fresh output-on/transfer/CUTTING samples. No arm cut requested is a
-process observation, not proof that no older kerf exists at that location.
+`return_station_for_recut` defaults to true. During independent single-feature
+inspection, evidence is finalized at the station after the RGB-D integrations
+and any approved laser round trip. When that evidence requires recutting, the
+approved home leg is skipped, and the actual station state and platform stability
+are confirmed. Otherwise the approved home leg runs.
 
-## Outputs
+This selects the inspection endpoint only. The BT still validates current
+geometry, plans the residual from actual current state using the parent plan,
+and requires the existing recut/relocalization approvals. Collision checks,
+tilt constraints and watchdog durations remain unchanged.
 
-* `/kerf_identification/result`: typed per-bin RGB support, RGB/depth co-support,
-  local response/gradient, process/arc/voltage support and lineage.
-* `/kerf_identification/pixel_overlay/compressed`: raw-camera overlay; yellow
-  is RGB support, green RGB+depth, grey unsupported. Cyan is the corrected
-  surface, amber dashed the nominal surface, white the attempted interval.
-* `/kerf_identification/camera_info`: calibration for that raw image grid.
-* `/kerf_identification/strip/compressed`: flattened metric strip, not a
-  camera image to be projected into 3-D. Its horizontal axis is feature s;
-  vertical axis is transverse distance.
+## Diagnostics
 
-Images are encoded only when subscribed. Results are emitted after each
-accepted frame and refreshed if matching process history arrives later. Each
-inspection/feature gets its own accumulator; duplicate exposure stamps are not
-new evidence. `KERF_LIKE_TRACE` currently requires support over at least half
-the bins with a contiguous run of at least 40%. Smaller supported regions are
-`PARTIAL_TRACE_CANDIDATE`. No observation is reported as a verified through cut.
+InspectCut pins its embedded OpenCV binding before importing inference. On the
+Jetson this selects `/usr/lib/python3.10/dist-packages/cv2` (OpenCV 4.8), not the
+Ubuntu 4.5 binding in the generic Python directory. `kerf_opencv_python_path` can
+explicitly select the directory containing `cv2`; empty uses the version-specific
+system directory when present. This affects InspectCut only.
 
-`support_score` combines RGB (0.65), repeatable RGB/depth co-support (0.25) and
-process corroboration (0.10), normalized over available modalities. Voltage
-modulates process corroboration when valid. It is an exploratory support index,
-**not a calibrated probability**, and must be read with availability counts.
-The visual classification cannot be promoted by process telemetry alone.
+Startup checks C++ header/runtime versions, Python major/minor compatibility and
+the loaded binding path before invoking native image routines. It also checks
+overlay line clipping, logging `[KERF OPENCV] ... overlay_clip_check=passed`.
+An incompatible or already-cached binding is a clear startup error rather than
+a first-frame segmentation fault. Tests exercise full-size frames with image
+subscribers, not only result generation without overlays.
 
-The worker runs separately at nice 10, with one numerical-library thread, a
-four-frame queue, up to four recent inspection groups and 32 frames per group.
-Queue drops, processing time and plane-fit availability are logged. They affect
-only this diagnostic result; existing acquisition, approvals and watchdogs are
-unchanged. Parameters live in `config/kerf_identification.yaml`.
+- `/kerf_identification/result`: typed P/G/S, coverage, RGB/depth support and lineage.
+- `/inspect_cut_server/diagnostics/pixel_overlay/compressed` and
+  `/kerf_identification/pixel_overlay/compressed`: current-feature overlay.
+- `/inspect_cut_server/diagnostics/bins`: P/G/S labels and verdict colours.
+- `/kerf_identification/strip/compressed`: flattened search ribbon.
+- `/kerf_identification/camera_info`: calibration for the RGB image grid.
+- `/inspect_cut_server/observations`: optional large raw-frame recording output;
+  no longer an inference input in production.
 
-To record the new result with its image and process provenance:
+Terminal verbosity defaults to summaries. `[KERF INFERENCE COMPLETE]` names the
+exposure, local processing time, frame count and result. `[KERF TRACE GATES]`
+reports localization availability and thresholds. `[KERF LOCAL RESULT]` reports
+evidence completeness; `[KERF RETURN]` identifies a station hold for recutting.
+Per-bin data remain in result messages and reports/TSVs. Verbosity 2/3 opts into
+detailed geometric terminal dumps.
 
-```bash
-ros2 bag record -s mcap \
-  /kerf_identification/result \
-  /kerf_identification/pixel_overlay/compressed \
-  /kerf_identification/strip/compressed \
-  /kerf_identification/camera_info \
-  /cut_profile/kerf_process_history
-```
+`[KERF RESULT]` and `[KERF RETURN]` include merged
+`recut_candidates={feature[s0=...,s1=...]; ...}` in original feature coordinates.
+These are inspection decisions; they do not indicate that the BT has received
+the result or that a recut has been approved. Malformed or mismatched evidence
+is still rejected, and all existing motion authorization checks remain.
 
-Add `/inspect_cut_server/observations` only when raw RGB-D replay is needed;
-those messages contain full images and are much larger. Older bags without
-spatial process history cannot provide per-bin arc/voltage evidence. The prior
-diagnostic depth subset also cannot reconstruct pixels excluded by the old
-model-based ROI. Synthetic raw-frame tests cover the new extraction path;
-real hardware validation remains necessary.
+The action reply contains the authoritative evidence and completion metadata.
+Its `kerf_cloud` and `laser_profiles` fields are empty: their full content remains
+on `/inspect_cut_server/kerf_cloud` and `/inspect_cut_server/laser_profile`.
+This avoids duplicating multi-megabyte diagnostics in the action result RPC.
+`[KERF ACTION RESULT SEND]` logs payload size and candidates before the terminal
+call, and `SENT` logs when that call returns. The BT separately logs `RECEIVED`
+from its action callback, `CONSUMED` on its tick thread, then `[KERF VERDICT]` and
+`[KERF RESIDUAL]`. A server completion log alone does not prove BT receipt.
+An accepted action still waiting for a result logs once per minute; action
+deadlines, watchdogs, QoS, P/G thresholds and recut approvals are unchanged.

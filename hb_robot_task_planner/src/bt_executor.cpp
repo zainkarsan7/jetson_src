@@ -152,7 +152,7 @@ struct Context {
   std::vector<std::function<bool()>> cancellation_waiters;
   bool executed = false;
   bool preparing_candidate = false;
-  bool relocalize_cut = false, precut_returned_home = false;
+  bool relocalize_cut = false, precut_recovered = false;
   std::set<std::string> local_required_plans, localized_plans;
   std::map<std::string,hb_robot_interfaces::msg::CutLocalContext> local_contexts;
   // Freeze the dispatched geometry only after execution is acknowledged. A
@@ -263,7 +263,7 @@ struct Context {
     plan_id.clear();
     batch_id.clear();
     feature_plans.clear();
-    local_contexts.clear();local_required_plans.clear();localized_plans.clear();precut_returned_home=false;
+    local_contexts.clear();local_required_plans.clear();localized_plans.clear();precut_recovered=false;
     pending_inspection_geometry.clear();executed_inspection_geometry.clear();
     independent_batch = false;
     batch_interrupted = false;
@@ -318,6 +318,7 @@ class ActionNode : public BT::StatefulActionNode {
       cancellation_registered_ = false;
       result_handled_ = false;
       started_ = Clock::now();
+      last_result_wait_log_=started_;
       context_->last_action = registrationName();
       context_->last_error.clear();
       context_->goal_retryable=false;
@@ -417,16 +418,46 @@ class ActionNode : public BT::StatefulActionNode {
 
           return BT::NodeStatus::FAILURE;
         }
-        result_ = client_->async_get_result(handle_);
+        if constexpr (std::is_same_v<Action,Kerf>) {
+          const auto dispatched=started_;
+          RCLCPP_INFO(rclcpp::get_logger("bt_executor"),
+              "[KERF ACTION ACCEPTED] result_request=sent; awaiting compact inspection evidence");
+          result_=client_->async_get_result(handle_,[dispatched](const typename Handle::WrappedResult& reply) {
+            const auto* result=reply.result.get();
+            RCLCPP_INFO(rclcpp::get_logger("bt_executor"),
+                "[KERF ACTION RESULT RECEIVED] cut=%s feature=%s inspection=%llu elapsed_s=%.3f ros_code=%d payload_present=%d "
+                "success=%d code=%u identifications=%zu cloud_bytes=%zu; pending BT evaluation",
+                result?result->evidence.cut_id.c_str():"none",
+                result && result->evidence.required_segments.size()==1?result->evidence.required_segments.front().c_str():"multiple_or_missing",
+                static_cast<unsigned long long>(result && !result->evidence.identifications.empty()?result->evidence.identifications.front().inspection_id:0),
+                std::chrono::duration<double>(Clock::now()-dispatched).count(),int(reply.code),int(result!=nullptr),
+                int(result && result->success),result?unsigned(result->result_code):0u,
+                result?result->evidence.identifications.size():0u,result?result->kerf_cloud.data.size():0u);
+          });
+        } else result_ = client_->async_get_result(handle_);
       }
       
 
       if (result_.wait_for(0s) !=
-          std::future_status::ready)
+          std::future_status::ready) {
+        if constexpr (std::is_same_v<Action,Kerf>) {
+          if(Clock::now()-last_result_wait_log_>=60s) {
+            RCLCPP_INFO(rclcpp::get_logger("bt_executor"),
+                "[KERF ACTION WAIT] elapsed_s=%.1f accepted=1 result_received=0 "
+                "limit_s=600; server KERF RESULT does not confirm BT receipt",
+                std::chrono::duration<double>(elapsed).count());
+            last_result_wait_log_=Clock::now();
+          }
+        }
         return BT::NodeStatus::RUNNING;
+      }
 
       const auto wrapped = result_.get();
       result_handled_ = true;
+      if constexpr (std::is_same_v<Action,Kerf>)
+        RCLCPP_INFO(rclcpp::get_logger("bt_executor"),
+            "[KERF ACTION RESULT CONSUMED] ros_code=%d; storing evidence before ValidateKerf/PlanRecut",
+            int(wrapped.code));
 
       if (!wrapped.result) {
           if constexpr (std::is_same_v<Action, Cut> || std::is_same_v<Action, Relocalize>)
@@ -541,6 +572,7 @@ class ActionNode : public BT::StatefulActionNode {
     bool result_handled_ = false;
     Clock::time_point started_{};
     Clock::time_point last_admission_log_{};
+    Clock::time_point last_result_wait_log_{};
   };
 
 class WaitForStablePlatform : public BT::StatefulActionNode {
@@ -1507,8 +1539,7 @@ int main(int argc, char** argv) {
     goal.plan_id.clear();
 
     if (recut) {
-      if (context->verdict.status !=
-          recovery::State::RESIDUAL_MATERIAL)
+      if (!recovery::repairRequired(context->verdict.status))
         return false;
 
       goal.parent_plan_id = context->parent_id;
@@ -1612,7 +1643,7 @@ int main(int argc, char** argv) {
         // Preserve feature measurements belonging to retained physical history.
         // Their parent-identity check at InspectKerf still rejects a changed scene.
         context->local_required_plans.clear();context->localized_plans.clear();
-        context->precut_returned_home=false;
+        context->precut_recovered=false;
         context->independent_batch = false;
         context->batch_interrupted = false;
 
@@ -1801,7 +1832,7 @@ int main(int argc, char** argv) {
     factory.registerSimpleAction("MarkFeatureRecoveryPendingInspection",[=](BT::TreeNode&) {
         if (!markFeatureRecovered(context)) return BT::NodeStatus::FAILURE;
         RCLCPP_WARN(node->get_logger(),"[CUT RECOVERY] feature=%s: %s",
-                    context->recovery_feature.c_str(),context->precut_returned_home ?
+                    context->recovery_feature.c_str(),context->precut_recovered ?
                     "RECOVERED_PRECUT" : "RECOVERED_PENDING_INSPECTION");
         return BT::NodeStatus::SUCCESS;
     });
@@ -2181,7 +2212,7 @@ int main(int argc, char** argv) {
     };
     const auto inspection_pending = [&] {
       return context->independent_batch && featureReadyForInspection(context) &&
-          !allFeaturesVerified(context);
+          !allFeaturesAccepted(context);
     };
     const auto start_inspection = [&] {
       load_recovery_trees();
@@ -2276,7 +2307,7 @@ int main(int argc, char** argv) {
             halt_workflows();
             if (!deferInspectionFeature(context)) throw std::runtime_error("Feature is not eligible for deferral");
             inspection_tree=std::move(continuation);
-            contained=allActiveFeaturesVerified(context); // No new motion when nothing remains.
+            contained=allActiveFeaturesAccepted(context); // No new motion when nothing remains.
             outcome="RUNNING";
             reason="Deferred "+deferred+" as unverified; continuing remaining features";
             context->last_error.clear();
@@ -2306,14 +2337,14 @@ int main(int argc, char** argv) {
       // Publish RECOVERED_PENDING_INSPECTION for a full iteration before
       // admitting the continuation; fault clearance alone never reaches here.
       if (outcome=="RECOVERED_PENDING_INSPECTION" || outcome=="RECOVERED_PRECUT") {
-        if (matching_geometry() && (featureReadyForInspection(context) || context->precut_returned_home)) {
+        if (matching_geometry() && (featureReadyForInspection(context) || context->precut_recovered)) {
           try {
             start_inspection();
             contained=false;
             outcome="RUNNING";
-            reason=context->precut_returned_home ? "Pre-cut motion recovered; retrying or skipping the uncut feature" :
+            reason=context->precut_recovered ? "Pre-cut motion recovered; retrying or skipping the uncut feature" :
                 "Inspecting recovered feature before any remaining original cut";
-            context->precut_returned_home=false;
+            context->precut_recovered=false;
             context->last_error.clear();
             context->first_action_timeout.clear();
           } catch (const std::exception& error) {
@@ -2328,9 +2359,9 @@ int main(int argc, char** argv) {
           if (context->recovery_goal_sent) { outcome="RECOVERING"; contained=false; }
           if (status==BT::NodeStatus::SUCCESS) {
             context->recovery_admitted=false;
-            outcome=context->precut_returned_home ? "RECOVERED_PRECUT" : "RECOVERED_PENDING_INSPECTION";
+            outcome=context->precut_recovered ? "RECOVERED_PRECUT" : "RECOVERED_PENDING_INSPECTION";
             contained=true; // OFF, height HOME, and a stationary verified recovery destination.
-            reason=context->precut_returned_home ? "Pre-cut recovery confirmed; original feature remains uncut" :
+            reason=context->precut_recovered ? "Pre-cut recovery confirmed; original feature remains uncut" :
                 "Recovery confirmed; cut outcome still requires inspection";
           } else if (status==BT::NodeStatus::FAILURE) {
             reason=context->last_error.empty()?"Recovery failed; containing again":context->last_error;
@@ -2351,7 +2382,7 @@ int main(int argc, char** argv) {
  outcome = hasRejectedFeatures(context) ? "COMPLETED_WITH_SKIPPED" :
                 hasDeferredFeatures(context) ? "COMPLETED_WITH_DEFERRED" : "COMPLETED";
             reason = (hasDeferredFeatures(context) || hasRejectedFeatures(context)) ?
-                "Remaining active features verified; rejected/deferred features remain unresolved and separation is not verified" :
+                "Remaining active features accepted; rejected/deferred features remain unresolved and separation is not verified" :
                 "Selected workflow completed; separation verification is reported separately";
           } else if (status == BT::NodeStatus::FAILURE) {
             reason = !context->first_action_timeout.empty() ? context->first_action_timeout :

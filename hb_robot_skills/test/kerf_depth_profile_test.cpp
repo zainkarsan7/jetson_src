@@ -287,3 +287,36 @@ TEST(KerfDiagnostics, SnapshotNodeWritesTraceAndPublishesDecodablePixelOverlay) 
   }
   rclcpp::shutdown();std::filesystem::remove_all(directory);
 }
+
+TEST(KerfProjection, ExecutableAxisIntersectionIncludesTiltTranslationAndRecut) {
+  using namespace hb_robot_skills;
+  KerfFixture fixture(0);auto model=fixture.model;
+  model.cut_features.erase(std::remove_if(model.cut_features.begin(),model.cut_features.end(),
+      [](const auto& f){return f.name!="right_web";}),model.cut_features.end());
+  FeatureCoordinates c(model.cut_features.front());
+  Eigen::Isometry3d correction=Eigen::Isometry3d::Identity();
+  correction.translation()=Eigen::Vector3d(.012,-.008,.004);
+  correction.linear()=Eigen::AngleAxisd(.1,Eigen::Vector3d::UnitY()).toRotationMatrix();
+  const Eigen::Isometry3d world=correction*fixture.world_from_cut;
+  KerfProjectionGeometry g;g.nominal=fixture.world_from_cut;g.plan="actual_recut";
+  KerfAxisPath path;path.plan=g.plan;path.feature="right_web";
+  const Eigen::Vector3d n=world.linear()*(-c.inward),t=world.linear()*(c.end-c.start).normalized();
+  Eigen::Matrix3d r;r.col(2)=n;r.col(0)=t;r.col(1)=n.cross(t);
+  for(double s:{.2,.4}) {
+    Eigen::Isometry3d normal=Eigen::Isometry3d::Identity();normal.linear()=r;
+    normal.translation()=world*(c.start+s*(c.end-c.start))+.01*n;
+    auto pose=motion::axisAwareTcpPose(normal,.01,r*Eigen::AngleAxisd(.47,Eigen::Vector3d::UnitY()).toRotationMatrix());
+    ASSERT_TRUE(pose);path.tcp_poses.push_back(*pose);
+  }
+  g.axis_paths={path};
+  const auto lines=kerfProjectedLines(model,fixture.ob,world,g,.001);
+  const auto hit=std::find_if(lines.begin(),lines.end(),[](const auto& l){return l.kind=="axis_hit";});
+  ASSERT_NE(hit,lines.end());EXPECT_NEAR(hit->s0,.2,1e-10);EXPECT_NEAR(hit->s1,.4,1e-10);
+  EXPECT_NEAR((hit->world0-world*(c.start+.2*(c.end-c.start))).norm(),0,1e-10);
+  EXPECT_NEAR(hit->clearance0,.01,1e-10);
+  const auto tcp=std::find_if(lines.begin(),lines.end(),[](const auto& l){return l.kind=="planned_tcp";});
+  ASSERT_NE(tcp,lines.end());EXPECT_GT((tcp->world0-hit->world0).norm(),.01);
+  g.axis_paths.front().plan="old_plan";
+  const auto mismatched=kerfProjectedLines(model,fixture.ob,world,g,.001);
+  EXPECT_EQ(std::count_if(mismatched.begin(),mismatched.end(),[](const auto& l){return l.kind=="axis_hit";}),0);
+}

@@ -63,6 +63,10 @@
   <arg name="torch_height_port" value="/dev/ttyACM0"/>
 </include>
 
+<include file="$(find-pkg-share hb_robot_baumer)/launch/baumer.launch.py"/>
+ 
+
+
     <!-- <node  pkg="hb_robot_perception"
     exec = "perception_node"
     name="perception_node"

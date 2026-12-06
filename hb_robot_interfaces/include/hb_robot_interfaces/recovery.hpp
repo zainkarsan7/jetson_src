@@ -45,6 +45,56 @@ struct Verdict {
   std::vector<Interval> residuals;
   std::string reason = "not_evaluated";
 };
+// Evidence interpretation only, never motion authorization. Unknown support is
+// a conservative recut candidate, not a claim that material was observed.
+// Shared by InspectCut's endpoint choice and the BT's residual evaluation.
+inline Verdict evaluateOperationalSupport(const Evidence& e) {
+  Verdict v;
+  const auto fraction=[](double x){return std::isfinite(x)&&x>=0&&x<=1;};
+  const auto fail=[](const std::string& reason){Verdict bad;bad.reason=reason;return bad;};
+  std::set<std::string> scope(e.required_segments.begin(),e.required_segments.end()),seen;
+  if(!e.use_kerf_support || scope.empty() || scope.size()!=e.required_segments.size() || scope.count(""))
+    return fail("invalid_support_scope");
+  size_t unknown=0,negative=0,green=0,count=0;
+  for(const auto& id:e.identifications) {
+    if(!scope.count(id.feature_id) || !seen.insert(id.feature_id).second || id.cut_id!=e.cut_id ||
+       id.geometry_version!=e.geometry_version || id.pose_version!=e.pose_version ||
+       id.local_context_id!=e.local_context_id || !id.inspection_id || !id.frames ||
+       id.source_plan_id.empty() || !id.source_execution_version ||
+       !std::isfinite(id.acceptance_threshold) || id.acceptance_threshold<=.5 || id.acceptance_threshold>1.)
+      return fail("support_identity_mismatch");
+    double end=0;
+    for(const auto& b:id.bins) {
+      Interval interval;interval.segment_id=id.feature_id;interval.s0=b.s0;interval.s1=b.s1;
+      if(!validInterval(interval)||std::abs(b.s0-end)>1e-8 ||
+         !fraction(b.process_coverage)||!fraction(b.gap_coverage) ||
+         (b.verdict!=b.KERF && b.verdict!=b.NO_SUPPORT && b.verdict!=b.UNKNOWN))
+        return fail("malformed_support_bin");
+      end=b.s1;++count;
+      const bool pp=fraction(b.process_support),gg=fraction(b.gap_support);
+      if((pp && b.process_support>b.process_coverage+1e-8) ||
+         (gg && b.gap_support>b.gap_coverage+1e-8)) return fail("support_exceeds_coverage");
+      const bool accepted=pp && gg && b.process_support>=id.acceptance_threshold-1e-9 &&
+          b.gap_support>=id.acceptance_threshold-1e-9 && id.laser_complete;
+      const bool rejected=(pp && b.process_support+1-b.process_coverage<id.acceptance_threshold-1e-9) ||
+          (gg && b.gap_support+1-b.gap_coverage<id.acceptance_threshold-1e-9);
+      // Keep the measured P/G and enum intact. Only the workflow disposition
+      // changes: every bin not established as green becomes a candidate.
+      if(accepted && b.verdict==b.KERF) {++green;continue;}
+      v.residuals.push_back(interval);
+      if(rejected && b.verdict==b.NO_SUPPORT) ++negative;else ++unknown;
+    }
+    // A missing feature/bin sequence is malformed evidence, not an unknown bin.
+    if(id.bins.empty() || std::abs(end-1.)>1e-8) return fail("incomplete_support_bin_scope");
+  }
+  if(seen!=scope) return fail("missing_support_feature");
+  v.status=v.residuals.empty()?State::KERF_ACCEPTED:State::RECUT_REQUIRED;
+  v.reason="operational_kerf_support: bins="+std::to_string(count)+" kerf_bins="+std::to_string(green)+
+      " no_support_bins="+std::to_string(negative)+" unknown_bins="+std::to_string(unknown)+
+      " recut_bins="+std::to_string(v.residuals.size())+
+      " policy=red_or_unknown through_thickness=NOT_ASSESSED";
+  return v;
+}
 // Pure evaluator: SUCCESS of a BT evaluator means evaluation ran, not separation.
 // Verification requires complete interval coverage of EVERY original feature.
 // A global average can never hide a short bridge or an unobserved gap.
@@ -62,6 +112,7 @@ inline Verdict evaluate(const Evidence& e, const State& s, const std::string& cu
   if(e.pose_version!=s.pose_version) return fail("pose_version_mismatch");
   if(e.execution_version!=s.execution_version) return fail("execution_version_mismatch");
   if(e.required_segments.empty()) return fail("no_required_segments");
+  if(e.use_kerf_support) return evaluateOperationalSupport(e);
   if(!fraction(e.observed_fraction) || !fraction(e.open_fraction) || !fraction(e.unknown_fraction))
     return fail("invalid_global_fractions");
   std::set<std::string> required(e.required_segments.begin(),e.required_segments.end());
@@ -104,6 +155,8 @@ inline Verdict evaluate(const Evidence& e, const State& s, const std::string& cu
       " confidence_below_0.95="+std::to_string(low_confidence)+" coverage_gaps="+std::to_string(gaps);
   return v;
 }
+inline bool accepted(uint8_t status) {return status==State::VERIFIED || status==State::KERF_ACCEPTED;}
+inline bool repairRequired(uint8_t status) {return status==State::RESIDUAL_MATERIAL || status==State::RECUT_REQUIRED;}
 // Scope is supplied by the caller, never inferred from the returned evidence.
 inline Verdict evaluateFeature(const Evidence& e, const State& s,
     const std::string& cut, const std::string& feature, uint64_t last_motion_epoch = 0) {
@@ -151,6 +204,10 @@ struct FeatureRecoveryState {
   Interval planned_interval;
   // Write ahead of submission: an uncertain result must never enable replay.
   std::vector<Interval> attempted;
+  bool accepted(const State& s,const std::string& cut,const std::string& feature) const {
+    return evidence.local_context_id==local_context_id && recovery::accepted(
+        evaluateFeature(evidence,s,cut,feature,last_motion_epoch).status);
+  }
   bool verified(const State& s, const std::string& cut, const std::string& feature) const {
     return evidence.local_context_id==local_context_id &&
         evaluateFeature(evidence, s, cut, feature, last_motion_epoch).status == State::VERIFIED;

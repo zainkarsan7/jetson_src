@@ -1,5 +1,6 @@
 import sys
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace as S
 import numpy as np
@@ -14,7 +15,7 @@ def fixture():
          geometry_version=2,pose_version=3,header=S(frame_id='world',stamp=stamp(2)),
          cut_pose=S(position=point(),orientation=S(x=0,y=0,z=0,w=1)),
          feature_start=point(),feature_end=point(.08),feature_inward=point(0,-1,0))
-    sample=S(stamp=stamp(1),joint_stamp=stamp(.99),io_stamp=stamp(.98),position_valid=True,io_valid=True,
+    sample=S(stamp=stamp(1),joint_stamp=stamp(.99),io_stamp=stamp(.99),position_valid=True,io_valid=True,
              tcp_position=point(.02),output_on=True,transfer=True,cutting_state=True,
              analog_valid=True,analog_domain=1,analog_input_value=3.5,arc_voltage_valid=False,arc_voltage_v=0)
     history=S(cut_id='cut',plan_id='local_plan',feature_id='web',execution_version=9,
@@ -58,6 +59,22 @@ class MultimodalTests(unittest.TestCase):
     def test_duplicate_process_sample_not_double_counted(self):
         ob,h,s=fixture();h.samples=[s,s]
         bins,_=process_support(h,ob,40);self.assertEqual(sum(b['samples'] for b in bins),1)
+
+    def test_diagnostic_counts_use_same_timestamp_alignment_as_process_verdict(self):
+        ob,h,s=fixture();h.samples=[]
+        for i in range(5):
+            x=deepcopy(s);x.joint_stamp=stamp(.99+i*.1)
+            x.io_stamp=stamp(1.19+i*.1);x.stamp=stamp(1.20+i*.1);h.samples.append(x)
+        bins,status=process_support(h,ob,40,True)
+        self.assertEqual(status,'AVAILABLE')
+        self.assertEqual(bins[10]['voltage_samples'],3)
+        self.assertEqual(bins[10]['arc_samples'],3)
+
+    def test_single_unpaired_io_reading_is_not_extrapolated(self):
+        ob,h,s=fixture();s.io_stamp=stamp(.98)
+        bins,status=process_support(h,ob,40,True)
+        self.assertEqual(status,'NO_VALID_SPATIAL_SAMPLES')
+        self.assertEqual(sum(b['samples'] for b in bins),0)
 
     def test_process_projection_respects_corrected_cut_pose(self):
         ob,h,s=fixture();ob.cut_pose.position.x=.01;s.tcp_position.x=.03

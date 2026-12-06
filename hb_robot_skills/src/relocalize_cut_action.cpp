@@ -256,9 +256,18 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
       display_traj_pub_->publish(display);
     };
     auto parent=scene();
-    if(!relocalizer_->pathValid(stored.station->to_station,parent,CutLocalContext{}))
+    auto station_transit=stored.station->to_station;
+    const auto parked=move_group_->getCurrentState(2.0);
+    const auto station_state=getFinalState(station_transit);
+    const auto* station_group=station_state.getJointModelGroup(planning_group_);
+    const bool already_at_station=parked && parked->distance(station_state,station_group)<0.005;
+    if(already_at_station) {
+      station_transit=relocalizer_->transit(*parked,*parked,parent,canceled);
+      RCLCPP_INFO(get_logger(),"[RELOCALIZE REUSE STATION] plan=%s already at saved station; approved hold then fresh acquisition, no home traverse",result->plan_id.c_str());
+    }
+    if(!relocalizer_->pathValid(station_transit,parent,CutLocalContext{}))
       throw std::runtime_error("Station transit no longer valid");
-    publish({stored.station->to_station});
+    publish({station_transit});
     {
       std::lock_guard<std::mutex> lock(approval_mutex_);
       motion_approved_=false;motion_rejected_=false;approval_pending_=true;
@@ -279,21 +288,26 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
     parent=scene();
     auto actual=move_group_->getCurrentState(2.0);
     moveit::core::RobotState start(move_group_->getRobotModel());
-    moveit::core::robotStateMsgToRobotState(stored.station->to_station.start_state_,start);
+    moveit::core::robotStateMsgToRobotState(station_transit.start_state_,start);
     const auto* jmg=start.getJointModelGroup(planning_group_);
-    if(!actual || actual->distance(start,jmg)>0.02 || canceled() ||
-        !relocalizer_->pathValid(stored.station->to_station,parent,CutLocalContext{}))
+    if(!actual || actual->distance(start,jmg)>0.02 ||
+        (already_at_station && actual->distance(station_state,jmg)>=0.005) || canceled() ||
+        !relocalizer_->pathValid(station_transit,parent,CutLocalContext{}))
       throw std::runtime_error("Station start/scene changed after approval");
-    if(!setFlapClosed(false)) throw std::runtime_error("Cannot open camera flap");
+    if(!setFlapClosed(false,control_canceled)) throw std::runtime_error("Cannot open camera flap");
     // Write ahead: a canceled/timed-out relocalization may need robot recovery,
     // but does not consume a cut or increment its physical execution epoch.
     phase="station_motion";
     if(canceled()) throw std::runtime_error("Station motion admission denied");
     stored.localization_started=true;result->motion_started=true;
-    execution_state_=state;localization_motion_active_=true;
-    const auto motion=move_group_->execute(stored.station->to_station);
-    localization_motion_active_=false;
-    if(!motion || control_canceled()) throw std::runtime_error("Pre-cut station motion interrupted");
+    execution_state_=state;
+    if(!already_at_station) {
+      localization_motion_active_=true;
+      const auto motion=move_group_->execute(station_transit);
+      localization_motion_active_=false;
+      if(!motion) throw std::runtime_error("Pre-cut station motion interrupted");
+    }
+    if(control_canceled()) throw std::runtime_error("Pre-cut station motion interrupted");
     if(!waitForRobotStationary(3s,300ms)) throw std::runtime_error("Station stop not confirmed");
     auto& measurement_token=stationary_session.emplace(relocalizer_->stationarySession());
     feedback->stage="acquiring local workpiece measurement";handle->publish_feedback(feedback);
@@ -351,7 +365,7 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
       } catch(const StationaryMeasurementRetry& retry) {
         clear_local_preview();
         stored.local_context=CutLocalContext{};
-        result->local_context.localized=false;
+        result->local_context=stored.station->context;
         local_context_pub_->publish(result->local_context);
         RCLCPP_WARN(get_logger(),"[RELOCALIZE REACQUIRE] attempt=%u discarded_measurement=1 %s; waiting at existing station, no new motion",
             attempt,retry.what());
@@ -388,7 +402,10 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
     }
     if(invalidated) {
       const auto stored=stored_plans_.find(result->plan_id);
-      if(stored!=stored_plans_.end()) stored->second.local_context=CutLocalContext{};
+      if(stored!=stored_plans_.end()) {
+        stored->second.local_context=CutLocalContext{};
+        if(stored->second.station) result->local_context=stored->second.station->context;
+      }
       result->local_context.localized=false;
       local_context_pub_->publish(result->local_context);
       RCLCPP_ERROR(get_logger(),"[RELOCALIZE MEASUREMENT INVALIDATED] %s",failure.c_str());

@@ -1,6 +1,6 @@
 from launch import LaunchDescription
 from launch.conditions import IfCondition
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.substitutions import FindPackageShare
 from launch_ros.parameter_descriptions import ParameterValue
@@ -10,6 +10,27 @@ from moveit_configs_utils import MoveItConfigsBuilder
 from ament_index_python.packages import get_package_share_directory
 from pathlib import Path
 import yaml
+
+
+def _inspection_measurement_parameters(context):
+    # Resolve the selected file before constructing the node. Mixing a named
+    # YAML scope with wildcard launch dictionaries can make ROS retain the YAML
+    # value even when the wildcard override appears in a later parameter file.
+    path = Path(LaunchConfiguration("inspect_cut_measurement_config").perform(context))
+    with path.open() as stream:
+        document = yaml.safe_load(stream)
+    if not isinstance(document, dict):
+        raise ValueError(f"{path}: expected inspect_cut_server.ros__parameters")
+    node = document.get("inspect_cut_server", document.get("/inspect_cut_server"))
+    if not isinstance(node, dict) or not isinstance(node.get("ros__parameters"), dict):
+        raise ValueError(f"{path}: expected inspect_cut_server.ros__parameters")
+    parameters = dict(node["ros__parameters"])
+    override = LaunchConfiguration("inspect_cut_measurement_strategy").perform(context).strip()
+    strategy = override or parameters.get("measurement_strategy", "laser_line")
+    if strategy not in ("rgbd", "laser_line"):
+        raise ValueError(f"{path}: measurement_strategy must be rgbd or laser_line, got {strategy!r}")
+    parameters["measurement_strategy"] = strategy
+    return parameters
 
 def generate_launch_description():
     # Preserve the YAML as the default while allowing a per-run mode override.
@@ -133,6 +154,28 @@ def generate_launch_description():
         },]
         ,
     )
+    def inspect_cut_server(context):
+        measurement = _inspection_measurement_parameters(context)
+        return [
+            LogInfo(msg=["Kerf inspection measurement_strategy=", measurement["measurement_strategy"],
+                         "; config=", LaunchConfiguration("inspect_cut_measurement_config"),
+                         "; source=", "launch override" if
+                         LaunchConfiguration("inspect_cut_measurement_strategy").perform(context).strip()
+                         else "measurement YAML"]),
+            Node(package="hb_robot_skills", executable="inspect_cut_server", name="inspect_cut_server", output="screen",
+             parameters=[moveit_config.to_dict(), str(relocalization_config), measurement, {
+                 "preview_only": ParameterValue(LaunchConfiguration("inspect_cut_preview_only"), value_type=bool),
+                 "require_plan_approval": True,
+                 "skip_inspection_motion": False,
+                 "enable_geometric_kerf_evidence": True,
+                 "kerf_support_policy": ParameterValue(LaunchConfiguration("kerf_identification"),value_type=bool),
+                 "kerf_diagnostics": ParameterValue(LaunchConfiguration("kerf_diagnostics"),value_type=bool),
+                 "kerf_diagnostics_verbosity": ParameterValue(LaunchConfiguration("kerf_diagnostics_verbosity"),value_type=int),
+
+                 
+                 }]),
+        ]
+
     return LaunchDescription([
         DeclareLaunchArgument("relocalization_correction_mode", default_value=correction_mode_default,
             choices=["0", "1", "2"],
@@ -152,15 +195,15 @@ def generate_launch_description():
             description="Return to the initial robot state after the final retract."),
         DeclareLaunchArgument("inspect_cut_preview_only", default_value="false",
             description="Preview inspection views; false permits post-cut camera motion."),
-        DeclareLaunchArgument("inspect_cut_measurement_strategy", default_value="rgbd", choices=["rgbd", "laser_line"],
-            description="Frontal RGB-D station, optionally followed by an approved laser-line sweep and station return."),
+        DeclareLaunchArgument("inspect_cut_measurement_strategy", default_value="", choices=["", "rgbd", "laser_line"],
+            description="Empty uses measurement_strategy from the selected measurement YAML (shipped default: laser_line); rgbd/laser_line explicitly overrides it."),
         DeclareLaunchArgument("inspect_cut_measurement_config",
             default_value=str(Path(get_package_share_directory("hb_robot_skills"))/"config"/"inspect_cut_measurement.yaml")),
         DeclareLaunchArgument("kerf_identification", default_value="true",
             description="Run passive RGB-D/process kerf identification; does not verify cut-through."),
         DeclareLaunchArgument("kerf_diagnostics", default_value="true",
             description="Publish bounded kerf bin/ray/pixel diagnostics and write per-inspection TSV traces."),
-        DeclareLaunchArgument("kerf_diagnostics_verbosity", default_value="2",
+        DeclareLaunchArgument("kerf_diagnostics_verbosity", default_value="1",
             description="0: files/topics only, 1: summaries, 2: bin tables, 3: every stencil ray in rosout."),
         DeclareLaunchArgument("platform_imu_2_topic", default_value="/mpu6050_2/imu",
             description="Additional platform accelerometer. Set empty for lidar-only operation."),
@@ -219,22 +262,7 @@ def generate_launch_description():
 
 
         Node(package="hb_robot_skills", executable="revalidate_workpiece_server", output="screen"),
-        Node(package="hb_robot_skills", executable="kerf_identification_node.py", output="screen",
-             condition=IfCondition(LaunchConfiguration("kerf_identification")),
-             prefix="nice -n 10",
-             parameters=[str(Path(get_package_share_directory("hb_robot_skills"))/"config"/"kerf_identification.yaml")]),
-        Node(package="hb_robot_skills", executable="inspect_cut_server", output="screen",
-             parameters=[moveit_config.to_dict(), str(relocalization_config), LaunchConfiguration("inspect_cut_measurement_config"), {
-                 "measurement_strategy": LaunchConfiguration("inspect_cut_measurement_strategy"),
-                 "preview_only": ParameterValue(LaunchConfiguration("inspect_cut_preview_only"), value_type=bool),
-                 "require_plan_approval": True,
-                 "skip_inspection_motion": False,
-                 "enable_geometric_kerf_evidence": True,
-                 "kerf_diagnostics": ParameterValue(LaunchConfiguration("kerf_diagnostics"),value_type=bool),
-                 "kerf_diagnostics_verbosity": ParameterValue(LaunchConfiguration("kerf_diagnostics_verbosity"),value_type=int),
-
-                 
-                 }]),
+        OpaqueFunction(function=inspect_cut_server),
         Node(package="hb_robot_skills", executable="return_to_inspection_home_server",
              output="screen", parameters=[moveit_config.to_dict()]),
         cut_profile_server,

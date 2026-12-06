@@ -1,21 +1,30 @@
 inspect_cut_server:
   ros__parameters:
-    measurement_strategy: rgbd # rgbd | laser_line (RGB-D station + laser sweep)
+    measurement_strategy: laser_line # rgbd | laser_line (RGB-D station + laser sweep)
     laser_line.topic: /baumer/measurement
     # Must exist in robot_description and be fixed to the camera/arm tool assembly.
-    # Origin: optical measuring reference. +Z: toward object; +X: along laser line.
+    # CAD frame: +X toward object; +Z along laser line, perpendicular to kerf.
+    # Origin: optical measuring reference. Roll about +X is fixed during a sweep.
     laser_line.sensor_frame: baumer_link
-    # The sensor xacro contains a provisional mount only. Set true after replacing
-    # its pose and adding the actual sensor housing collision geometry.
-    laser_line.mount_calibrated: false
-    laser_line.standoff_m: 0.18
+    # Explicit confirmation of the installed CAD/mount transform and sensor housing.
+    laser_line.mount_calibrated: true
+    # Measured from baumer_link's optical reference; allow for the protruding torch.
+    laser_line.standoff_m: 0.22
+    # Optional normal-distance search (0..0.025 m); zero preserves 220 mm.
+    # Every sampled route still needs full collision/travel validation and approval.
+    laser_line.standoff_search_radius_m: 0.0
     laser_line.speed_m_s: 0.005
     laser_line.cartesian_step_m: 0.002
     laser_line.max_joint_step_rad: 0.15
     laser_line.max_station_joint_delta_rad: 1.0
+    # Parallel shifts along the laser line; roll stays fixed. Incidence samples
+    # remain inside max_axis_angle_rad, with the +X ray kept on the same kerf.
+    # Full kerf endpoints retained. Reading s uses actual TF, not nominal timing.
+    laser_line.in_plane_search_radius_m: 0.01
+    laser_line.ik_timeout_s: 0.03
     laser_line.samples_per_bin: 3
     laser_line.min_readings_per_cell: 1
-    laser_line.max_cross_track_m: 0.005
+    laser_line.max_cross_track_m: 0.005 # Tracking error about the approved offset sweep.
     laser_line.standoff_tolerance_m: 0.005
     laser_line.max_axis_angle_rad: 0.08726646259971647
     # Mapping uncertainty, not a relaxation of motion watchdogs. Use STANDARD

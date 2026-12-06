@@ -22,3 +22,4 @@ float64 cross_track_m
 float64 standoff_m
 float64 position_uncertainty_m
 bool in_attempted_interval
+bool no_edge

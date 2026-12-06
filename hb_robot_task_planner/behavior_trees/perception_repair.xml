@@ -27,12 +27,12 @@
           <InspectKerf />
           <ValidateKerf />
           <Fallback>
-            <KerfVerified />
+            <KerfAccepted />
             <Sequence>
               <KerfInconclusive />
               <InspectKerf />
               <ValidateKerf />
-              <KerfVerified />
+              <KerfAccepted />
             </Sequence>
           </Fallback>
         </Sequence>

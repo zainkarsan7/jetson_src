@@ -112,6 +112,7 @@ static std::shared_ptr<Context> interruptedLocalFeature(bool cut_executed=false)
   f.localization_source_plan="nominal";f.local_context_id="measured";
   f.original_executed=cut_executed;f.last_motion_epoch=cut_executed?42:0;
   c->local_contexts["web"].context_id="measured";
+  c->local_contexts["web"].source_plan_id="nominal";
   return c;
 }
 
@@ -121,7 +122,7 @@ TEST(LocalCutRecovery, UncutFeatureReturnsToNominalWithoutInventingExecution) {
   EXPECT_EQ(c->feature_plans.front().plan_id,"nominal");
   const auto& f=c->feature_recovery.at("web");
   EXPECT_FALSE(f.original_executed);EXPECT_EQ(f.last_motion_epoch,0u);
-  EXPECT_TRUE(c->local_contexts.empty());EXPECT_TRUE(c->precut_returned_home);
+  EXPECT_TRUE(c->local_contexts.empty());EXPECT_TRUE(c->precut_recovered);
   EXPECT_FALSE(c->batch_interrupted);EXPECT_FALSE(featureReadyForInspection(c));
 }
 
@@ -137,7 +138,7 @@ TEST(LocalCutRecovery, PreviouslyCutFeatureStillRequiresInspectionAndRetainsCorr
   EXPECT_EQ(c->feature_plans.front().status,Context::FeaturePlanEntry::Status::RecoveredPendingInspection);
   EXPECT_EQ(c->feature_recovery["web"].last_motion_epoch,42u);
   EXPECT_EQ(c->local_contexts.at("web").context_id,"measured");
-  EXPECT_TRUE(featureReadyForInspection(c));EXPECT_FALSE(c->precut_returned_home);
+  EXPECT_TRUE(featureReadyForInspection(c));EXPECT_FALSE(c->precut_recovered);
 }
 
 TEST(LocalCutRecovery, StationCompletionPreservesCorrectionAndRequiresInspection) {
@@ -147,7 +148,7 @@ TEST(LocalCutRecovery, StationCompletionPreservesCorrectionAndRequiresInspection
   ASSERT_TRUE(applyRecoveryResult(c,result));
   EXPECT_FALSE(c->recovery_home_reached);EXPECT_TRUE(c->recovery_station_reached);
   ASSERT_TRUE(markFeatureRecovered(c));
-  EXPECT_TRUE(featureReadyForInspection(c));EXPECT_FALSE(c->precut_returned_home);
+  EXPECT_TRUE(featureReadyForInspection(c));EXPECT_FALSE(c->precut_recovered);
   EXPECT_EQ(c->feature_recovery.at("web").last_motion_epoch,42u);
   EXPECT_EQ(c->local_contexts.at("web").context_id,"measured");
   EXPECT_FALSE(c->recovery_station_reached);
@@ -166,10 +167,40 @@ TEST(LocalCutRecovery, WrongStationContextOrAmbiguousDestinationCannotClearInter
   EXPECT_FALSE(applyRecoveryResult(c,result));EXPECT_TRUE(c->batch_interrupted);
 }
 
-TEST(LocalCutRecovery, PrecutStationArrivalCannotPretendTheHomeBaselineWasRestored) {
-  auto c=interruptedLocalFeature(false);c->recovery_home_reached=false;c->recovery_station_reached=true;
-  EXPECT_FALSE(markFeatureRecovered(c));EXPECT_TRUE(c->batch_interrupted);
-  EXPECT_EQ(c->feature_plans.front().status,Context::FeaturePlanEntry::Status::Interrupted);
+TEST(LocalCutRecovery, PrecutStationCompletionRestoresOriginalWithoutInventingCutOrHome) {
+  auto c=interruptedLocalFeature(false);c->cut_id="cut";c->recovery_home_reached=false;
+  auto& local=c->local_contexts.at("web");local.localized=false;local.feature_id="web";local.cut_id="cut";
+  RecoverCut::Result result;result.success=true;result.station_reached=true;result.local_context_id="measured";
+  ASSERT_TRUE(applyRecoveryResult(c,result));EXPECT_FALSE(c->recovery_home_reached);
+  ASSERT_TRUE(markFeatureRecovered(c));EXPECT_FALSE(c->batch_interrupted);
+  EXPECT_EQ(c->feature_plans.front().status,Context::FeaturePlanEntry::Status::Ready);
+  EXPECT_EQ(c->feature_plans.front().plan_id,"nominal");EXPECT_TRUE(c->local_contexts.empty());
+  EXPECT_TRUE(c->precut_recovered);EXPECT_FALSE(featureReadyForInspection(c));
+  EXPECT_FALSE(c->feature_recovery.at("web").original_executed);
+  EXPECT_EQ(c->feature_recovery.at("web").last_motion_epoch,0u);
+}
+
+TEST(LocalCutRecovery, FailedFitRetainsUnlocalizedStationIdentityForRecovery) {
+  auto c=interruptedLocalFeature();c->cut_id="cut";c->plan_id="nominal";c->recovery_feature="web";
+  c->local_contexts.clear();c->batch_interrupted=false;
+  Relocalize::Result result;result.motion_started=true;result.success=false;
+  auto& station=result.local_context;station.context_id="nominal/station";station.source_plan_id="nominal";
+  station.cut_id="cut";station.feature_id="web";station.baseline=c->state;station.localized=false;
+  EXPECT_FALSE(applyLocalCutResult(c,result));ASSERT_TRUE(knownInterruptedFeature(c));
+  ASSERT_EQ(c->local_contexts.at("web").context_id,"nominal/station");
+  EXPECT_FALSE(c->local_contexts.at("web").localized);
+  RecoverCut::Result recovered;recovered.success=true;recovered.station_reached=true;recovered.local_context_id=station.context_id;
+  EXPECT_TRUE(applyRecoveryResult(c,recovered));EXPECT_TRUE(markFeatureRecovered(c));
+  EXPECT_FALSE(featureReadyForInspection(c));EXPECT_TRUE(c->precut_recovered);
+}
+
+TEST(LocalCutRecovery, PrecutStationMustMatchSourcePlanAndContext) {
+  auto c=interruptedLocalFeature();c->cut_id="cut";
+  auto& local=c->local_contexts.at("web");local.feature_id="web";local.cut_id="cut";local.localized=false;
+  RecoverCut::Result result;result.success=true;result.station_reached=true;result.local_context_id="measured";
+  local.source_plan_id="unrelated";EXPECT_FALSE(applyRecoveryResult(c,result));
+  local.source_plan_id="nominal";result.local_context_id="unrelated";EXPECT_FALSE(applyRecoveryResult(c,result));
+  result.local_context_id="measured";c->recovery_admitted=false;EXPECT_FALSE(applyRecoveryResult(c,result));
 }
 
 TEST(LocalCutRecovery, PrecutHomeResultRequiresAdmissionAndRestoresTheOriginalPlan) {
@@ -178,7 +209,7 @@ TEST(LocalCutRecovery, PrecutHomeResultRequiresAdmissionAndRestoresTheOriginalPl
   EXPECT_FALSE(applyRecoveryResult(c,result));EXPECT_FALSE(c->recovery_home_reached);
   c->recovery_admitted=true;
   ASSERT_TRUE(applyRecoveryResult(c,result));ASSERT_TRUE(markFeatureRecovered(c));
-  EXPECT_TRUE(c->precut_returned_home);EXPECT_TRUE(c->local_contexts.empty());
+  EXPECT_TRUE(c->precut_recovered);EXPECT_TRUE(c->local_contexts.empty());
   EXPECT_EQ(c->feature_plans.front().plan_id,"nominal");
 }
 
@@ -212,7 +243,7 @@ TEST(LocalCutRecovery, TerminalNoMotionClearsOnlyTheAdapterUncertainty) {
   EXPECT_FALSE(c->feature_recovery["web"].original_executed);
 }
 
-TEST(LocalCutRecovery, FailureBetweenStationAndExecuteStillRequiresReturnHome) {
+TEST(LocalCutRecovery, FailureBetweenStationAndExecuteRetainsRecoveryLineage) {
   auto c=interruptedLocalFeature();c->batch_interrupted=false;
   c->plan_id="adjusted";c->localized_plans.insert("adjusted");c->recovery_feature="web";
   c->local_contexts["web"].source_plan_id="nominal";
@@ -243,15 +274,15 @@ TEST(LocalCutTree, OptionalMeasurementPrecedesOriginalAndRecutAndFailurePrevents
     for(const std::string name:{"InspectProfile","AwaitPlanningReference","WorkpiecePoseValid",
         "CaptureCutEnvironment","PlanCut","SelectRecoveryFeature","AwaitExecutionReady",
         "CutLocalizationReady","RelocalizeCut","ExecuteCut","FeatureReadyForInspection",
-        "InspectKerf","ValidateKerf","KerfVerified","ResidualDetected","PlanRecut",
-        "ExecuteRecut","AllActiveFeaturesVerified"}) {
+        "InspectKerf","ValidateKerf","KerfAccepted","ResidualDetected","PlanRecut",
+        "ExecuteRecut","AllActiveFeaturesAccepted"}) {
       factory.registerSimpleAction(name,[&,name](BT::TreeNode&) {
         calls.push_back(name);bool ok=true;
         if(name=="CutLocalizationReady") ok=localized;
         if(name=="RelocalizeCut") {ok=successful;localized=successful;}
         if(name=="ExecuteCut") {EXPECT_TRUE(localized);executed=true;}
         if(name=="FeatureReadyForInspection") ok=executed;
-        if(name=="KerfVerified") ok=verified;
+        if(name=="KerfAccepted") ok=verified;
         if(name=="PlanRecut") localized=!enabled;
         if(name=="ExecuteRecut") {EXPECT_TRUE(localized);verified=true;}
         return ok?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
@@ -284,4 +315,53 @@ TEST(ProfileInspectionPolicy, GoalParametersRejectInvalidCountsAndRanges) {
   EXPECT_FALSE(validProfileInspectionSettings(int64_t{1}<<32,3,0.75,0.4));
   EXPECT_FALSE(validProfileInspectionSettings(3,3,0.0,0.4));
   EXPECT_FALSE(validProfileInspectionSettings(3,3,0.75,std::numeric_limits<double>::infinity()));
+}
+
+TEST(KerfOperationalVerdict, AcceptedDoesNotClaimSeparationAndNegativeBinRequestsRecut) {
+  auto c=liveAdmission();c->cut_id="cut";c->state.execution_version=9;
+  recovery::Evidence e;e.use_kerf_support=true;e.registration_valid=true;e.cut_id="cut";
+  e.execution_version=9;e.required_segments={"web"};
+  hb_robot_interfaces::msg::KerfIdentification id;id.cut_id="cut";id.feature_id="web";
+  id.source_plan_id="actual";id.source_execution_version=8;id.inspection_id=42;id.frames=1;
+  id.acceptance_threshold=.8;id.laser_complete=true;
+  hb_robot_interfaces::msg::KerfIdentificationBin b;b.s0=0;b.s1=1;b.process_coverage=b.gap_coverage=1;
+  b.process_support=b.gap_support=b.combined_support=1;b.verdict=b.KERF;id.bins={b};e.identifications={id};
+  auto v=recovery::evaluateFeature(e,c->state,"cut","web",8);
+  EXPECT_EQ(v.status,recovery::State::KERF_ACCEPTED);EXPECT_TRUE(recovery::accepted(v.status));
+  recovery::FeatureRecoveryState ledger;ledger.evidence=e;ledger.last_motion_epoch=8;
+  EXPECT_TRUE(ledger.accepted(c->state,"cut","web"));EXPECT_FALSE(ledger.verified(c->state,"cut","web"));
+  e.identifications[0].bins[0].process_support=0;e.identifications[0].bins[0].verdict=b.NO_SUPPORT;
+  v=recovery::evaluateFeature(e,c->state,"cut","web",8);EXPECT_EQ(v.status,recovery::State::RECUT_REQUIRED);
+  ASSERT_EQ(v.residuals.size(),1u);EXPECT_EQ(v.residuals[0].segment_id,"web");
+  e.identifications[0].bins[0].process_support=std::numeric_limits<double>::quiet_NaN();
+  e.identifications[0].bins[0].process_coverage=0;e.identifications[0].bins[0].verdict=b.UNKNOWN;
+  v=recovery::evaluate(e,c->state,"cut");
+  EXPECT_EQ(v.status,recovery::State::RECUT_REQUIRED);
+  const auto intervals=recovery::repairIntervals(v.residuals);ASSERT_EQ(intervals.size(),1u);
+  EXPECT_DOUBLE_EQ(intervals[0].s0,0.);EXPECT_DOUBLE_EQ(intervals[0].s1,1.);
+  e.execution_version=8;
+  EXPECT_EQ(recovery::evaluate(e,c->state,"cut").status,recovery::State::INVALID_OBSERVATION);
+  e.execution_version=9;
+  e.identifications[0].pose_version=999;
+  EXPECT_EQ(recovery::evaluate(e,c->state,"cut").status,recovery::State::INVALID_OBSERVATION);
+}
+
+TEST(KerfOperationalVerdict, NegativeBinsSurviveUnknownNeighborsAndStaySeparateAcrossGreen) {
+  auto c=liveAdmission();c->state.execution_version=9;
+  recovery::Evidence e;e.use_kerf_support=true;e.registration_valid=true;e.cut_id="cut";
+  e.execution_version=9;e.required_segments={"web"};
+  hb_robot_interfaces::msg::KerfIdentification id;id.cut_id="cut";id.feature_id="web";
+  id.source_plan_id="actual";id.source_execution_version=8;id.inspection_id=42;id.frames=1;
+  id.acceptance_threshold=.8;id.laser_complete=true;
+  for(int i=0;i<5;++i) {
+    hb_robot_interfaces::msg::KerfIdentificationBin b;b.s0=i/5.;b.s1=(i+1)/5.;
+    b.gap_coverage=b.gap_support=1;
+    b.process_coverage=i==0?0:1;b.process_support=i==0?NAN:i==3?1:0;
+    b.verdict=i==0?b.UNKNOWN:i==3?b.KERF:b.NO_SUPPORT;id.bins.push_back(b);
+  }
+  e.identifications={id};const auto v=recovery::evaluateFeature(e,c->state,"cut","web",8);
+  ASSERT_EQ(v.status,recovery::State::RECUT_REQUIRED);ASSERT_EQ(v.residuals.size(),4u);
+  auto intervals=recovery::repairIntervals(v.residuals);ASSERT_EQ(intervals.size(),2u);
+  EXPECT_DOUBLE_EQ(intervals[0].s0,0.);EXPECT_DOUBLE_EQ(intervals[0].s1,.6);
+  EXPECT_DOUBLE_EQ(intervals[1].s0,.8);EXPECT_DOUBLE_EQ(intervals[1].s1,1.);
 }

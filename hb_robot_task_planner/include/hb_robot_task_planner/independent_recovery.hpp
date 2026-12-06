@@ -14,6 +14,8 @@ inline std::string recoveryIntervalSummary(const std::vector<recovery::Interval>
 
 inline const char* recoveryVerdictName(uint8_t status) {
   switch(status) {
+    case recovery::State::KERF_ACCEPTED: return "KERF_ACCEPTED";
+    case recovery::State::RECUT_REQUIRED: return "RECUT_REQUIRED";
     case recovery::State::VERIFIED: return "VERIFIED";
     case recovery::State::RESIDUAL_MATERIAL: return "RESIDUAL_MATERIAL";
     case recovery::State::INCONCLUSIVE: return "INCONCLUSIVE";
@@ -67,7 +69,10 @@ inline bool applyRecoveryResult(const std::shared_ptr<Context>& context,const Re
   if(result.station_reached) {
     const auto local=context->local_contexts.find(context->interrupted_feature_id);
     const auto& feature=context->feature_recovery.at(context->interrupted_feature_id);
-    if(!feature.original_executed || local==context->local_contexts.end() || !local->second.localized ||
+    if(local==context->local_contexts.end() ||
+        (!feature.localization_interrupted && (!feature.original_executed || !local->second.localized)) ||
+        (feature.localization_interrupted && (feature.localization_source_plan.empty() ||
+            local->second.source_plan_id!=feature.localization_source_plan)) ||
         result.local_context_id.empty() || result.local_context_id!=local->second.context_id ||
         local->second.feature_id!=context->interrupted_feature_id || local->second.cut_id!=context->cut_id)
       return false;
@@ -84,17 +89,19 @@ inline bool markFeatureRecovered(const std::shared_ptr<Context>& context) {
     if (entry.feature_id != context->interrupted_feature_id) continue;
     auto& feature = context->feature_recovery.at(entry.feature_id);
     const bool before_cut=feature.localization_interrupted && !feature.original_executed;
-    if(before_cut && (feature.localization_source_plan.empty() || !context->recovery_home_reached)) return false;
+    if(before_cut && feature.localization_source_plan.empty()) return false;
     entry.status = Context::FeaturePlanEntry::Status::RecoveredPendingInspection;
     entry.message = "Recovery motion completed; cut outcome awaits inspection";
     if(before_cut) {
-      entry.message="Pre-cut motion recovered at home; no cut was executed";
+      entry.message=context->recovery_station_reached ?
+          "Pre-cut motion recovered at saved station; fresh relocalization required" :
+          "Pre-cut motion recovered at home; no cut was executed";
       entry.status=feature.localization_rejected ? Context::FeaturePlanEntry::Status::Rejected : Context::FeaturePlanEntry::Status::Ready;
       entry.plan_id=feature.localization_source_plan;
       feature.original_plan_id=entry.plan_id;
       feature.local_context_id.clear();
       context->local_contexts.erase(entry.feature_id);
-      context->precut_returned_home=true;
+      context->precut_recovered=true;
       context->execution_uncertain=false;
     }
     feature.localization_interrupted=false;feature.localization_rejected=false;
@@ -143,7 +150,7 @@ inline bool advanceRejectedRecoveryFeature(const std::shared_ptr<Context>& conte
   return true;
 }
 
-inline bool allActiveFeaturesVerified(const std::shared_ptr<Context>& context) {
+inline bool allActiveFeaturesVerified(const std::shared_ptr<Context>& context,bool operational=false) {
   const auto state=context->snapshot();
   if(context->required_segments.empty()) return false;
   for(const auto& name:context->required_segments) {
@@ -154,11 +161,17 @@ inline bool allActiveFeaturesVerified(const std::shared_ptr<Context>& context) {
         entry->status==Context::FeaturePlanEntry::Status::Rejected))
       continue;
     const auto it=context->feature_recovery.find(name);
-    if(it==context->feature_recovery.end() || !it->second.verified(state,context->cut_id,name)) return false;
+    if(it==context->feature_recovery.end() || !(operational?it->second.accepted(state,context->cut_id,name):it->second.verified(state,context->cut_id,name))) return false;
   }
   return true;
 }
 
+inline bool allActiveFeaturesAccepted(const std::shared_ptr<Context>& context) {
+  return allActiveFeaturesVerified(context,true);
+}
+inline bool allFeaturesAccepted(const std::shared_ptr<Context>& context) {
+  return !hasDeferredFeatures(context) && !hasRejectedFeatures(context) && allActiveFeaturesAccepted(context);
+}
 inline bool allFeaturesVerified(const std::shared_ptr<Context>& context) {
   return !hasDeferredFeatures(context) && !hasRejectedFeatures(context) && allActiveFeaturesVerified(context);
 }
@@ -214,7 +227,7 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     const auto* f=active();
     const auto& evidence=(context->independent_batch && f)?f->evidence:context->evidence;
     const auto& v=context->verdict;
-    const auto intervals=v.status==recovery::State::RESIDUAL_MATERIAL?
+    const auto intervals=recovery::repairRequired(v.status)?
         recovery::repairIntervals(v.residuals):std::vector<recovery::Interval>{};
     const auto summary=recoveryIntervalSummary(intervals);
     const auto key=context->cut_id+"/"+context->recovery_feature+"/"+
@@ -223,6 +236,17 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
         std::to_string(v.status)+"/"+summary+"/"+v.reason;
     if(*last_kerf_report!=key) {
       *last_kerf_report=key;
+      if(evidence.use_kerf_support) {
+        size_t kerf=0,no_support=0,unknown=0;
+        for(const auto& id:evidence.identifications) for(const auto& bin:id.bins) {
+          kerf+=bin.verdict==bin.KERF;no_support+=bin.verdict==bin.NO_SUPPORT;unknown+=bin.verdict==bin.UNKNOWN;
+        }
+        RCLCPP_INFO(node->get_logger(),
+            "[KERF VERDICT] cut=%s feature=%s execution=%llu status=%s kerf_bins=%zu no_support_bins=%zu unknown_bins=%zu repair_intervals={%s} reason='%s' score_semantics=coverage_index through_thickness=NOT_ASSESSED",
+            context->cut_id.c_str(),context->recovery_feature.c_str(),
+            static_cast<unsigned long long>(evidence.execution_version),recoveryVerdictName(v.status),
+            kerf,no_support,unknown,summary.c_str(),v.reason.c_str());
+      } else
       RCLCPP_INFO(node->get_logger(),
           "[KERF VERDICT] cut=%s feature=%s execution=%llu status=%s observed=%.3f open=%.3f unknown=%.3f residual_bins=%zu repair_intervals={%s} reason='%s' confidence_semantics=rule_flag_not_probability",
           context->cut_id.c_str(),context->recovery_feature.c_str(),
@@ -236,13 +260,16 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     }
     // Only new, valid geometric evidence resolves an interrupted cut outcome.
     if (featureReadyForInspection(context) && !context->batch_interrupted &&
-        (context->verdict.status==recovery::State::VERIFIED ||
-         context->verdict.status==recovery::State::RESIDUAL_MATERIAL))
+        (recovery::accepted(context->verdict.status) ||
+         recovery::repairRequired(context->verdict.status)))
       context->execution_uncertain=false;
     return context->verdict.status!=recovery::State::INVALID_OBSERVATION;
   });
+  condition("KerfAccepted",[=]{return recovery::accepted(verdict().status);});
+  condition("AllActiveFeaturesAccepted",[=]{return allActiveFeaturesAccepted(context);});
+  condition("AllFeaturesAccepted",[=]{return allFeaturesAccepted(context);});
   condition("KerfVerified",[=]{return verdict().status==recovery::State::VERIFIED;});
-  condition("ResidualDetected",[=]{return verdict().status==recovery::State::RESIDUAL_MATERIAL;});
+  condition("ResidualDetected",[=]{return recovery::repairRequired(verdict().status);});
   condition("KerfInconclusive",[=]{return verdict().status==recovery::State::INCONCLUSIVE;});
   condition("AllFeaturesVerified",[=]{return allFeaturesVerified(context);});
   condition("AllActiveFeaturesVerified",[=]{return allActiveFeaturesVerified(context);});
@@ -252,7 +279,7 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
   factory.registerBuilder<hb_robot_task_planner::ForEachPending>("ForEachRecoveryFeature",
     [=](const auto& name,const auto& config) {
       return std::make_unique<hb_robot_task_planner::ForEachPending>(name,config,[=] {
-        return !allActiveFeaturesVerified(context);
+        return !allActiveFeaturesAccepted(context);
       },[=] {
         const auto feature=context->recovery_feature;
         if (!advanceRejectedRecoveryFeature(context)) return false;
@@ -279,15 +306,15 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     // historical by later executions. Every final verdict uses the live epoch.
     for(auto& entry:context->feature_plans)
       if(entry.feature_id==context->recovery_feature && (entry.status==Status::Completed || entry.status==Status::RecoveredPendingInspection) &&
-         !context->feature_recovery.at(entry.feature_id).verified(state,context->cut_id,entry.feature_id)) return choose(entry);
+         !context->feature_recovery.at(entry.feature_id).accepted(state,context->cut_id,entry.feature_id)) return choose(entry);
     for(auto& entry:context->feature_plans)
       if(entry.status==Status::RecoveredPendingInspection &&
-         !context->feature_recovery.at(entry.feature_id).verified(state,context->cut_id,entry.feature_id)) return choose(entry);
+         !context->feature_recovery.at(entry.feature_id).accepted(state,context->cut_id,entry.feature_id)) return choose(entry);
     for(auto& entry:context->feature_plans)
       if(entry.status==Status::Ready && !context->feature_recovery.at(entry.feature_id).original_executed)
         return choose(entry);
     for(auto& entry:context->feature_plans)
-      if((entry.status==Status::Completed || entry.status==Status::RecoveredPendingInspection) && !context->feature_recovery.at(entry.feature_id).verified(state,context->cut_id,entry.feature_id)) return choose(entry);
+      if((entry.status==Status::Completed || entry.status==Status::RecoveredPendingInspection) && !context->feature_recovery.at(entry.feature_id).accepted(state,context->cut_id,entry.feature_id)) return choose(entry);
     context->last_error="Unplanned, rejected or interrupted features require operator recovery";
     return BT::NodeStatus::FAILURE;
   });
@@ -328,7 +355,7 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     if(!context->independent_batch) return old_plan_goal(goal,true);
     auto* f=active();const auto state=context->snapshot();const auto v=verdict();
     if(!featureReadyForInspection(context) || !f || f->original_plan_id.empty() ||
-       v.status!=recovery::State::RESIDUAL_MATERIAL || !context->authorized(state) ||
+       !recovery::repairRequired(v.status) || !context->authorized(state) ||
        !context->captured_scene ||
        !recovery::sameVersions(state,*context->captured_scene) ||
        state.cut_environment_id!=context->captured_scene->cut_environment_id) return false;

@@ -3,6 +3,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <functional>
 
 namespace hb_robot {
 // A separate executor alone still shares the parent's middleware participant.
@@ -28,7 +29,12 @@ public:
     executor_->add_node(node_);
   }
   rclcpp::Node& node() { return *node_; }
-  void start() { thread_ = std::thread([this] { executor_->spin(); }); }
+  void start(std::function<void()> initialize_thread = {}) {
+    thread_ = std::thread([this, initialize_thread] {
+      if (initialize_thread) initialize_thread();
+      executor_->spin();
+    });
+  }
   void stop() {
     executor_->cancel();
     // One-shot receiver: close its context too, so an immediate stop cannot

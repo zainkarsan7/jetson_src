@@ -15,8 +15,8 @@ public:
   KerfProcessRecorder(History history,std::function<Sample()> sample)
       :history_(std::move(history)),sample_(std::move(sample)) {}
   ~KerfProcessRecorder(){stop();}
+  void markDispatched() noexcept { history_.arm_cut_requested=true; }
   void start() noexcept {
-    history_.arm_cut_requested=true;
     try {
       worker_=std::thread([this] {
         while(true) {
@@ -38,7 +38,9 @@ public:
     requestStop();
     if(worker_.joinable()) worker_.join();
   }
-  const History& finish(){stop();return history_;}
+  const History& finish(bool attempt_finished=false,bool motion_finished=false){
+    stop();history_.attempt_finished=attempt_finished;history_.motion_finished=motion_finished;return history_;
+  }
 private:
   History history_;std::function<Sample()> sample_;
   std::thread worker_;std::mutex mutex_;std::condition_variable cv_;bool stopped_=false;

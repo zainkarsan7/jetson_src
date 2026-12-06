@@ -24,7 +24,7 @@
           <InspectKerf />
           <ValidateKerf />
           <Fallback>
-            <KerfVerified />
+            <KerfAccepted />
             <Sequence>
               <ResidualDetected />
               <WorkpiecePoseValid />
@@ -35,7 +35,7 @@
               <ExecuteRecut />
               <InspectKerf />
               <ValidateKerf />
-              <KerfVerified />
+              <KerfAccepted />
             </Sequence>
           </Fallback>
         </Sequence>

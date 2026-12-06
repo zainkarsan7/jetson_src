@@ -1,0 +1,100 @@
+"""Real ROS message types, but no ROS context, publishers, executor or network."""
+from pathlib import Path
+import sys, math, copy, unittest
+import numpy as np
+import rclpy
+from rclpy.serialization import serialize_message, deserialize_message
+from hb_robot_interfaces.msg import KerfObservation,KerfProcessHistory,KerfProcessSample,CutInterval,KerfLaserProfile,KerfLaserBin,KerfIdentification
+from geometry_msgs.msg import Point,Vector3
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+from kerf_inprocess import InProcessKerf, TOPICS
+from kerf_identification_engine import ns
+
+def stamp(t):
+ from builtin_interfaces.msg import Time
+ return Time(sec=int(t),nanosec=int(round((t-int(t))*1e9)))
+
+def fixture():
+    ob=KerfObservation();ob.header.frame_id='world';ob.cut_id='cut';ob.feature_name='web';ob.inspection_id=42
+    ob.source_plan_id='plan';ob.source_execution_version=5;ob.geometry_version=2;ob.pose_version=3;ob.cut_pose.orientation.w=1.
+    ob.feature_start.x=-.04;ob.feature_end.x=.04;ob.feature_inward.y=-1.
+    interval=CutInterval(segment_id='web',s0=0.,s1=1.);ob.attempted_intervals=[interval]
+    ob.camera_pose.header.frame_id='world';ob.camera_pose.child_frame_id='rgb'
+    ob.camera_pose.transform.translation.y=.3;ob.camera_pose.transform.rotation.x=math.sqrt(.5);ob.camera_pose.transform.rotation.w=math.sqrt(.5)
+    info=ob.camera_info;info.width=320;info.height=240;info.k=[300.,0.,160.,0.,300.,120.,0.,0.,1.];info.header.frame_id='rgb'
+    u,v=np.meshgrid(np.arange(320),np.arange(240));shade=.8-.65*np.exp(-.5*((v-132.5)/.9)**2)
+    rgb=np.uint8(np.repeat(shade[:,:,None],3,axis=2)*255);depth=np.float32(.314+.002*np.exp(-.5*((v-132.5)/.9)**2))
+    for m,data,encoding in [(ob.rgb,rgb,'rgb8'),(ob.depth,depth,'32FC1')]:
+     m.width=320;m.height=240;m.step=data.strides[0];m.encoding=encoding;m.header.frame_id='rgb';m.data=data.tobytes()
+    h=KerfProcessHistory();h.header.frame_id='world';h.header.stamp=stamp(1);h.cut_id='cut';h.plan_id='plan';h.feature_id='web'
+    h.execution_version=5;h.geometry_version=2;h.pose_version=3;h.feature_geometry_valid=True;h.attempt_finished=True;h.motion_finished=True;h.arm_cut_requested=True
+    h.cut_pose=ob.cut_pose;h.feature_start=ob.feature_start;h.feature_end=ob.feature_end;h.feature_inward=ob.feature_inward;h.attempted_intervals=[interval]
+    for i,x in enumerate(np.linspace(-.04,.04,81)):
+     t=2+i*.1;m=KerfProcessSample();m.stamp=stamp(t);m.joint_stamp=stamp(t-.01);m.io_stamp=stamp(t-.01)
+     m.position_valid=m.io_valid=m.output_on=m.transfer=m.cutting_state=m.analog_valid=True;m.analog_domain=1;m.analog_input_value=3.5
+     m.tcp_position=Point(x=float(x),y=.01,z=0.);m.torch_axis=Vector3(x=0.,y=-1.,z=0.);h.samples.append(m)
+    p=KerfLaserProfile();p.header.frame_id='world';p.inspection_id=42;p.cut_id='cut';p.feature_id='web';p.source_plan_id='plan';p.source_execution_version=5
+    p.geometry_version=2;p.pose_version=3;p.sweep_completed=p.registration_valid=True
+    for i in range(40):
+     b=KerfLaserBin();b.interval=CutInterval(segment_id='web',s0=i/40,s1=(i+1)/40);b.sample_cells=3
+     b.cell_valid_readings=[1,1,1];b.cell_no_edge_readings=[0,0,0];b.cell_median_width_m=[.0016]*3;p.bins.append(b)
+    ob.header.stamp=stamp(20);ob.rgb.header.stamp=ob.header.stamp;ob.depth.header.stamp=ob.header.stamp
+    return ob,h,p
+
+class LocalInferenceTests(unittest.TestCase):
+    def setUp(self):
+        self.core=InProcessKerf(str(Path(__file__).resolve().parents[1]/'config/kerf_identification.yaml'))
+        self.ob,self.h,self.laser=fixture()
+    def call(self,op,msg=None,histories=(),enabled=()):
+        results,out,logs=self.core.call(op,None if msg is None else serialize_message(msg),
+            [serialize_message(h) for h in histories],list(enabled))
+        return [deserialize_message(x,KerfIdentification) for x in results],dict(out),logs
+    def frames(self):
+        for i in range(3):
+            self.ob.header.stamp=stamp(20+i)
+            results,_,_=self.call('observation',self.ob,[self.h] if i==0 else [])
+        return results[-1]
+    def test_no_ros_context_needed_and_laser_is_local(self):
+        self.assertFalse(rclpy.ok())
+        result=self.frames();self.assertEqual(result.frames,3)
+        self.assertTrue(all(b.verdict==b.UNKNOWN for b in result.bins))
+        results,out,_=self.call('laser',self.laser,enabled=TOPICS)
+        self.assertEqual(results[-1].identification,'KERF')
+        self.assertTrue(all(b.verdict==b.KERF for b in results[-1].bins))
+        self.assertIn('/inspect_cut_server/diagnostics/pixel_overlay/compressed',out)
+        self.laser.bins[10].cell_valid_readings=[0,0,0]
+        self.laser.bins[10].cell_no_edge_readings=[1,1,1]
+        self.laser.bins[10].cell_median_width_m=[float('nan')]*3
+        results,_,_=self.call('laser',self.laser)
+        self.assertEqual(results[-1].bins[10].verdict,2)
+        self.assertEqual(results[-1].bins[9].verdict,1)
+        self.assertFalse(rclpy.ok())
+    def test_no_image_trace_and_known_no_process_recut_full_line(self):
+        self.h.arm_cut_requested=False;self.h.samples=[]
+        self.ob.rgb.data=bytes([180])*(320*240*3)
+        result=self.frames()
+        self.assertTrue(all(not b.trace_located and b.verdict==b.NO_SUPPORT for b in result.bins))
+        self.assertEqual(result.bins[0].s0,0.);self.assertEqual(result.bins[-1].s1,1.)
+        self.assertTrue(all(b.process_coverage>.999 and b.process_support==0 for b in result.bins))
+    def test_missing_history_is_unknown_not_measured_zero(self):
+        result=self.call('observation',self.ob)[0][-1]
+        self.assertTrue(all(b.verdict==b.UNKNOWN for b in result.bins))
+    def test_late_rviz_can_receive_markers_without_image_subscribers(self):
+        _,out,_=self.call('observation',self.ob)
+        self.assertIn('/inspect_cut_server/diagnostics/bins',out)
+        self.assertNotIn('/kerf_identification/pixel_overlay/compressed',out)
+    def test_exact_exposure_is_counted_once_and_errors_are_synchronous(self):
+        self.call('observation',self.ob)
+        result=self.call('observation',self.ob)[0][-1];self.assertEqual(result.frames,1)
+        self.ob.header.stamp=stamp(21);self.ob.depth.width=319
+        with self.assertRaises(ValueError):self.call('observation',self.ob)
+    def test_old_feature_update_cannot_replace_current_overlay(self):
+        self.frames();old=copy.deepcopy(self.laser)
+        self.ob.inspection_id=43;self.ob.feature_name='next_flange';self.ob.header.stamp=stamp(30)
+        self.call('observation',self.ob,enabled=TOPICS)
+        _,out,_=self.call('laser',old,enabled=TOPICS)
+        from visualization_msgs.msg import MarkerArray
+        markers=deserialize_message(out['/inspect_cut_server/diagnostics/bins'],MarkerArray)
+        self.assertTrue(all(not m.ns or m.ns.startswith('next_flange/') for m in markers.markers))
+
+if __name__=='__main__':unittest.main()

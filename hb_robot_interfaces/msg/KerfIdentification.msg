@@ -13,8 +13,11 @@ string identification
 string process_status
 float64 trace_fraction
 float64 longest_trace_fraction
-# Always NOT_ASSESSED. This message never authorizes separation or recutting.
+# Always NOT_ASSESSED. Operational support may nominate recut intervals; never verifies separation.
 string through_thickness
 string voltage_source
 bool voltage_scoring_enabled
 KerfIdentificationBin[] bins
+float64 acceptance_threshold
+bool laser_complete
+bool process_complete

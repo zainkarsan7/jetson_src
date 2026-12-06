@@ -29,10 +29,11 @@ inline bool applyLocalCutResult(const std::shared_ptr<Context>& context,const Re
     const bool recut=feature.recut_plan_id==submitted;
     const auto live=context->snapshot();
     const auto& measured=result.local_context;
-    const bool measured_identity=measured.localized && !measured.context_id.empty() &&
+    const bool station_identity=!measured.context_id.empty() &&
         measured.source_plan_id==submitted && measured.cut_id==context->cut_id &&
         measured.feature_id==entry->feature_id && recovery::sameVersions(measured.baseline,live) &&
         measured.baseline.scene_id==live.scene_id && measured.baseline.cut_environment_id==live.cut_environment_id;
+    const bool measured_identity=measured.localized && station_identity;
     if(result.success) {
       const auto& c=result.local_context;
       if(result.plan_id.empty() || !measured_identity) {
@@ -62,7 +63,9 @@ inline bool applyLocalCutResult(const std::shared_ptr<Context>& context,const Re
       return true;
     }
     if(result.motion_started) {
-      if(measured_identity) {
+      // A failed acquisition still identifies the saved recovery station. It
+      // is not a localized estimate and must never authorize an adjusted cut.
+      if(station_identity) {
         context->local_contexts[entry->feature_id]=measured;
         feature.local_context_id=measured.context_id;
       }

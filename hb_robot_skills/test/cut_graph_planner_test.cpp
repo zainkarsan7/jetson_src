@@ -382,3 +382,39 @@ TEST_F(CutGraphPlannerTest, MixedRouteUsesHomeOnlyAtExpensiveBoundary) {
     EXPECT_DOUBLE_EQ(result->cuts[1].transit_in.trajectory_.joint_trajectory.points.front().positions.front(),0.0);
     EXPECT_DOUBLE_EQ(result->cuts[2].transit_in.trajectory_.joint_trajectory.points.front().positions.front(),2.0);
 }
+
+TEST_F(CutGraphPlannerTest, TiltedAxisKeepsSurfaceLineWithoutRelaxingPositionTolerance) {
+  auto u=urdf::parseURDF(R"(<robot name="xyz"><link name="base"/><link name="x"/><link name="y"/><link name="z"/><link name="tip"/>
+    <joint name="jx" type="prismatic"><parent link="base"/><child link="x"/><axis xyz="1 0 0"/><limit lower="-1" upper="1" effort="10" velocity="1"/></joint>
+    <joint name="jy" type="prismatic"><parent link="x"/><child link="y"/><axis xyz="0 1 0"/><limit lower="-1" upper="1" effort="10" velocity="1"/></joint>
+    <joint name="jz" type="prismatic"><parent link="y"/><child link="z"/><axis xyz="0 0 1"/><limit lower="-1" upper="1" effort="10" velocity="1"/></joint>
+    <joint name="tilt" type="fixed"><parent link="z"/><child link="tip"/><origin rpy="0 0.47 0"/></joint></robot>)");
+  auto s=std::make_shared<srdf::Model>();ASSERT_TRUE(s->initString(*u,R"(<robot name="xyz"><group name="arm"><chain base_link="base" tip_link="tip"/></group></robot>)"));
+  model=std::make_shared<moveit::core::RobotModel>(u,s);
+  const auto make_state=[&](double x,double y) {
+    moveit::core::RobotState q(model);q.setToDefaultValues();q.setVariablePosition("jx",x);
+    q.setVariablePosition("jy",y);q.setVariablePosition("jz",.01);q.update();return q;
+  };
+  const auto make_plan=[&](const std::vector<moveit::core::RobotState>& states) {
+    CutGraphPlanner::Plan p;moveit::core::robotStateToRobotStateMsg(states.front(),p.start_state_);
+    auto& jt=p.trajectory_.joint_trajectory;jt.joint_names={"jx","jy","jz"};
+    for(const auto& q:states) {trajectory_msgs::msg::JointTrajectoryPoint w;
+      for(const auto& n:jt.joint_names) w.positions.push_back(q.getVariablePosition(n));jt.points.push_back(w);}
+    return p;
+  };
+  CutPlan cuts;cuts.segments.resize(1);auto& seg=cuts.segments.front();seg.standoff=.01;seg.pos_tol=.003;
+  seg.start_pose.translation()=Eigen::Vector3d(0,0,.01);seg.approach_pose=seg.start_pose;
+  seg.end_pose.translation()=Eigen::Vector3d(0,.05,.01);seg.retract_pose=seg.end_pose;
+  CutGraphPlanner::Options options;options.tcp_link="tip";
+  for(int variant:{0,1,2}) {
+    const double x=variant==0?0:.01*std::tan(.47);
+    auto a=make_state(x,0),b=make_state(x,.05),mid=make_state(x+(variant==2?.006:0),.025);
+    ProcessCandidate c;c.entry=std::make_shared<moveit::core::RobotState>(a);c.exit=std::make_shared<moveit::core::RobotState>(b);
+    c.approach={c.entry};c.cut={c.entry,c.exit};c.retract={c.exit};c.score=0;
+    CutGraphPlanner planner(model,"arm",[&](const auto& from,const auto& to)->std::optional<CutGraphPlanner::Plan>{return make_plan({from,to});},
+      [&](const auto&,const auto&)->std::optional<SegmentMotionPlan>{return SegmentMotionPlan{make_plan({a,a}),make_plan({a,mid,b}),make_plan({b,b})};},options);
+    // Normal-only TCP placement misses surface target; axis-aware passes;
+    // interior overshoot still fails, even when both endpoints are correct.
+    EXPECT_EQ(planner.plan(cuts,{{c}},a,"tilted","test").has_value(),variant==1);
+  }
+}

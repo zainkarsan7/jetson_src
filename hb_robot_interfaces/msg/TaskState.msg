@@ -41,3 +41,5 @@ uint8 VERIFIED=2
 uint8 RESIDUAL_MATERIAL=3
 uint8 kerf_status
 CutInterval[] residual_intervals
+uint8 KERF_ACCEPTED=4
+uint8 RECUT_REQUIRED=5

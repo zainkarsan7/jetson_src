@@ -2,6 +2,7 @@
 #include "hb_robot_skills/kerf_process_recorder.hpp"
 #include "hb_robot_skills/cut_relocalizer.hpp"
 #include "hb_robot_skills/isolated_callback_node.hpp"
+#include "hb_robot_skills/isolated_service_executor.hpp"
 #include <hb_robot_interfaces/action/relocalize_cut.hpp>
 #include "hb_robot_skills/robot_stationary_window.hpp"
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <vector>
 #include <future>
+#include <functional>
 #include <moveit/move_group_interface/move_group_interface.h>
 #include <moveit_msgs/msg/move_it_error_codes.hpp>
 #include <moveit_msgs/msg/display_trajectory.hpp>
@@ -26,6 +28,7 @@
 #include "hb_robot_interfaces/srv/clear_torch_fault.hpp"
 #include "hb_robot_interfaces/action/recover_cut.hpp"
 #include "hb_robot_interfaces/msg/cut_inspection_seeds.hpp"
+#include "hb_robot_interfaces/msg/cut_axis_trajectory.hpp"
 #include "hb_robot_interfaces/srv/approve_motion.hpp"
 #include "hb_robot_interfaces/action/cut_profile.hpp"
 #include "hb_robot_perception/profile_library.hpp"
@@ -281,7 +284,8 @@ bool latchObservedMotionStop(const char* reason);
         double transit_acceleration_scaling_ = 0.01;
 
         std::atomic<bool> cut_stop_requested_{false};
-        bool setFlapClosed(bool closed);
+        bool setFlapClosed(bool closed, const std::function<bool()>& canceled);
+        rclcpp::CallbackGroup::SharedPtr flap_reply_group_;
         rclcpp::Client<std_srvs::srv::SetBool>::SharedPtr flap_client_;
         std::chrono::milliseconds flap_travel_time_{500};
         std::unique_ptr<TorchController> torch_controller_;
@@ -365,6 +369,7 @@ bool latchObservedMotionStop(const char* reason);
         rclcpp::Publisher<moveit_msgs::msg::DisplayTrajectory>::SharedPtr batch_traj_pub_;
         rclcpp::Publisher<moveit_msgs::msg::DisplayRobotState>::SharedPtr debug_robot_pub_;
         rclcpp::Publisher<hb_robot_interfaces::msg::CutInspectionSeeds>::SharedPtr inspection_seeds_pub_;
+        rclcpp::Publisher<hb_robot_interfaces::msg::CutAxisTrajectory>::SharedPtr axis_trajectory_pub_;
         rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
             collision_debug_pub_;
 
@@ -395,7 +400,7 @@ uint64_t height_callback_count_{0}, height_rejected_count_{0};
 HeightClock::time_point height_last_callback_{};
 double height_callback_gap_ms_{0.0}, height_max_callback_gap_ms_{0.0};
 
-rclcpp::CallbackGroup::SharedPtr height_callbacks_;
+std::unique_ptr<hb_robot_skills::IsolatedServiceExecutor> height_service_receiver_;
 rclcpp::CallbackGroup::SharedPtr height_recovery_callbacks_;
 rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr height_reset_home_service_;
 // Protected by height_mutex_; STOP replies must drain before RESET/HOME.

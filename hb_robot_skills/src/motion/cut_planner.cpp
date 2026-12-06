@@ -1,4 +1,5 @@
 #include "hb_robot_skills/motion/planning_budget.hpp"
+#include "hb_robot_skills/motion/torch_axis_geometry.hpp"
 #include "hb_robot_skills/motion/cut_planner.hpp"
 #include "hb_robot_skills/motion/named_cut_posture.hpp"
 #include "moveit/kinematic_constraints/kinematic_constraint.h"
@@ -260,15 +261,20 @@ std::vector<RobotWorkpieceContact>& contacts)const{
 
 
 bool CutPlanner::refineCollision(moveit::core::RobotState& candidate,
-    const Eigen::Isometry3d& nominal_tcp_pose,
+    const Eigen::Isometry3d& nominal_tcp_pose, double normal_clearance,
     const moveit_msgs::msg::Constraints& constraints,
     const collision_detection::CollisionResult& collision_state,
     const planning_scene::PlanningSceneConstPtr& p_scene) const
 {
     kinematic_constraints::KinematicConstraintSet constraint_set(robot_model_);
-    if (!constraint_set.add(constraints, p_scene->getTransforms())) return false;
+    auto orientation_only=constraints;orientation_only.position_constraints.clear();
+    if (!constraint_set.add(orientation_only, p_scene->getTransforms())) return false;
+    const double position_tolerance=constraints.position_constraints.front().constraint_region.primitives.front().dimensions.front();
     const auto admissible = [&](const moveit::core::RobotState& state) {
-        return state.satisfiesBounds(joint_model_group_) && constraint_set.decide(state).satisfied;
+        const auto& tcp=state.getGlobalLinkTransform(plasma_link_);
+        const auto equivalent=normalOffsetPoint(tcp,nominal_tcp_pose.translation()-normal_clearance*nominal_tcp_pose.linear().col(2),nominal_tcp_pose.linear().col(2));
+        return equivalent && (*equivalent-nominal_tcp_pose.translation()).norm()<=position_tolerance &&
+            state.satisfiesBounds(joint_model_group_) && constraint_set.decide(state).satisfied;
     };
     const auto merit = [](const collision_detection::CollisionResult& collision) {
         if (!collision.collision) return 0.0;
@@ -293,9 +299,10 @@ bool CutPlanner::refineCollision(moveit::core::RobotState& candidate,
         std::optional<moveit::core::RobotState> best;
         collision_detection::CollisionResult best_collision;
         const auto consider = [&](moveit::core::RobotState seed, Eigen::Isometry3d pose) {
-            // Never push the torch away from a contact. All proposals keep the
-            // original Cartesian target, irrespective of accumulated iterations.
-            pose.translation() = nominal_tcp_pose.translation();
+            // Repair orientation while keeping the axis on the original surface target.
+            const auto placed=axisAwareTcpPose(nominal_tcp_pose,normal_clearance,pose.linear());
+            if(!placed) return;
+            pose=*placed;
             const std::vector<double> limits(joint_model_group_->getVariableCount(), 0.2);
             if (!seed.setFromIK(joint_model_group_, pose, plasma_link_, limits, PlanningBudgetScope::slice(options_.ik_timeout_s, "geometry repair IK"))) return;
             seed.update();
@@ -331,7 +338,7 @@ bool CutPlanner::refineCollision(moveit::core::RobotState& candidate,
         if (collision_debug_vis_callback_) {
             CollisionDebugEvent event(current, nominal_tcp_pose);
             event.iter = iter;
-            event.strategy = "fixed-position orientation repair";
+            event.strategy = "fixed-surface-intersection orientation repair";
             event.label = collision.collision ? "improved contact" : "collision free";
             event.contacts = extractWorkpieceContacts(collision);
             collision_debug_vis_callback_(event);
@@ -345,18 +352,25 @@ bool CutPlanner::refineCollision(moveit::core::RobotState& candidate,
 
 std::vector<moveit::core::RobotStatePtr> CutPlanner::sampleConstraints(
     const moveit_msgs::msg::Constraints& constraints,
-    const Eigen::Isometry3d& nominal_pose,
+    const Eigen::Isometry3d& nominal_pose, double normal_clearance,
     const moveit::core::RobotState& reference_state,
     const planning_scene::PlanningSceneConstPtr& p_scene,
     std::size_t budget) const
 {
     std::vector<moveit::core::RobotStatePtr> accepted;
 
-    if (!p_scene || constraints.orientation_constraints.empty()) return accepted;
+    if (!p_scene || constraints.orientation_constraints.empty() || constraints.position_constraints.empty()) return accepted;
 
     kinematic_constraints::KinematicConstraintSet constraint_set(robot_model_);
 
-    if (!constraint_set.add(constraints, p_scene->getTransforms())) return accepted;
+    auto orientation_only=constraints;orientation_only.position_constraints.clear();
+    if (!constraint_set.add(orientation_only, p_scene->getTransforms())) return accepted;
+    const double position_tolerance=constraints.position_constraints.front().constraint_region.primitives.front().dimensions.front();
+    const auto positioned=[&](const moveit::core::RobotState& state) {
+        const auto equivalent=normalOffsetPoint(state.getGlobalLinkTransform(plasma_link_),
+            nominal_pose.translation()-normal_clearance*nominal_pose.linear().col(2),nominal_pose.linear().col(2));
+        return equivalent && (*equivalent-nominal_pose.translation()).norm()<=position_tolerance;
+    };
 
     auto sampler = std::dynamic_pointer_cast<constraint_samplers::IKConstraintSampler>(
         constraint_samplers::ConstraintSamplerManager::selectDefaultSampler(
@@ -450,6 +464,9 @@ std::vector<moveit::core::RobotStatePtr> CutPlanner::sampleConstraints(
 
 
 
+        const auto placed=axisAwareTcpPose(nominal_pose,normal_clearance,pose.linear());
+        if(!placed) {++pose_failed;continue;}
+        pose=*placed;
         moveit::core::RobotState trial(reference_state);
         // const bool explore=options_.explore_ik_branches && i>=3 && i%4==3;
         //// change the exploration strategy to only do greater than predictable roll samples
@@ -467,7 +484,7 @@ std::vector<moveit::core::RobotStatePtr> CutPlanner::sampleConstraints(
             [&](moveit::core::RobotState* state, const moveit::core::JointModelGroup* group, const double* q) {
                 state->setJointGroupPositions(group,q);
                 state->update();
-                if (!state->satisfiesBounds(group) || !constraint_set.decide(*state).satisfied) {
+                if (!state->satisfiesBounds(group) || !positioned(*state) || !constraint_set.decide(*state).satisfied) {
                     ++constraint_rejected; return false;
                 }
                 const auto collision=checkCol(*state,p_scene);
@@ -489,14 +506,14 @@ std::vector<moveit::core::RobotStatePtr> CutPlanner::sampleConstraints(
             ++ik_failed;
             // Repair only the shallowest admissible contact, after IK has tried
             // collision-free alternatives. The repair anchor never moves.
-            if (repair_seed && refineCollision(*repair_seed,nominal_pose,constraints,repair_collision,p_scene)) {
+            if (repair_seed && refineCollision(*repair_seed,nominal_pose,normal_clearance,constraints,repair_collision,p_scene)) {
                 trial=*repair_seed; solved=true; ++repaired;
             }
         }
         if (!solved) continue;
         trial.update();
         // Recheck independently: not every third-party IK plugin honors callbacks.
-        if (!trial.satisfiesBounds(joint_model_group_) || !constraint_set.decide(trial).satisfied ||
+        if (!trial.satisfiesBounds(joint_model_group_) || !positioned(trial) || !constraint_set.decide(trial).satisfied ||
             p_scene->isStateColliding(trial,planning_group_)) continue;
         if (std::any_of(accepted.begin(),accepted.end(),[&](const auto& other) {
             return trial.distance(*other,joint_model_group_)<0.05;
@@ -573,7 +590,9 @@ bool CutPlanner::solveSegmentConstraints(CutSegment& segment,
       return searchConstraintChain(seed,joint_model_group_,options_.waypoint_beam_width,
         pose_budget,[&](std::size_t phase,const auto& reference,std::size_t budget) {
             std::cout << "[CUT GEOMETRY] " << segment.name << '/' << names[phase] << '\n';
-            return sampleConstraints(*constraints[phase],*poses[phase],reference,p_scene,budget);
+            const double clearance=segment.standoff+segment.start_pose.linear().col(2).dot(
+                poses[phase]->translation()-segment.start_pose.translation());
+            return sampleConstraints(*constraints[phase],*poses[phase],clearance,reference,p_scene,budget);
         });
     };
     segment.direction_solutions.clear();
@@ -866,6 +885,7 @@ CutSegment CutPlanner::makeSegment(
 
     CutSegment segment;
     segment.name = feature.name;
+    segment.standoff = request.standoff;
     segment.pos_tol = request.pos_tol;
     segment.ang_tol = request.ang_tol;
     segment.type = feature.type;

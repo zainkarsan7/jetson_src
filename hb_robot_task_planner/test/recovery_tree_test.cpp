@@ -17,7 +17,7 @@ struct Scenario {
     BT::BehaviorTreeFactory f;
     for(const std::string name:{"FaultActive","ReferenceExists","WorkpiecePoseValid",
         "InspectProfile","AwaitPlanningReference","AwaitGeometry","WaitForStablePlatform","RevalidateWorkpiece","CaptureCutEnvironment","PlanCut","ValidateTaskState","CandidateVersionsMatch",
-        "ExecuteCut","InspectKerf","ValidateKerf","KerfVerified","KerfInconclusive",
+        "ExecuteCut","InspectKerf","ValidateKerf","KerfAccepted","KerfInconclusive",
         "ResidualDetected","PlanRecut","ExecuteRecut","Escape"}) {
       auto tick=[&,name](BT::TreeNode&){
         ++calls[name];
@@ -30,14 +30,14 @@ struct Scenario {
         if(name=="ValidateTaskState") success=versions_match;
         if(name=="CaptureCutEnvironment") success=capture_ok;
         if(name=="ExecuteCut") success=execution_ok;
-        if(name=="KerfVerified") success=evidence==2 || calls["ExecuteRecut"]>0 ||
+        if(name=="KerfAccepted") success=evidence==2 || calls["ExecuteRecut"]>0 ||
           (second_view_verifies && calls["InspectKerf"]==2);
         if(name=="KerfInconclusive") success=evidence==1;
         if(name=="ResidualDetected") success=evidence==3;
         return success?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
       };
       if(name=="FaultActive" || name=="ReferenceExists" || name=="WorkpiecePoseValid" ||
-         name=="ValidateTaskState" || name=="CandidateVersionsMatch" || name=="ValidateKerf" || name=="KerfVerified" ||
+         name=="ValidateTaskState" || name=="CandidateVersionsMatch" || name=="ValidateKerf" || name=="KerfAccepted" ||
          name=="ResidualDetected" || name=="KerfInconclusive") f.registerSimpleCondition(name,tick);
       else f.registerSimpleAction(name,tick);
     }

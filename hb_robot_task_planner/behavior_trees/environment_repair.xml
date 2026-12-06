@@ -29,7 +29,7 @@
           <ExecuteCut />
           <InspectKerf />
           <ValidateKerf />
-          <KerfVerified />
+          <KerfAccepted />
         </Sequence>
       </ReactiveSequence>
       <Sequence>

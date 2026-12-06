@@ -21,3 +21,15 @@ uint32 voltage_samples
 float64 voltage_support
 # A configurable support index, NOT a calibrated probability of a kerf/cut-through.
 float64 support_score
+# Operational support, never through-thickness proof. NaN means unavailable.
+uint8 UNKNOWN=0
+uint8 KERF=1
+uint8 NO_SUPPORT=2
+uint8 verdict
+float64 process_support
+float64 gap_support
+float64 combined_support
+float64 process_coverage
+float64 gap_coverage
+string reason
+bool trace_located

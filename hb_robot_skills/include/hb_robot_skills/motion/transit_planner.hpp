@@ -23,6 +23,9 @@ struct TransitPlannerOptions {
 
     // Guided PTP.
     bool guided_ptp_enabled = true;
+    // After partial guided PTP progress, repair only the remaining connection
+    // with RRTConnect/BiTRRT. The completed route retains all existing checks.
+    bool guided_sampling_bridge_enabled = true;
     std::string guide_link = "ur10e_torch_link";
 
     // JMG variable order, obtained from a known home RobotState.
@@ -61,12 +64,18 @@ struct TransitPlannerOptions {
     double guided_check_step_rad = 0.02;
 };
 
+struct GuidedPTPDiagnostics {
+    bool sampling_bridge_used = false;
+    std::string bridge_planner;
+};
+
 std::optional<MoveGroup::Plan> planGuidedPTP(
     MoveGroup& group,
     const rclcpp::Logger& logger,
     const moveit::core::RobotState& start,
     const moveit::core::RobotState& goal,
-    const TransitPlannerOptions& options);
+    const TransitPlannerOptions& options,
+    GuidedPTPDiagnostics* diagnostics = nullptr);
 
 
 

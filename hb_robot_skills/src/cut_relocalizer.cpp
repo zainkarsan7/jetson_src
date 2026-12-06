@@ -9,6 +9,7 @@
 #include "hb_robot_skills/motion/cut_inspection.hpp"
 #include "hb_robot_skills/motion/exploration_planner.hpp"
 #include "hb_robot_skills/motion/transit_planner.hpp"
+#include "hb_robot_skills/motion/checked_joint_path.hpp"
 #include "hb_robot_skills/motion/planning_budget.hpp"
 #include "hb_robot_skills/workpiece_commit_validation.hpp"
 #include <moveit/robot_state/conversions.h>
@@ -251,11 +252,22 @@ CutRelocalizer::Plan CutRelocalizer::transit(const State& a,const State& b,
     const planning_scene::PlanningSceneConstPtr& scene,const std::function<bool()>& canceled) {
   check(canceled);
   if(jointMax(a,b,a.getJointModelGroup(group_name_))<1e-6) {
-    if(scene->isStateColliding(a,group_name_)) throw std::runtime_error("Station hold is colliding");
-    Plan hold;moveit::core::robotStateToRobotStateMsg(a,hold.start_state_);
-    hold.trajectory_.joint_trajectory.joint_names=a.getJointModelGroup(group_name_)->getVariableNames();
+    State held=a;
+    const bool dirty=held.dirtyCollisionBodyTransforms();
+    std::string failure;
+    if(!motion::checkedStationaryState(held,scene,group_name_,failure)) {
+      RCLCPP_ERROR(node_->get_logger(),
+          "[CUT STATION HOLD REJECT] input_transforms_dirty=%d predicate=%s",
+          int(dirty),failure.c_str());
+      throw std::runtime_error("Station hold rejected: "+failure);
+    }
+    RCLCPP_INFO(node_->get_logger(),
+        "[CUT STATION HOLD] input_transforms_dirty=%d transforms_refreshed=1 collision_free=1; no motion requested",
+        int(dirty));
+    Plan hold;moveit::core::robotStateToRobotStateMsg(held,hold.start_state_);
+    hold.trajectory_.joint_trajectory.joint_names=held.getJointModelGroup(group_name_)->getVariableNames();
     trajectory_msgs::msg::JointTrajectoryPoint point;
-    a.copyJointGroupPositions(group_name_,point.positions);
+    held.copyJointGroupPositions(group_name_,point.positions);
     hold.trajectory_.joint_trajectory.points.push_back(point);
     return hold;
   }
@@ -269,6 +281,7 @@ CutRelocalizer::Plan CutRelocalizer::transit(const State& a,const State& b,
     return false;
   };
   options.guide_link=group_.getEndEffectorLink();options.scene=scene;
+  options.guided_check_step_rad=0.01; // Same collision resolution as recovery admission.
   const auto* jmg=a.getJointModelGroup(group_name_);
   auto home=a;home.setToDefaultValues(jmg,"inspection_home");
   home.copyJointGroupPositions(jmg,options.home_joints);

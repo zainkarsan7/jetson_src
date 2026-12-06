@@ -1,7 +1,7 @@
 # Selectable kerf inspection measurement
 
-`inspect_cut_server.measurement_strategy` selects `rgbd` (default) or
-`laser_line`. It is selected at startup; restarting skills changes the strategy.
+`inspect_cut_server.measurement_strategy` selects `laser_line` (default in the measurement YAML) or
+`rgbd`. It is selected at startup; restarting skills changes the strategy.
 The existing action goal and feature/local-context lineage select the geometry.
 
 ## Route and approval
@@ -25,6 +25,11 @@ The frontal optical-axis, incidence and full-feature framing policy applies to
 saved stations too. Free camera roll does not permit a grazing view. The laser
 has a separate calibrated pose: its beam faces the selected surface normally,
 and its line spans across the kerf while the robot traverses along the feature.
+In the CAD frame this means +X points into the surface and +Z is perpendicular
+to the cut tangent. Roll about +X is fixed throughout the measured leg: only
+two branches, 180 degrees apart, are considered. Reversing the line preserves
+gap-width geometry; the planner never changes branches within a sweep. Entry
+and return transits can reorient between the RGB-D station and this laser pose.
 
 ## Required sensor mounting
 
@@ -34,14 +39,14 @@ URDF link fixed to the same tool assembly as `camera_link`. External TF alone is
 not sufficient for this planner. Do not add an identity transform to make it pass.
 
 For this measurement frame define the origin at the sensor's optical measuring
-reference, +Z toward the measured surface, and +X along the projected laser line.
+reference, +X toward the measured surface, and +Z along the projected laser line.
 The driver must publish that same frame name. Use the manufacturer's dimensional
-drawing and a mount calibration to establish it. `hb_sensors_macro.xacro` contains
-an explicitly provisional `camera_base_to_baumer` joint: 80 mm along camera-base
-+Y, with +Z provisionally pointing along camera-base +X. It has no housing geometry.
-Replace that pose and add the actual housing before setting
-`laser_line.mount_calibrated: true`. The default is false; laser mode refuses to
-start with an unconfirmed mount. RGB-D mode does not depend on this flag.
+drawing and a mount calibration to establish it. Preserve the CAD mount in
+`hb_sensors_macro.xacro`; both planning and evidence mapping use these CAD axes
+directly, without an extra optical-frame rotation. Confirm the installed pose
+and add the actual sensor housing collision geometry before setting
+`laser_line.mount_calibrated: true`. Laser mode refuses to
+start when this installation confirmation is false. RGB-D mode does not depend on this flag.
 When the URDF publishes this transform, disable the Baumer launcher's optional
 static-transform publisher so the frame has only one TF authority.
 
@@ -51,10 +56,12 @@ Defaults are in `config/inspect_cut_measurement.yaml`:
 
 | Parameter | Default | Meaning |
 |---|---:|---|
-| `laser_line.standoff_m` | 0.180 | Surface-to-sensor reference distance |
+| `laser_line.standoff_m` | 0.220 | Surface-to-sensor reference distance; allows for the protruding torch |
 | `laser_line.speed_m_s` | 0.005 | Maximum nominal traverse speed |
 | `laser_line.cartesian_step_m` | 0.002 | IK path sampling, independent of evidence bins |
 | `laser_line.max_station_joint_delta_rad` | 1.0 | Maximum unwrapped deviation from retained station |
+| `laser_line.in_plane_search_radius_m` | 0.010 | Parallel sweep offsets along the laser line: 0, Â±half radius, Â±radius |
+| `laser_line.ik_timeout_s` | 0.030 | Per-waypoint IK slice, also bounded by the existing planning deadline |
 | `kerf_bin_width` | 0.002 | Existing feature bin width in metres |
 | `laser_line.samples_per_bin` | 3 | Disjoint spatial cells in each bin |
 | `laser_line.min_readings_per_cell` | 1 | Accepted readings needed to cover a cell |
@@ -69,14 +76,61 @@ The latency bound is an experimental assumption to validate, not a measured
 sensor exposure time. Increase it if filtering is enabled; this may reduce valid
 spatial coverage rather than silently claiming submillimetre precision.
 
+Planning logs report `forward=+X line=+Z` and the selected `roll_deg` branch.
+The evidence mapper uses the same +X ray and checks +Z across the kerf against
+the existing `laser_line.max_axis_angle_rad` tolerance. Neither motion watchdogs
+nor evidence tolerances are changed by the CAD-axis correction.
+
+The sweep now tries the saved station and the matching cut's midpoint, approach
+and retract joint hints (at most four unique seeds). Hints must match cut ID,
+profile, planning group/frame and geometry/pose versions. They are IK seeds, not
+mandatory transit waypoints. Subsequent IK is seeded by the preceding waypoint.
+Both roll alternatives keep +Z on the same undirected laser line; arbitrary roll
+or tilt is not sampled. Every sweep retains the entire feature's start/end range
+at the configured normal standoff. Only the constant position along the laser
+line varies. Existing scene, joint continuity, speed, approval and watchdog
+checks still apply, and the measured leg returns to the same saved station.
+
+The selected parallel offset appears in `[KERF LASER MAPPING]` and in the
+`KerfLaserProfile.message` field as `planned_cross_track_m`. Sample
+`cross_track_m` continues to report the absolute actual ray offset relative to
+the original feature. The existing 5 mm cross-track limit now bounds tracking
+error about the approved parallel sweep. Each sample's longitudinal coordinate
+and bin are still computed from exposure-time TF, not elapsed trajectory time.
+The width sensor cannot report which gap within its laser line was measured:
+the intended kerf must remain within its usable field, with competing gaps
+excluded. A parallel offset does not prove that the intended gap is visible.
+
+Add an RViz **MarkerArray** display on
+`/inspect_cut_server/laser_planning_markers` (Reliable, Transient Local) to view
+the most recent 80 candidates. `targets` shows start/middle/end sensor positions;
+`axes` uses red +X, green +Y, blue +Z. `status` labels give the seed, fixed roll,
+offset and outcome. Rejected paths and failed target spheres are red, pending
+paths amber, and the accepted `solved_sensor_path` green. These are proposed
+poses, not measured robot motion. A new inspection clears the previous markers.
+
+`[KERF LASER SEARCH]` records the search limits. Every candidate logs its branch,
+seed, offset, waypoint, normalized position, target coordinates and elapsed time.
+Solved-state failures also report pose error, maximum unwrapped station/step
+joint deltas and their joint names. Collision failures identify the scene and
+contact pair where available. Planning cancellation/deadline is reported for
+the active candidate; a complete unsuccessful search retains every candidate's
+failure in the result rather than only the final roll alternative.
+
 ```bash
 ros2 launch hb_robot_bringup skills.launch.py \
-  relocalize_cut:=true inspect_cut_measurement_strategy:=laser_line
+  relocalize_cut:=true
 ```
 
-Use `inspect_cut_measurement_strategy:=rgbd` for the existing stationary workflow.
-`inspect_cut_measurement_config:=/absolute/path/config.yaml` supplies other laser
-settings. Keep the BT's existing `relocalize_cut` choice consistent; the strategy
+Edit `measurement_strategy` in the selected measurement YAML to choose the
+startup default. An omitted `inspect_cut_measurement_strategy` argument leaves
+that YAML authoritative; an explicit `:=rgbd` or `:=laser_line` overrides it.
+`inspect_cut_measurement_config:=/absolute/path/config.yaml` selects an alternative
+file with an `inspect_cut_server.ros__parameters` block, including its own mode
+and mount confirmation. Startup logs show the resolved mode and its source.
+The launcher resolves that block into node-scoped parameters so wildcard/named
+ROS parameter-file precedence cannot silently restore `rgbd`.
+Use `inspect_cut_measurement_strategy:=rgbd` for the stationary workflow. Keep the BT's existing `relocalize_cut` choice consistent; the strategy
 is owned by the inspection server and does not require another BT branch.
 
 ## Mapping and output

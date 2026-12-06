@@ -93,7 +93,8 @@ struct CutSegment{
     hb_perception::ProfileCutFeatureType type = hb_perception::ProfileCutFeatureType::Unknown;
     
     std::vector<CutPathPoint> points;
-    // Hard radial position bound about the original geometry, never relaxed.
+    // Surface-path / normal-clearance tolerance; orientation-dependent TCP offsets are explicit.
+    double standoff = 0.0; // Normal surface clearance, shared by cut start and end.
     double pos_tol = 0.003;
     double ang_tol = 0.5;
 
@@ -270,7 +271,7 @@ class CutPlanner{
 
         
         bool refineCollision(moveit::core::RobotState& candidate,
-            const Eigen::Isometry3d& nominal_tcp_pose,
+            const Eigen::Isometry3d& nominal_tcp_pose, double normal_clearance,
             const moveit_msgs::msg::Constraints& constraints,
             const collision_detection::CollisionResult& collision_state,
             const planning_scene::PlanningSceneConstPtr& p_scene) const;
@@ -312,7 +313,7 @@ class CutPlanner{
 
         std::vector<moveit::core::RobotStatePtr> sampleConstraints(
             const moveit_msgs::msg::Constraints& constraints,
-            const Eigen::Isometry3d& nominal_pose,
+            const Eigen::Isometry3d& nominal_pose, double normal_clearance,
             const moveit::core::RobotState& reference_state,
             const planning_scene::PlanningSceneConstPtr& p_scene,
             std::size_t budget) const;

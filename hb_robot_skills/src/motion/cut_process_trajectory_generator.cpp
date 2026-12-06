@@ -1,4 +1,5 @@
 #include "hb_robot_skills/motion/planning_budget.hpp"
+#include "hb_robot_skills/motion/torch_axis_geometry.hpp"
 
 #include "hb_robot_skills/motion/cut_process_trajectory_generator.hpp"
 
@@ -131,22 +132,21 @@ CutProcessTrajectoryGenerator::buildCartesianPath(
 {
     CartesianPath path;
     const auto oriented = [&](const Eigen::Isometry3d& pose) {
-        Eigen::Isometry3d result = pose;
-        result.linear() = pose.linear() * orientation_offset;
-        return result;
+        const double clearance=segment.standoff+segment.start_pose.linear().col(2).dot(
+            pose.translation()-segment.start_pose.translation());
+        return axisAwareTcpPose(pose,clearance,pose.linear()*orientation_offset);
     };
 
-    const Eigen::Isometry3d approach =
-        oriented(segment.approach_pose);
+    const auto a=oriented(segment.approach_pose),s=oriented(segment.start_pose),
+        e=oriented(segment.end_pose),r=oriented(segment.retract_pose);
+    if(!a || !s || !e || !r) return path;
+    const Eigen::Isometry3d approach=*a;
 
-    const Eigen::Isometry3d start =
-        oriented(segment.start_pose);
+    const Eigen::Isometry3d start=*s;
 
-    const Eigen::Isometry3d end =
-        oriented(segment.end_pose);
+    const Eigen::Isometry3d end=*e;
 
-    const Eigen::Isometry3d retract =
-        oriented(segment.retract_pose);
+    const Eigen::Isometry3d retract=*r;
 
     path.poses.push_back(approach);
 
@@ -565,6 +565,7 @@ ProcessGenerationResult CutProcessTrajectoryGenerator::generate(
         std::vector<ProcessCandidate> roll_candidates;
 
         const CartesianPath path = buildCartesianPath(segment, offset);
+        if(path.poses.empty()) {++result.stats.tcp_error_failures;continue;}
 
         for (std::size_t seed_index = 0;
              seed_index < options_.seeds_per_roll;

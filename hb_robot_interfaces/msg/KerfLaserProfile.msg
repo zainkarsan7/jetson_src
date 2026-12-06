@@ -20,3 +20,4 @@ bool registration_valid
 bool cut_through_verified
 string message
 KerfLaserBin[] bins
+uint64 inspection_id

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <rclcpp/rclcpp.hpp>
+#include "hb_robot_skills/service_reply_timing.hpp"
+#include "hb_robot_skills/torch_io_channel.hpp"
 #include "hb_robot_interfaces/msg/torch_status.hpp"
 #include <ur_msgs/msg/io_states.hpp>
 #include <ur_msgs/srv/set_io.hpp>
@@ -49,6 +51,7 @@ struct TorchIOConfig{
     double transfer_loss_grace_s = 0.1;
 
     bool ignition_enabled = false;
+    int io_reply_priority = 10;
     double voltage_gain = 1.0;
     double voltage_offset = 0.0;
 
@@ -116,15 +119,10 @@ class TorchController{
                 "/cut_profile/torch_status",
                 rclcpp::QoS(10)
             );
-             // A service response must not queue behind the node's default
-            // mutually-exclusive I/O, action and supervision callbacks.
-            io_reply_callback_group_ = node_.create_callback_group(
-                rclcpp::CallbackGroupType::MutuallyExclusive);
-
-            io_client_ = node_.create_client<ur_msgs::srv::SetIO>(
-                config_.set_io_service, rmw_qos_profile_services_default,
-                io_reply_callback_group_
-            );
+            // Replies have their own executor and middleware participant.
+            io_channel_ = std::make_unique<hb_robot_skills::TorchIOChannel>(
+                node_,config_.set_io_service,config_.io_reply_priority);
+            io_client_ = io_channel_->client;
             status_callback_group_ = io_feedback_callback_group_;
 
             status_timer_ = node_.create_wall_timer(
@@ -158,12 +156,7 @@ class TorchController{
 
             latchFaultLocked(reason); 
         }
-        if (!io_client_->service_is_ready()) return;
-        auto request=std::make_shared<ur_msgs::srv::SetIO::Request>();
-        request->fun=1; 
-        request->pin=config_.torch_output_pin; 
-        request->state=0.0;
-        io_client_->async_send_request(request, [](rclcpp::Client<ur_msgs::srv::SetIO>::SharedFuture){});
+        sendUnconfirmedOff("emergencyShutdown");
     }
 
     bool isArcEstablished() const{
@@ -238,7 +231,7 @@ class TorchController{
             // torch (e.g. inspection planning failed before any motion).
             // A timed-out ON request may still execute at the server: in that
             // case always send OFF, including after operator fault clearance.
-            already_off = !on_request_uncertain_ && state_ == State::IDLE &&
+            already_off = !on_request_uncertain_ && !io_channel_->hasUnconfirmedOff() && state_ == State::IDLE &&
                 !telemetry_.command_on && freshLocked() &&
                 telemetry_.output_on == std::optional<bool>(false) &&
                 telemetry_.transfer_detected == std::optional<bool>(false);
@@ -380,29 +373,45 @@ class TorchController{
 
     void requestOutputOff()
     {
+        bool already_off=false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            // Containment after a diagnostic-only failure must not create a
+            // new mandatory service transaction when nothing can be energised.
+            // Outstanding/rejected OFF or uncertain ON still require the normal
+            // acknowledgement path, even if a current feedback sample is low.
+            already_off = !on_request_uncertain_ && !io_channel_->hasUnconfirmedOff() &&
+                state_ == State::IDLE && !telemetry_.command_on && freshLocked() &&
+                telemetry_.output_on == std::optional<bool>(false) &&
+                telemetry_.transfer_detected == std::optional<bool>(false);
             telemetry_.command_on = false;
         }
-        if (!io_client_->service_is_ready())
+        if(already_off) {
+            RCLCPP_INFO(node_.get_logger(),"[TORCH IO ASYNC OFF] source=requestOutputOff sent=0 predicate=already_idle_off");
             return;
-
-        auto request =
-            std::make_shared<ur_msgs::srv::SetIO::Request>();
-
-        request->fun = 1;
-        request->pin = config_.torch_output_pin;
-        request->state = 0.0;
-
-        io_client_->async_send_request(
-            request,
-            [](rclcpp::Client<
-                ur_msgs::srv::SetIO>::SharedFuture) {});
+        }
+        sendUnconfirmedOff("requestOutputOff");
     }
 
       
     
     private:
+
+    void sendUnconfirmedOff(const char* source) {
+        if (!io_client_->service_is_ready()) {
+            RCLCPP_WARN(node_.get_logger(),
+                "[TORCH IO ASYNC OFF] source=%s sent=0 predicate=service_unavailable", source);
+            return;
+        }
+        bool reused=false;
+        // Cache lifetime only; never extends a blocking command deadline.
+        const auto pending=io_channel_->send(config_.torch_output_pin,false,
+            std::chrono::milliseconds(1500),reused);
+        RCLCPP_INFO(node_.get_logger(),
+            "[TORCH IO ASYNC OFF] source=%s sent=%d coalesced=%d operation=%llu request=%lld pin=%d",
+            source,int(!reused),int(reused),static_cast<unsigned long long>(pending->timing->operation),
+            static_cast<long long>(pending->id),config_.torch_output_pin);
+    }
 
     static const char* stateName(State state) {
         switch(state) {
@@ -453,18 +462,25 @@ class TorchController{
         const auto started = SteadyClock::now();
         const auto deadline = started + timeout;
         int64_t request_id = -1;
+        std::shared_ptr<hb_robot_skills::ServiceReplyTiming> timing;
         const auto done = [&](TorchCommandResult result, const char* stage) {
             const double elapsed = std::chrono::duration<double,std::milli>(
                 SteadyClock::now()-started).count();
             const auto detail=diagnostic();
             if(result == TorchCommandResult::CONFIRMED)
                 RCLCPP_INFO(node_.get_logger(),
-                   "[TORCH IO RESULT] on=%d request=%lld result=%s stage=%s elapsed_ms=%.1f %s",
-                    int(enabled),static_cast<long long>(request_id),resultName(result),stage,elapsed,detail.c_str());
+                   "[TORCH IO RESULT] on=%d request=%lld result=%s stage=%s elapsed_ms=%.1f "
+                   "operation=%llu reply_callback_ms=%.3f %s",
+                    int(enabled),static_cast<long long>(request_id),resultName(result),stage,elapsed,
+                    static_cast<unsigned long long>(timing ? timing->operation : 0),
+                    timing ? timing->callbackMs() : -1.0, detail.c_str());
             else
                 RCLCPP_ERROR(node_.get_logger(),
-                    "[TORCH IO RESULT] on=%d request=%lld result=%s stage=%s elapsed_ms=%.1f %s",
-                    int(enabled),static_cast<long long>(request_id),resultName(result),stage,elapsed,detail.c_str());
+                    "[TORCH IO RESULT] on=%d request=%lld result=%s stage=%s elapsed_ms=%.1f "
+                    "operation=%llu reply_callback_ms=%.3f %s",
+                    int(enabled),static_cast<long long>(request_id),resultName(result),stage,elapsed,
+                    static_cast<unsigned long long>(timing ? timing->operation : 0),
+                    timing ? timing->callbackMs() : -1.0, detail.c_str());
             return result;
         };
         const auto canceled_on = [&] { return enabled && canceled && canceled(); };
@@ -483,43 +499,55 @@ class TorchController{
         if(enabled && hasFault()) return done(TorchCommandResult::FAULT,"before_send");
         if(remaining().count()<=0) return done(TorchCommandResult::REQUEST_FAILED,"deadline_before_send");
 
-        auto request=std::make_shared<ur_msgs::srv::SetIO::Request>();
-        request->fun=1; request->pin=config_.torch_output_pin; request->state=enabled ? 1.0 : 0.0;
         bool prior_on_uncertainty = false;
         if (enabled) {
             std::lock_guard<std::mutex> lock(mutex_);
-            prior_on_uncertainty = on_request_uncertain_;
-            on_request_uncertain_ = true;
+            prior_on_uncertainty=on_request_uncertain_;
+            on_request_uncertain_=true;
         }
-        auto pending=io_client_->async_send_request(request);
-        request_id=pending.request_id;
-        RCLCPP_INFO(node_.get_logger(),"[TORCH IO REQUEST] on=%d pin=%d request=%lld service=%s",
-            int(enabled),config_.torch_output_pin,static_cast<long long>(pending.request_id),
-            config_.set_io_service.c_str());
+        bool reused=false;
+        auto pending=io_channel_->send(config_.torch_output_pin,enabled,remaining(),reused);
+        if(!pending) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            on_request_uncertain_=prior_on_uncertainty;
+        }
+        if(!pending) return done(TorchCommandResult::NOT_READY,"pending_off_reply");
+        timing=pending->timing;request_id=pending->id;
+        RCLCPP_INFO(node_.get_logger(),"[TORCH IO REQUEST] on=%d pin=%d request=%lld service=%s operation=%llu coalesced=%d",
+            int(enabled),config_.torch_output_pin,static_cast<long long>(request_id),
+            config_.set_io_service.c_str(),static_cast<unsigned long long>(timing->operation),int(reused));
         while(rclcpp::ok() && remaining().count()>0) {
             if(canceled_on()) {
-                io_client_->remove_pending_request(pending);
+                io_channel_->abandon(pending);
                 return done(TorchCommandResult::CANCELED,"service_reply");
             }
-            if(pending.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) continue;
+            if(pending->future.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) continue;
             try {
-                const auto response=pending.get();
+                const auto response=pending->future.get();
                 if (enabled) {
                     std::lock_guard<std::mutex> lock(mutex_);
                     // This ON call finished, but an earlier missing response
                     // must remain uncertain even after another successful ON.
                     on_request_uncertain_ = prior_on_uncertainty;
                 }
+                const auto callback_ms = timing->callbackMs();
+                const auto waiter_ms = timing->elapsedMs();
                 RCLCPP_INFO(node_.get_logger(),
-                    "[TORCH IO ACK] request=%lld success=%d elapsed_ms=%.1f callback_group=dedicated",
+                    "[TORCH IO ACK] request=%lld success=%d elapsed_ms=%.1f "
+                    "operation=%llu service_elapsed_ms=%.3f reply_callback_ms=%.3f "
+                    "callback_to_waiter_ms=%.3f callback_group=isolated_context_executor",
                     static_cast<long long>(request_id),int(response && response->success),
-                    std::chrono::duration<double,std::milli>(SteadyClock::now()-started).count());
+                    std::chrono::duration<double,std::milli>(SteadyClock::now()-started).count(),
+                    static_cast<unsigned long long>(timing->operation),waiter_ms,callback_ms,
+                    callback_ms < 0 ? -1.0 : waiter_ms-callback_ms);
                 if(!response || !response->success)
                     return done(TorchCommandResult::REQUEST_FAILED,"service_rejected");
             } catch(const std::exception& e) {
                 RCLCPP_ERROR(node_.get_logger(),"SetIO exception %s",e.what());
                 return done(TorchCommandResult::REQUEST_FAILED,"service_exception");
             }
+            const char* feedback_stage="output_feedback";
+            bool transfer_wait_logged=false;
             while(rclcpp::ok() && SteadyClock::now()<deadline) {
                 // External predicates may themselves read torch state.
                 if(canceled_on()) return done(TorchCommandResult::CANCELED,"output_feedback");
@@ -528,14 +556,28 @@ class TorchController{
                 bool finished=true;
                 if(enabled && state_==State::FAULT) result=TorchCommandResult::FAULT;
                 else if(!freshLocked()) result=TorchCommandResult::IO_LOST;
-                else if(telemetry_.output_on==std::optional<bool>(enabled)) result=TorchCommandResult::CONFIRMED;
-                else finished=false;
-                if(finished) { lock.unlock(); return done(result,"output_feedback"); }
+                else if(telemetry_.output_on==std::optional<bool>(enabled)) {
+                    if(enabled || telemetry_.transfer_detected==std::optional<bool>(false)) {
+                        result=TorchCommandResult::CONFIRMED;
+                        feedback_stage=enabled ? "output_feedback" : "output_off_and_transfer_low";
+                    } else {
+                        finished=false;
+                        feedback_stage="transfer_low";
+                        if(!transfer_wait_logged) {
+                            transfer_wait_logged=true;
+                            RCLCPP_INFO(node_.get_logger(),
+                                "[TORCH TRANSFER WAIT] request=%lld predicate=transfer_low "
+                                "remaining_ms=%lld; OFF acknowledged, retaining original command deadline",
+                                static_cast<long long>(request_id),static_cast<long long>(remaining().count()));
+                        }
+                    }
+                } else {finished=false;feedback_stage="output_feedback";}
+                if(finished) { lock.unlock(); return done(result,feedback_stage); }
                 cv_.wait_until(lock,std::min(deadline,SteadyClock::now()+std::chrono::milliseconds(20)));
             }
-            return done(TorchCommandResult::FEEDBACK_TIMEOUT,"output_feedback");
+            return done(TorchCommandResult::FEEDBACK_TIMEOUT,feedback_stage);
         }
-        io_client_->remove_pending_request(pending);
+        io_channel_->abandon(pending);
         return done(TorchCommandResult::REQUEST_FAILED,"service_reply_timeout");
     }
 
@@ -728,7 +770,7 @@ class TorchController{
 
     std::condition_variable cv_;
     FaultCallback fault_callback_;
-    rclcpp::CallbackGroup::SharedPtr io_reply_callback_group_;
+    std::unique_ptr<hb_robot_skills::TorchIOChannel> io_channel_;
 
     rclcpp::Subscription<ur_msgs::msg::IOStates>::SharedPtr io_sub_;
     rclcpp::Publisher<hb_robot_interfaces::msg::TorchStatus>::SharedPtr status_pub_;

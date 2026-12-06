@@ -6,6 +6,8 @@ remain unique source pixels, not samples interpolated from a cloud.
 """
 from dataclasses import asdict, dataclass
 import warnings
+from bisect import bisect_left, bisect_right
+from types import SimpleNamespace
 import numpy as np
 
 
@@ -34,7 +36,7 @@ class Config:
     def __post_init__(self):
         if not all(np.isfinite(v) for v in asdict(self).values()):
             raise ValueError('Nonfinite kerf surface configuration')
-        if not (.25 <= self.center_step_mm <= self.search_half_width_mm <= 10 and
+        if not (.25 <= self.center_step_mm <= self.search_half_width_mm <= 20 and
                 0 < self.rgb_center_half_width_mm < self.rgb_side_inner_mm < self.rgb_side_outer_mm and
                 0 < self.plane_side_inner_mm < self.plane_side_outer_mm <= 15 and
                 self.rgb_side_outer_mm <= 15 and 0 < self.depth_center_half_width_mm <= 5 and
@@ -53,7 +55,7 @@ def median(x, axis=None):
         return np.nanmedian(x, axis=axis)
 
 
-def rgb_trace(strip, s_grid, axial_grid, n_bins, cfg):
+def rgb_trace(strip, s_grid, axial_grid, n_bins, cfg, depth_strip=None):
     """Find a bounded continuous dark trace; a path alone is NOT evidence.
 
     Contrast must independently qualify each bin. Dynamic programming can
@@ -82,10 +84,27 @@ def rgb_trace(strip, s_grid, axial_grid, n_bins, cfg):
         # Both sides must be brighter: a single paint edge is weak evidence.
         side = np.minimum(left_l, right_l)
         contrast[i] = (side-center_l) / np.maximum(side, .05)
+    # Depth only helps choose the image trace. It never establishes a hole or
+    # through-thickness verdict. Compare both shoulders to reject a lone edge.
+    depth_bonus = np.zeros_like(contrast)
+    if depth_strip is not None:
+        depth_bins = np.full_like(luminance, np.nan)
+        for b in range(n_bins):
+            mask = (s_grid >= edges[b]) & (s_grid <= edges[b+1])
+            if np.any(mask): depth_bins[:, b] = median(depth_strip[:, mask], axis=1)
+        for i, center in enumerate(candidates):
+            z = axial_grid-center
+            masks = [abs(z) <= cfg.rgb_center_half_width_mm,
+                     (z >= cfg.rgb_side_inner_mm) & (z <= cfg.rgb_side_outer_mm),
+                     (z <= -cfg.rgb_side_inner_mm) & (z >= -cfg.rgb_side_outer_mm)]
+            if not all(np.any(m) for m in masks): continue
+            mid, left, right = [median(depth_bins[m], axis=0) for m in masks]
+            depth_bonus[i] = .35*np.clip(np.nan_to_num(np.minimum(mid-left,mid-right)/2.,nan=0.),0,1)
     delta = np.abs(candidates[:, None]-candidates[None, :])
     transition = cfg.continuity_penalty_per_mm*delta
     transition[delta > cfg.max_step_mm] = np.inf
     emission = -np.clip(np.nan_to_num(contrast, nan=0.), -1, 1)
+    emission -= depth_bonus
     emission += cfg.center_prior_per_mm*np.abs(candidates[:, None])
     costs = emission[:, 0].copy(); parents = np.zeros((len(candidates), n_bins), dtype=int)
     for b in range(1, n_bins):
@@ -253,7 +272,12 @@ def analyse_observation(rgb, depth, k, d, camera_from_cut, start, end, inward,
     maps = np.nan_to_num(uv, nan=-1, posinf=-1, neginf=-1).astype(np.float32)
     strip = cv2.remap(rgb.astype(np.float32)/255., maps[:, :, 0], maps[:, :, 1], cv2.INTER_LINEAR)
     strip[~valid] = np.nan
-    trace = rgb_trace(strip, ss, zz, n, cfg)
+    raw_strip = cv2.remap(depth.astype(np.float32),maps[:,:,0],maps[:,:,1],cv2.INTER_NEAREST,
+                           borderMode=cv2.BORDER_CONSTANT,borderValue=float('nan'))
+    raw_strip[~valid] = np.nan
+    normal_camera = camera_from_cut[:3,:3]@inward
+    normal_depth_mm = ((raw_strip-camera[:,:,2])*(camera/camera[:,:,2,None]@normal_camera))*1000
+    trace = rgb_trace(strip, ss, zz, n, cfg, normal_depth_mm)
     # Use unique source pixels in the projected ribbon. Never resample depth
     # into dense virtual points or require a ray to intersect the solid model.
     bounded = uv[valid]
@@ -322,6 +346,66 @@ def fuse_support(frames, cfg, process=None):
     return result
 
 
+def aligned_process_samples(history, observation_stamp):
+    """Join measured FK at joint_stamp to recorded IO bracketing that time.
+
+    Recorder arrival time only validates each stream's original freshness.
+    No extrapolation, interpolation over state transitions, or IO/pose gaps
+    above the existing 250 ms evidence bound. Duplicate source timestamps do
+    not create additional spatial evidence. position_valid remains mandatory.
+    IOStates has no hardware timestamp: io_stamp is its callback receipt time.
+    """
+    def ns(t): return int(t.sec)*1000000000+int(t.nanosec)
+    first, last = ns(history.header.stamp), observation_stamp
+    flags = ('output_on', 'transfer', 'cutting_state', 'analog_valid', 'analog_domain')
+    io_by_time, poses = {}, {}
+    for sample in sorted(history.samples, key=lambda x: ns(x.stamp)):
+        received, it, jt = ns(sample.stamp), ns(sample.io_stamp), ns(sample.joint_stamp)
+        if not first <= received < last: continue
+        if sample.io_valid and first <= it < last and -5000000 <= received-it <= 250000000:
+            old = io_by_time.get(it)
+            # A changed state attached to the same IO timestamp is ambiguous.
+            if it in io_by_time and (old is None or any(getattr(old, k) != getattr(sample, k) for k in flags)
+                                    or old.analog_input_value != sample.analog_input_value):
+                io_by_time[it] = None
+            else: io_by_time[it] = sample
+        elif first <= it < last and it not in io_by_time:
+            io_by_time[it] = None  # Explicit invalid readings break interpolation.
+        if first <= jt < last and -5000000 <= received-jt <= 250000000:
+            poses.setdefault(jt, sample if sample.position_valid else None)
+    times = sorted(io_by_time)
+    previous_time = None
+    for t, pose in sorted(poses.items()):
+        # Retain intervening IO too: a short arc dropout must not disappear
+        # merely because neither measured joint pose landed inside it.
+        span = ([io_by_time[x] for x in times[bisect_left(times, previous_time):bisect_right(times, t)]]
+                if previous_time is not None else [])
+        previous_time = t
+        if pose is None:
+            yield t, pose, None
+            continue
+        i = bisect_left(times, t)
+        a = b = None
+        if i < len(times) and times[i] == t:
+            a = b = io_by_time[t]
+        elif 0 < i < len(times) and times[i]-times[i-1] <= 250000000:
+            a, b = io_by_time[times[i-1]], io_by_time[times[i]]
+        if a is None or b is None or any(getattr(a, k) != getattr(b, k) for k in flags):
+            yield t, pose, None
+            continue
+        value = a.analog_input_value
+        if a is not b:
+            f = (t-times[i-1])/(times[i]-times[i-1])
+            value += f*(b.analog_input_value-value)
+        arc_valid = bool(getattr(a,'arc_voltage_valid',False) and getattr(b,'arc_voltage_valid',False))
+        arc_value = getattr(a,'arc_voltage_v',0.)
+        if arc_valid and a is not b:arc_value += f*(b.arc_voltage_v-arc_value)
+        continuous = all(x is not None and all(getattr(x,k)==getattr(a,k) for k in flags) for x in span)
+        yield t, pose, SimpleNamespace(**{k:getattr(a,k) for k in flags}, analog_input_value=value,
+                                      continuous=continuous, interval_io=span,
+                                      arc_voltage_valid=arc_valid, arc_voltage_v=arc_value)
+
+
 def process_support(history, observation, n, voltage_enabled=False, voltage_source='raw_analog',
                     target=3.5, half_width=.5, first_observation_stamp=None):
     """Spatial correspondence from measured TCP; never spread telemetry over a plan interval."""
@@ -340,27 +424,20 @@ def process_support(history, observation, n, voltage_enabled=False, voltage_sour
     cut_from_world = np.linalg.inv(transform_matrix(xyz(pose.position), [q.x, q.y, q.z, q.w]))
     a, b = xyz(observation.feature_start), xyz(observation.feature_end); delta = b-a
     if delta@delta <= 1e-8: raise ValueError('Invalid process feature extent')
-    voltage = [[] for _ in range(n)]; seen = set()
+    voltage = [[] for _ in range(n)]
     boundary = ns(observation.header.stamp) if first_observation_stamp is None else first_observation_stamp
-    for sample in history.samples:
-        stamp = ns(sample.stamp)
-        if stamp in seen or stamp >= boundary or stamp < ns(history.header.stamp): continue
-        seen.add(stamp)
-        if not sample.position_valid or not sample.io_valid: continue
-        if abs(ns(sample.joint_stamp)-ns(sample.io_stamp)) > 150000000: continue
-        # Reject stale or future snapshots even if an external publisher set flags.
-        if not (-5000000 <= stamp-ns(sample.joint_stamp) <= 250000000 and
-                -5000000 <= stamp-ns(sample.io_stamp) <= 250000000): continue
+    for stamp, sample, io in aligned_process_samples(history, boundary):
+        if io is None:continue
         p = cut_from_world[:3, :3]@xyz(sample.tcp_position)+cut_from_world[:3, 3]
         if not np.isfinite(p).all(): continue
         s = (p-a)@delta/(delta@delta)
         if s < -1e-4 or s > 1.0001 or abs(p[2]) > .02: continue
         index = min(n-1, max(0, int(s*n))); out = bins[index]; out['samples'] += 1
-        arc = bool(sample.output_on and sample.transfer and sample.cutting_state)
+        arc = bool(io.output_on and io.transfer and io.cutting_state)
         out['arc_samples'] += int(arc)
         if not arc or not voltage_enabled: continue
-        valid = sample.analog_valid and sample.analog_domain == 1 if voltage_source == 'raw_analog' else sample.arc_voltage_valid
-        value = sample.analog_input_value if voltage_source == 'raw_analog' else sample.arc_voltage_v
+        valid = io.analog_valid and io.analog_domain == 1 if voltage_source == 'raw_analog' else io.arc_voltage_valid
+        value = io.analog_input_value if voltage_source == 'raw_analog' else io.arc_voltage_v
         if valid and np.isfinite(value): voltage[index].append(float(np.exp(-.5*((value-target)/half_width)**2)))
     for out, values in zip(bins, voltage):
         out['voltage_samples'] = len(values)

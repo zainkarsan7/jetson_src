@@ -465,40 +465,66 @@ class TorchHeightBridge(Node):
 
     def set_tracking(self, request, response):
         now = time.monotonic()
+        entered_wall_ns = time.time_ns()
 
         with self.lock:
+            lock_wait_ms = (time.monotonic() - now) * 1000
+            predicate = 'none'
             if request.data:
-                fresh = (
-                    self.configured
-                    and self.h is not None
-                    and now - self.h_at < self.p['status_timeout_s']
-                )
-                valid = (
-                    not self.p['calibration_mode']
-                    and self.p['voltage_tracking_enabled']
-                    and fresh
-                    and self.h[0] in ('HOLD', 'TRACK')
-                    and self.h[3] == 0
-                    and self.h[11] == 1
-                    and self.h[4] <= self.p['link_timeout_ms']
-                    and self.permission(now) == 2
-                    and self.arc_since is not None
-                    and (now - self.arc_since) * 1000
-                    >= self.p['arc_established_wait_ms']
-                    and self.voltage() is not None
-                )
+                # Same prerequisites/order and same pre-lock time as before.
+                # Retain the first failed predicate instead of a generic denial.
+                if self.p['calibration_mode']:
+                    predicate = 'calibration_mode'
+                elif not self.p['voltage_tracking_enabled']:
+                    predicate = 'voltage_tracking_enabled'
+                elif not self.configured:
+                    predicate = 'height_configured'
+                elif self.h is None:
+                    predicate = 'height_missing'
+                elif now - self.h_at >= self.p['status_timeout_s']:
+                    predicate = 'height_fresh'
+                elif self.h[0] not in ('HOLD', 'TRACK'):
+                    predicate = 'height_hold_or_track'
+                elif self.h[3] != 0:
+                    predicate = 'height_fault'
+                elif self.h[11] != 1:
+                    predicate = 'height_referenced'
+                elif self.h[4] > self.p['link_timeout_ms']:
+                    predicate = 'nano_heartbeat_age'
+                elif self.permission(now) != 2:
+                    predicate = 'torch_permission'
+                elif self.arc_since is None:
+                    predicate = 'arc_missing'
+                elif (now - self.arc_since) * 1000 < self.p['arc_established_wait_ms']:
+                    predicate = 'arc_established_dwell'
+                elif self.voltage() is None:
+                    predicate = 'voltage_valid'
 
-                if not valid:
-                    response.success = False
-                    response.message = 'Tracking prerequisites not satisfied'
-                    return response
+            response.success = predicate == 'none'
+            if response.success:
+                self.tracking_authorized = bool(request.data)
+            # Copy under the lock; never hold it across logging/ROS publication.
+            h = self.h
+            detail = (
+                f'state={h[0] if h else "MISSING"} '
+                f'fault={h[3] if h else -1} session={h[5] if h else 0} '
+                f'height_age_ms={(now-self.h_at)*1000 if h else -1:.3f} '
+                f'height_limit_ms={self.p["status_timeout_s"]*1000:.3f} '
+                f'authorized={int(self.tracking_authorized)}'
+            )
 
-            self.tracking_authorized = bool(request.data)
-
-        self.wake.set()
-        response.success = True
-        response.message = (
-            'Tracking enabled' if request.data else 'Tracking disabled'
+        if response.success:
+            self.wake.set()
+            response.message = 'Tracking enabled' if request.data else 'Tracking disabled'
+        else:
+            response.message = 'Tracking prerequisites not satisfied: ' + predicate
+        # This is callback handling time, not transport latency. The ROS log
+        # timestamp follows the callback; entry time allows client correlation.
+        self.get_logger().info(
+            f'[HEIGHT TRACKING SERVICE] enabled={int(request.data)} '
+            f'success={int(response.success)} predicate={predicate} '
+            f'entered_wall_ns={entered_wall_ns} lock_wait_ms={lock_wait_ms:.3f} '
+            f'callback_ms={(time.monotonic()-now)*1000:.3f} {detail}'
         )
         return response
 

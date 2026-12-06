@@ -14,3 +14,6 @@ float64[] cell_median_width_m
 uint32[] cell_valid_readings
 # This sensor cannot establish through-thickness separation.
 bool through_thickness_observed
+# NO_EDGE is an assessed negative, not a zero-width measurement.
+uint32[] cell_no_edge_readings
+uint32 assessed_cells

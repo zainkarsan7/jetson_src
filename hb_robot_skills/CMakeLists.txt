@@ -9,6 +9,9 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
+find_package(OpenCV REQUIRED COMPONENTS core)
+find_package(ament_index_cpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(hb_robot_interfaces REQUIRED)
 find_package(hb_robot_baumer REQUIRED)
@@ -172,15 +175,19 @@ hb_motion
 hb_robot_perception::hb_perception
 )
 
+add_library(kerf_inprocess src/kerf_inprocess.cpp)
+ament_target_dependencies(kerf_inprocess rclcpp hb_robot_interfaces ament_index_cpp)
+target_include_directories(kerf_inprocess PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(kerf_inprocess Python3::Python opencv_core)
 add_executable(inspect_cut_server src/inspect_cut_server.cpp)
 ament_target_dependencies(inspect_cut_server
   rclcpp rclcpp_action geometry_msgs hb_robot_interfaces hb_robot_baumer Eigen3 tf2_eigen
   sensor_msgs std_msgs visualization_msgs moveit_msgs moveit_ros_planning_interface moveit_ros_planning moveit_core)
-target_link_libraries(inspect_cut_server hb_motion hb_robot_perception::hb_perception)
+target_link_libraries(inspect_cut_server kerf_inprocess hb_motion hb_robot_perception::hb_perception)
 
 add_executable(task_state_server src/task_state_server.cpp)
 ament_target_dependencies(task_state_server 
-rclcpp hb_robot_interfaces moveit_msgs std_msgs
+rclcpp hb_robot_interfaces moveit_msgs std_msgs std_srvs
 moveit_ros_planning_interface
 moveit_ros_planning
 )
@@ -224,6 +231,7 @@ install(
     inspect_scene_server
     inspect_profile_server
     inspect_cut_server
+    kerf_inprocess
     approve_motion_server
     cut_profile_server
     hb_motion
@@ -242,14 +250,49 @@ install(
 )
 
 install(PROGRAMS scripts/capture_cut_environment scripts/plot_kerf_depth.py scripts/kerf_identification_node.py DESTINATION lib/${PROJECT_NAME})
-install(FILES scripts/kerf_surface_support.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/kerf_inprocess.py scripts/kerf_opencv_runtime.py scripts/kerf_identification_engine.py scripts/kerf_operational_support.py scripts/kerf_surface_support.py DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config docs DESTINATION share/${PROJECT_NAME})
 install(FILES scripts/cut_environment_filter.py DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
+  ament_add_gtest(kerf_inprocess_test test/kerf_inprocess_test.cpp)
+  target_link_libraries(kerf_inprocess_test kerf_inprocess)
+  ament_target_dependencies(kerf_inprocess_test rclcpp hb_robot_interfaces sensor_msgs)
+  target_compile_definitions(kerf_inprocess_test PRIVATE KERF_TEST_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(kerf_inprocess_test PROPERTIES ENVIRONMENT "ROS_LOCALHOST_ONLY=1;ROS_DOMAIN_ID=217;OPENBLAS_NUM_THREADS=1;OMP_NUM_THREADS=1" TIMEOUT 60)
+  ament_add_pytest_test(kerf_inprocess_python_test test/test_kerf_inprocess.py)
+  ament_add_pytest_test(kerf_opencv_runtime_test test/test_kerf_opencv_runtime.py)
+  ament_add_gtest(torch_io_channel_test test/torch_io_channel_test.cpp)
+  ament_add_gtest(isolated_service_executor_test test/isolated_service_executor_test.cpp)
+  ament_target_dependencies(isolated_service_executor_test rclcpp std_srvs hb_robot_interfaces)
+  set_tests_properties(isolated_service_executor_test PROPERTIES ENVIRONMENT "ROS_LOCALHOST_ONLY=1;ROS_DOMAIN_ID=217" TIMEOUT 15)
+  ament_add_gtest(kerf_support_join_test test/kerf_support_join_test.cpp)
+  ament_target_dependencies(kerf_support_join_test hb_robot_interfaces)
+  ament_add_gtest(inspection_action_result_test test/inspection_action_result_test.cpp)
+  ament_target_dependencies(inspection_action_result_test rclcpp rclcpp_action hb_robot_interfaces sensor_msgs)
+  set_tests_properties(inspection_action_result_test PROPERTIES ENVIRONMENT "ROS_LOCALHOST_ONLY=1;ROS_DOMAIN_ID=217" TIMEOUT 40)
+  ament_target_dependencies(torch_io_channel_test rclcpp ur_msgs hb_robot_interfaces)
+  set_tests_properties(torch_io_channel_test PROPERTIES ENVIRONMENT "ROS_LOCALHOST_ONLY=1;ROS_DOMAIN_ID=217" TIMEOUT 30)
+  ament_add_gtest(flap_command_wait_test test/flap_command_wait_test.cpp)
+  ament_target_dependencies(flap_command_wait_test rclcpp std_srvs)
+  set_tests_properties(flap_command_wait_test PROPERTIES ENVIRONMENT "ROS_LOCALHOST_ONLY=1;ROS_DOMAIN_ID=217" TIMEOUT 30)
+  ament_add_gtest(checked_joint_path_test test/checked_joint_path_test.cpp)
+  ament_target_dependencies(checked_joint_path_test moveit_core moveit_msgs moveit_ros_planning)
+  ament_add_gtest(guided_transit_bridge_test test/guided_transit_bridge_test.cpp)
+  ament_target_dependencies(guided_transit_bridge_test moveit_core moveit_msgs moveit_ros_planning_interface)
+  ament_add_gtest(kerf_axis_trajectory_test test/kerf_axis_trajectory_test.cpp)
+  ament_target_dependencies(kerf_axis_trajectory_test moveit_core moveit_msgs moveit_ros_planning_interface hb_robot_interfaces tf2_eigen)
+  target_link_libraries(kerf_axis_trajectory_test hb_motion hb_robot_perception::hb_perception)
+  ament_add_gtest(torch_axis_geometry_test test/torch_axis_geometry_test.cpp)
+  target_link_libraries(torch_axis_geometry_test Eigen3::Eigen)
+  ament_add_gtest(cut_graph_planner_test test/cut_graph_planner_test.cpp)
+  ament_target_dependencies(cut_graph_planner_test moveit_core moveit_msgs moveit_ros_planning_interface)
+  target_link_libraries(cut_graph_planner_test hb_motion hb_robot_perception::hb_perception)
   ament_add_pytest_test(kerf_surface_support_test test/test_kerf_surface_support.py)
+  ament_add_pytest_test(kerf_operational_support_test test/test_kerf_operational_support.py)
+  ament_add_pytest_test(kerf_delivery_test test/test_kerf_delivery.py)
   ament_add_pytest_test(kerf_multimodal_test test/test_kerf_multimodal.py)
   ament_add_gtest(kerf_process_recorder_test test/kerf_process_recorder_test.cpp)
   ament_target_dependencies(kerf_process_recorder_test hb_robot_interfaces)
@@ -269,7 +312,7 @@ if(BUILD_TESTING)
   ament_add_gtest(kerf_depth_profile_test test/kerf_depth_profile_test.cpp)
   ament_add_gtest(laser_line_inspection_test test/laser_line_inspection_test.cpp)
   ament_target_dependencies(laser_line_inspection_test hb_robot_interfaces hb_robot_baumer tf2_eigen
-    sensor_msgs rclcpp moveit_ros_planning_interface moveit_ros_planning moveit_core)
+    sensor_msgs rclcpp visualization_msgs moveit_ros_planning_interface moveit_ros_planning moveit_core)
   target_link_libraries(laser_line_inspection_test hb_motion hb_robot_perception::hb_perception)
   ament_target_dependencies(kerf_depth_profile_test hb_robot_interfaces tf2_eigen sensor_msgs rclcpp visualization_msgs)
   target_link_libraries(kerf_depth_profile_test hb_robot_perception::hb_perception)

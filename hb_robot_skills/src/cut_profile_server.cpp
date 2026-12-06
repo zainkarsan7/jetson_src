@@ -1,3 +1,6 @@
+#include "hb_robot_skills/motion/checked_joint_path.hpp"
+#include "hb_robot_skills/service_reply_timing.hpp"
+#include "hb_robot_skills/flap_command_wait.hpp"
 #include "hb_robot_skills/motion/trajectory_splice.hpp"
 #include "hb_robot_skills/motion/named_cut_posture.hpp"
 #include "hb_robot_skills/motion/transit_planner.hpp"
@@ -5,6 +8,7 @@
 #include <cstdint>
 #include <future>
 #include "hb_robot_skills/cut_profile_server.hpp"
+#include "hb_robot_skills/kerf_depth_profile.hpp"
 #include <chrono>
 #include <thread>
 #include <iomanip>
@@ -114,7 +118,9 @@ void checkPlanningCancellation() {
         if (!has_parameter("flap_travel_ms")) declare_parameter<int>("flap_travel_ms", 500);
         flap_travel_time_ = std::chrono::milliseconds(get_parameter("flap_travel_ms").as_int());
         if (flap_travel_time_.count() < 0) throw std::invalid_argument("flap_travel_ms must be nonnegative");
-        flap_client_ = create_client<std_srvs::srv::SetBool>("/camera_flap/set_closed");
+        flap_reply_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        flap_client_ = create_client<std_srvs::srv::SetBool>(
+            "/camera_flap/set_closed", rmw_qos_profile_services_default, flap_reply_group_);
         task_sub_=create_subscription<TaskState>("/task_state",rclcpp::QoS(1).transient_local(),
           [this](TaskState::ConstSharedPtr msg) {std::lock_guard<std::mutex> lock(task_mutex_);
             task_state_=*msg;task_received_=std::chrono::steady_clock::now();});
@@ -346,6 +352,8 @@ void checkPlanningCancellation() {
 
         TorchIOConfig torch_config_;
         torch_config_.ignition_enabled=process_enabled_;
+        if(!has_parameter("torch_io_reply_priority")) declare_parameter<int>("torch_io_reply_priority",10);
+        torch_config_.io_reply_priority=get_parameter("torch_io_reply_priority").as_int();
 
         if(!has_parameter("torch_output_pin")){
             torch_config_.torch_output_pin = declare_parameter<int>("torch_output_pin",1);
@@ -437,6 +445,8 @@ void checkPlanningCancellation() {
         auto marker_qos = rclcpp::QoS(1).reliable().transient_local();
         visualization_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>("/cut_profile/cut_plan",marker_qos);
         
+        axis_trajectory_pub_=create_publisher<hb_robot_interfaces::msg::CutAxisTrajectory>(
+            "/cut_profile/axis_trajectory",rclcpp::QoS(16).best_effort().transient_local());
         inspection_seeds_pub_ = create_publisher<hb_robot_interfaces::msg::CutInspectionSeeds>(
             "/cut_profile/inspection_seeds", marker_qos);
         
@@ -1639,8 +1649,36 @@ CutProfileServer::waitForPlanApproval(
         const std::string& description
     ){
 
-        if(goal_handle->is_canceling()) return MotionOutcome::CANCELED;
-        if(cut_stop_requested_ || !taskPermitsExecution()) return MotionOutcome::FAILED;
+        // Evaluate and log the same snapshot: a later healthy TaskState must not
+        // conceal the predicate which prevented this particular dispatch.
+        const auto rejected = [&](const char* stage) -> std::optional<MotionOutcome> {
+            const bool cancel = goal_handle->is_canceling();
+            const bool stopped = cut_stop_requested_.load();
+            const auto task = taskStateFreshness();
+            const auto& s = task.state;
+            const bool permitted = task.fresh && hb_robot::recovery::geometryPermitted(s);
+            if (!cancel && !stopped && permitted) return std::nullopt;
+            const char* predicate = cancel ? "goal_canceling" : stopped ? "cut_stop_requested" :
+                !task.received ? "task_missing" : !task.fresh ? "task_fresh" :
+                s.motion_fault_active ? "motion_fault" : s.process_fault_active ? "process_fault" :
+                !s.supervision_valid ? "supervision_valid" : !s.imu_stable ? "imu_stable" :
+                !s.scene_valid ? "scene_valid" : !s.workpiece_pose_valid ? "pose_valid" : "geometry_permitted";
+            RCLCPP_ERROR(get_logger(),
+                "[CUT DISPATCH REJECTED] stage=%s description='%s' predicate=%s cancel=%d stop=%d "
+                "generation=%llu task_received=%d task_fresh=%d task_age_ms=%.3f task_limit_ms=%d "
+                "supervision=%d imu=%d scene_valid=%d pose_valid=%d motion_fault=%d process_fault=%d "
+                "geometry=%llu pose=%llu scene=%llu",
+                stage, description.c_str(), predicate, int(cancel), int(stopped),
+                static_cast<unsigned long long>(stop_generation_.load()), int(task.received),
+                int(task.fresh), task.age_ms, task_state_timeout_ms_, int(s.supervision_valid),
+                int(s.imu_stable), int(s.scene_valid), int(s.workpiece_pose_valid),
+                int(s.motion_fault_active), int(s.process_fault_active),
+                static_cast<unsigned long long>(s.geometry_version),
+                static_cast<unsigned long long>(s.pose_version),
+                static_cast<unsigned long long>(s.scene_version));
+            return cancel ? MotionOutcome::CANCELED : MotionOutcome::FAILED;
+        };
+        if (const auto failure = rejected("before_dispatch")) return *failure;
         RCLCPP_INFO(
         get_logger(),
         "Executing: %s",
@@ -1650,16 +1688,13 @@ CutProfileServer::waitForPlanApproval(
     publishFeedback(goal_handle, description);
 
     const auto execution_result = move_group_->execute(plan);
-    if(goal_handle->is_canceling()){
-        return MotionOutcome::CANCELED;
-    }
-    if(cut_stop_requested_ || !taskPermitsExecution()) return MotionOutcome::FAILED;
+    if (const auto failure = rejected("after_execution")) return *failure;
     if(!static_cast<bool>(execution_result)){
         
         RCLCPP_ERROR(
             get_logger(),
-            "Motion execution failed: %s",
-            description.c_str()
+            "Motion execution failed: %s moveit_code=%d",
+            description.c_str(), execution_result.val
         );
         return MotionOutcome::FAILED;
     }
@@ -1667,33 +1702,31 @@ CutProfileServer::waitForPlanApproval(
     }
            
     ////////////////////////////////////////////////////////////////
-    bool CutProfileServer::setFlapClosed(bool closed) {
-        using namespace std::chrono_literals;
+    bool CutProfileServer::setFlapClosed(bool closed, const std::function<bool()>& canceled) {
         const char* command = closed ? "close" : "open";
-        try {
-            if (!flap_client_->wait_for_service(1s)) {
-                RCLCPP_ERROR(get_logger(), "Flap service unavailable during %s", command);
-                return false;
-            }
-            auto request = std::make_shared<std_srvs::srv::SetBool::Request>();
-            request->data = closed;
-            auto pending = flap_client_->async_send_request(request);
-            if (pending.wait_for(2s) != std::future_status::ready) {
-                flap_client_->remove_pending_request(pending);
-                RCLCPP_ERROR(get_logger(), "Flap %s acknowledgement timed out", command);
-                return false;
-            }
-            const auto response = pending.get();
-            if (!response->success) {
-                RCLCPP_ERROR(get_logger(), "Flap %s failed: %s", command, response->message.c_str());
-                return false;
-            }
-            std::this_thread::sleep_for(flap_travel_time_);
-            return true;
-        } catch (const std::exception& error) {
-            RCLCPP_ERROR(get_logger(), "Flap %s failed: %s", command, error.what());
-            return false;
-        }
+        const auto result = hb_robot_skills::waitForFlapCommand(
+            flap_client_, closed, flap_travel_time_,
+            [&] { return !rclcpp::ok() || canceled(); },
+            [&](const hb_robot_skills::FlapCommandResult& progress) {
+                RCLCPP_INFO(get_logger(),
+                    "[FLAP WAIT] command=%s stage=%s request=%lld elapsed_ms=%.1f "
+                    "acknowledgement_ms=%.1f stationary=1 torch_ignition_blocked=1",
+                    command, progress.stage.c_str(), static_cast<long long>(progress.request_id),
+                    progress.elapsed_ms, progress.acknowledgement_ms);
+            });
+        const bool acknowledged = result.status == hb_robot_skills::FlapCommandStatus::ACKNOWLEDGED;
+        const char* status = acknowledged ? "ACKNOWLEDGED" :
+            result.status == hb_robot_skills::FlapCommandStatus::CANCELED ? "CANCELED" :
+            result.status == hb_robot_skills::FlapCommandStatus::REJECTED ? "REJECTED" : "ERROR";
+        RCLCPP_INFO(get_logger(),
+            "[FLAP RESULT] command=%s result=%s stage=%s request=%lld elapsed_ms=%.1f "
+            "acknowledgement_ms=%.1f travel_ms=%lld message='%s'",
+            command, status, result.stage.c_str(), static_cast<long long>(result.request_id),
+            result.elapsed_ms, result.acknowledgement_ms,
+            static_cast<long long>(flap_travel_time_.count()), result.message.c_str());
+        if (!acknowledged) RCLCPP_ERROR(get_logger(), "[FLAP] command=%s result=%s stage=%s: %s",
+            command, status, result.stage.c_str(), result.message.c_str());
+        return acknowledged;
     }
 
 void CutProfileServer::initializeHeightInterface()
@@ -1715,10 +1748,11 @@ void CutProfileServer::initializeHeightInterface()
         height_pierce_dwell_ms_ < 0)
         throw std::invalid_argument("Invalid height timing parameters");
 
-    height_callbacks_ = create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+    height_service_receiver_ = std::make_unique<hb_robot_skills::IsolatedServiceExecutor>(
+        *this, integer("height.reply_priority", 10));
     auto trigger = [this](const char* topic) {
-        return create_client<std_srvs::srv::Trigger>(
-            topic, rmw_qos_profile_services_default, height_callbacks_);
+        return height_service_receiver_->node().create_client<std_srvs::srv::Trigger>(
+            get_node_topics_interface()->resolve_topic_name(topic), rmw_qos_profile_services_default);
     };
     height_prepare_client_ = trigger("/torch_height/prepare");
     height_search_client_ = trigger("/torch_height/arc_search");
@@ -1726,7 +1760,7 @@ void CutProfileServer::initializeHeightInterface()
     height_stop_client_ = trigger("/torch_height/stop");
     height_reset_client_ = trigger("/torch_height/reset_fault");
     // A waiting operator service must not block TaskState/timers on the default
-    // callback group. Height replies remain in the existing reentrant group.
+    // callback group. All height command replies use their isolated executor.
     height_recovery_callbacks_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     height_reset_home_service_ = create_service<std_srvs::srv::Trigger>(
         "/cut_profile/reset_height_and_home",
@@ -1734,9 +1768,9 @@ void CutProfileServer::initializeHeightInterface()
                std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
             resetHeightAndHome(*response);
         }, rmw_qos_profile_services_default, height_recovery_callbacks_);
-    height_tracking_client_ = create_client<std_srvs::srv::SetBool>(
-        "/torch_height/set_tracking_enabled", rmw_qos_profile_services_default,
-        height_callbacks_);
+    height_tracking_client_ = height_service_receiver_->node().create_client<std_srvs::srv::SetBool>(
+        get_node_topics_interface()->resolve_topic_name("/torch_height/set_tracking_enabled"),
+        rmw_qos_profile_services_default);
     height_status_receiver_ = std::make_unique<IsolatedCallbackNode>(
         *this, "_height_receiver");
 
@@ -2026,38 +2060,129 @@ bool CutProfileServer::searchHeightAndWaitForArc(
 
 bool CutProfileServer::setHeightTrackingAndWait(bool enabled)
 {
+    const auto started = HeightClock::now();
+    std::shared_ptr<ServiceReplyTiming> timing;
+    HeightClock::time_point acknowledged{};
+    uint32_t expected_session = 0;
+    const auto invalidHeight = [&](const HeightStatus& h, HeightClock::time_point at) {
+        if (h.received == HeightClock::time_point{}) return "height_missing";
+        if (at < h.received || at-h.received > std::chrono::milliseconds(height_status_timeout_ms_))
+            return "height_fresh";
+        if (!h.configured) return "height_configured";
+        if (h.calibration) return "height_calibration_mode";
+        if (!h.session) return "height_session_missing";
+        if (h.state == "OFFLINE") return "height_offline";
+        if (h.fault != 0) return "height_fault";
+        if (h.state == "FAULT" || h.state == "PAUSED") return "height_state";
+        return "none";
+    };
+    // Called outside height_mutex_. Freeze the diagnostic before console I/O.
+    const auto finish = [&](bool success, const char* stage, const std::string& predicate,
+                            const HeightStatus& h, HeightClock::time_point checked_at) {
+        std::ostringstream detail;
+        detail << std::fixed << std::setprecision(3)
+            << "[HEIGHT TRACKING RESULT] enabled=" << enabled << " success=" << success
+            << " stage=" << stage << " predicate=" << predicate
+            << " operation=" << (timing ? timing->operation : 0)
+            << " request=" << (timing ? timing->request_id.load() : -1)
+            << " elapsed_ms=" << std::chrono::duration<double,std::milli>(checked_at-started).count()
+            << " service_elapsed_ms=" << (timing ? timing->elapsedMs() : -1.0)
+            << " reply_callback_ms=" << (timing ? timing->callbackMs() : -1.0)
+            << " feedback_wait_ms=" << (acknowledged == HeightClock::time_point{} ? -1.0 :
+                std::chrono::duration<double,std::milli>(checked_at-acknowledged).count())
+            << " state=" << h.state << " position=" << h.position << " fault=" << h.fault
+            << " configured=" << h.configured << " calibration=" << h.calibration
+            << " referenced=" << h.referenced << " tracking=" << h.tracking
+            << " session=" << h.session << " expected_session=" << expected_session
+            << " height_age_ms=" << (h.received == HeightClock::time_point{} ? -1.0 :
+                std::chrono::duration<double,std::milli>(checked_at-h.received).count())
+            << " height_limit_ms=" << height_status_timeout_ms_
+            << " feedback_after_ack=" << (acknowledged != HeightClock::time_point{} && h.received > acknowledged)
+            << " service_wait_limit_ms=500 reply_limit_ms=1500 feedback_limit_ms=1500";
+        if (success) RCLCPP_INFO(get_logger(), "%s", detail.str().c_str());
+        else RCLCPP_ERROR(get_logger(), "%s", detail.str().c_str());
+        return success;
+    };
+    const auto currentFailure = [&](const char* stage, const std::string& predicate) {
+        const auto h = heightSnapshot();
+        return finish(false, stage, predicate, h, HeightClock::now());
+    };
     try {
     if (!height_tracking_client_ ||
-        !height_tracking_client_->wait_for_service(500ms)) return false;
+        !height_tracking_client_->wait_for_service(500ms))
+        return currentFailure("service_wait", "service_unavailable");
     const auto before = heightSnapshot();
-    if (!heightValid(before)) return false;
-    if (enabled && (!before.referenced || before.state != "HOLD" ||
-        !torch_controller_ || !torch_controller_->hasFreshIO() ||
-        torch_controller_->hasFault())) return false;
+    expected_session = before.session;
+    const auto checked_at = HeightClock::now();
+    if (!heightValid(before, checked_at))
+        return finish(false, "precondition", invalidHeight(before, checked_at), before, checked_at);
+    if (enabled) {
+        const char* predicate = !before.referenced ? "height_referenced" :
+            before.state != "HOLD" ? "height_hold" : !torch_controller_ ? "torch_present" :
+            !torch_controller_->hasFreshIO() ? "torch_io_fresh" :
+            torch_controller_->hasFault() ? "torch_fault" : nullptr;
+        if (predicate) return finish(false, "precondition", predicate, before, checked_at);
+    }
     auto request = std::make_shared<std_srvs::srv::SetBool::Request>();
     request->data = enabled;
-    auto pending = height_tracking_client_->async_send_request(request);
-    if (pending.wait_for(1500ms) != std::future_status::ready) {
+    timing = std::make_shared<ServiceReplyTiming>();
+    auto pending = height_tracking_client_->async_send_request(request,
+        [timing](rclcpp::Client<std_srvs::srv::SetBool>::SharedFuture) { timing->received(); });
+    timing->request_id.store(pending.request_id);
+    const auto reply_deadline = HeightClock::now() + 1500ms;
+    RCLCPP_INFO(get_logger(),
+        "[HEIGHT TRACKING REQUEST] enabled=%d operation=%llu request=%lld service=%s "
+        "before_state=%s before_tracking=%d session=%u callback_group=isolated_context_executor",
+        int(enabled), static_cast<unsigned long long>(timing->operation),
+        static_cast<long long>(pending.request_id), height_tracking_client_->get_service_name(),
+        before.state.c_str(), int(before.tracking), before.session);
+    if (pending.wait_until(reply_deadline) != std::future_status::ready) {
         height_tracking_client_->remove_pending_request(pending);
-        return false;
+        return currentFailure("service_reply", "service_reply_timeout");
     }
-    if (!pending.get()->success) return false;
-    const auto acknowledged = HeightClock::now();
+    const auto response = pending.get();
+    // Keep acknowledgement time before logging so console latency cannot make
+    // a real post-ACK Nano snapshot appear pre-ACK.
+    acknowledged = HeightClock::now();
+    const auto callback_ms = timing->callbackMs();
+    const auto waiter_ms = timing->elapsedMs();
+    RCLCPP_INFO(get_logger(),
+        "[HEIGHT TRACKING ACK] enabled=%d operation=%llu request=%lld success=%d "
+        "service_elapsed_ms=%.3f reply_callback_ms=%.3f callback_to_waiter_ms=%.3f message='%s'",
+        int(enabled), static_cast<unsigned long long>(timing->operation),
+        static_cast<long long>(pending.request_id), int(response && response->success),
+        waiter_ms, callback_ms, callback_ms < 0 ? -1.0 : waiter_ms-callback_ms,
+        response ? response->message.c_str() : "null response");
+    if (!response || !response->success)
+        return currentFailure("service_reply", "service_rejected");
     const auto deadline = acknowledged + 1500ms;
     while (rclcpp::ok() && HeightClock::now() < deadline) {
         std::unique_lock<std::mutex> lock(height_mutex_);
-        const auto& h = height_status_;
-        if (!heightValid(h) || h.session != before.session) return false;
+        const auto h = height_status_;
+        const auto at = HeightClock::now();
+        if (!heightValid(h, at) || h.session != before.session) {
+            const auto predicate = !heightValid(h, at) ? invalidHeight(h, at) : "height_session_changed";
+            lock.unlock();
+            return finish(false, "feedback", predicate, h, at);
+        }
         // Require a later actual Nano snapshot, not the service's local flag.
         if (h.received > acknowledged && h.tracking == enabled &&
-            (enabled ? (h.state == "HOLD" || h.state == "TRACK") : h.state != "TRACK"))
-            return true;
+            (enabled ? (h.state == "HOLD" || h.state == "TRACK") : h.state != "TRACK")) {
+            lock.unlock();
+            return finish(true, "feedback", "confirmed", h, at);
+        }
         height_cv_.wait_for(lock, 20ms);
     }
-    return false;
+    const auto h = heightSnapshot();
+    const auto at = HeightClock::now();
+    const char* predicate = !rclcpp::ok() ? "ros_shutdown" :
+        h.received <= acknowledged ? "feedback_not_after_ack" :
+        h.tracking != enabled ? "tracking_flag_mismatch" :
+        (enabled ? (h.state != "HOLD" && h.state != "TRACK") : h.state == "TRACK") ?
+            "tracking_state_mismatch" : "feedback_deadline_elapsed";
+    return finish(false, "feedback_timeout", predicate, h, at);
     } catch (const std::exception& e) {
-        RCLCPP_ERROR(get_logger(), "Height tracking error: %s", e.what());
-        return false;
+        return currentFailure("exception", e.what());
     }
 }
 
@@ -2483,6 +2608,25 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
     history.cut_id=goal_handle->get_goal()->cut_id;history.plan_id=source_plan_id;
     history.feature_id=cut.name;history.execution_version=execution_version_;
     history.geometry_version=execution_state_.geometry_version;history.pose_version=execution_state_.pose_version;
+    // Snapshot the executed geometry, including the recut interval and local transform.
+    const auto recorded_plan=stored_plans_.find(source_plan_id);
+    if(recorded_plan!=stored_plans_.end()) {
+        const auto& stored=recorded_plan->second;
+        if(!stored.local_context.context_id.empty()) history.cut_pose=stored.local_context.estimate.pose;
+        else {std::lock_guard<std::mutex> lock(estimate_mutex_);history.cut_pose=latest_estimate_.pose;}
+        for(const auto& f:stored.geometry.cut_features) if(f.name==cut.name) {
+            FeatureCoordinates c(f);
+            history.feature_start.x=c.start.x();history.feature_start.y=c.start.y();
+            history.feature_end.x=c.end.x();history.feature_end.y=c.end.y();
+            history.feature_inward.x=c.inward.x();history.feature_inward.y=c.inward.y();
+            history.feature_geometry_valid=true;
+        }
+        history.attempted_intervals=stored.intervals;
+        if(history.attempted_intervals.empty()) {
+            hb_robot::recovery::Interval whole;whole.segment_id=cut.name;whole.s0=0;whole.s1=1;
+            history.attempted_intervals.push_back(whole);
+        }
+    }
     KerfProcessRecorder process_record(history,[this,&torch] {
         hb_robot_interfaces::msg::KerfProcessSample sample;const auto stamp=now();sample.stamp=stamp;
         const auto data=torch.snapshot();sample.io_stamp=data.stamp;
@@ -2497,16 +2641,21 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
             const auto current=planning_scene_monitor_->getStateMonitor()->getCurrentStateAndTime();
             sample.joint_stamp=current.second;
             const double age=(stamp-current.second).seconds();
-            // Evidence validity only: these bounds NEVER stop motion or change watchdogs.
-            sample.position_valid=current.first && age>=-.005 && age<=.25 &&
-                std::abs((data.stamp-current.second).seconds())<=.15;
+            // Validate each stream independently. Offline inference pairs this
+            // measured FK pose with retained IO at joint_stamp, not the newest
+            // IO snapshot at recorder wake-up. These are evidence bounds only.
+            sample.position_valid=current.first && current.second.nanoseconds()>0 &&
+                age>=-.005 && age<=.25;
             if(current.first) {
                 current.first->update();const auto p=current.first->getGlobalLinkTransform(plasma_link_).translation();
                 sample.tcp_position.x=p.x();sample.tcp_position.y=p.y();sample.tcp_position.z=p.z();
+                const Eigen::Vector3d axis=-current.first->getGlobalLinkTransform(plasma_link_).linear().col(2);
+                sample.torch_axis.x=axis.x();sample.torch_axis.y=axis.y();sample.torch_axis.z=axis.z();
             }
         }
         return sample;
     });
+    if(kerf_process_recording_) process_record.start();
     height_tracking_expected_.store(false);
     MotionOutcome outcome = MotionOutcome::FAILED;
     bool normal = false;
@@ -2520,7 +2669,8 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
 
             if (canceled()) break;
 
-            if (!setFlapClosed(true)) {
+            publishFeedback(goal_handle, cut.name + ": waiting for camera flap close acknowledgement");
+            if (!setFlapClosed(true, canceled)) {
                 RCLCPP_ERROR(get_logger(), "[CUT] Flap close failed");
                 break;
             }
@@ -2541,18 +2691,41 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
                 std::chrono::milliseconds(height_pierce_dwell_ms_);
             while (HeightClock::now() < pierce_until && !canceled() && !torch.hasFault())
                 std::this_thread::sleep_for(10ms);
-            if (canceled() || torch.hasFault() || !enableHeightTracking()) break;
+            const bool ros_stopped_before_tracking = !rclcpp::ok();
+            const bool goal_canceled_before_tracking = goal_handle->is_canceling();
+            const bool cut_stopped_before_tracking = cut_stop_requested_.load();
+            const bool stopped_before_tracking = ros_stopped_before_tracking ||
+                goal_canceled_before_tracking || cut_stopped_before_tracking;
+            const bool torch_fault_before_tracking = torch.hasFault();
+            if (stopped_before_tracking || torch_fault_before_tracking) {
+                RCLCPP_ERROR(get_logger(),
+                    "[CUT DISPATCH REJECTED] stage=before_tracking feature=%s predicate=%s "
+                    "canceled_or_stopped=%d torch_fault=%d cut_goal_submitted=0 %s",
+                    cut.name.c_str(), ros_stopped_before_tracking ? "ros_shutdown" :
+                    goal_canceled_before_tracking ? "goal_canceling" :
+                    cut_stopped_before_tracking ? "cut_stop_requested" : "torch_fault",
+                    int(stopped_before_tracking), int(torch_fault_before_tracking), torch.diagnostic().c_str());
+                break;
+            }
+            if (!enableHeightTracking()) {
+                RCLCPP_ERROR(get_logger(),
+                    "[CUT DISPATCH REJECTED] stage=tracking_enable feature=%s "
+                    "predicate=tracking_handshake_failed cut_goal_submitted=0; see HEIGHT TRACKING RESULT",
+                    cut.name.c_str());
+                break;
+            }
 
-            if(kerf_process_recording_) process_record.start();
+            if(kerf_process_recording_) process_record.markDispatched();
             outcome = executeMotion(cut.process.cut, goal_handle, cut.name + ": cut");
-            process_record.requestStop();
+            // Retain delayed joint samples during the existing shutdown wait.
+            // Their source timestamps can still belong to the last cut segment.
             normal = outcome == MotionOutcome::SUCCESS && !canceled() && !torch.hasFault();
         } while (false);
     } catch (const std::exception& e) {
         RCLCPP_ERROR(get_logger(), "Cut exception: %s", e.what());
     }
 
-    process_record.requestStop(); // Never join a diagnostic worker before torch shutdown.
+    // Recorder remains passive through shutdown; never join before output OFF.
     bool tracking_off = false;
     if (normal) {
         // Normal completion: stop corrections before removing the arc.
@@ -2566,6 +2739,7 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
     }
     const bool off = torch.requestShutdown(1500ms) == TorchCommandResult::CONFIRMED;
     const bool idle = off && torch.finishCut();
+    process_record.requestStop(); // Stop before HOME/retract motion contributes poses.
     bool homed = false;
     if (normal && tracking_off && idle && !canceled()) {
         height_phase_.store(HeightPhase::RETURN);
@@ -2576,14 +2750,15 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
         stopHeightAsync();
     }
     if(kerf_process_recording_) {
-        try {kerf_process_pub_->publish(process_record.finish());}
+        try {kerf_process_pub_->publish(process_record.finish(true,outcome==MotionOutcome::SUCCESS));}
         catch(const std::exception& e) {RCLCPP_WARN(get_logger(),"[KERF PROCESS RECORD] %s",e.what());}
     }
     height_phase_.store(HeightPhase::IDLE);
     torch.setActiveSegment("");
     if (goal_handle->is_canceling()) return MotionOutcome::CANCELED;
     if (!homed || !idle || canceled()) return MotionOutcome::FAILED;
-    if (!setFlapClosed(false)) return MotionOutcome::FAILED;
+    publishFeedback(goal_handle, cut.name + ": waiting for camera flap open acknowledgement");
+    if (!setFlapClosed(false, canceled)) return MotionOutcome::FAILED;
     return outcome;
 }
 
@@ -2592,6 +2767,23 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
                 const std::shared_ptr<GoalHandleCutProfile>goal_handle){
 
         for (const auto& cut: executable_plan_.cuts){
+            // Publish the stored executable (including relocalization/recut),
+            // never reconstruct orientation from a nominal surface normal.
+            hb_robot_interfaces::msg::CutAxisTrajectory axis_path;
+            axis_path.plan_id=executable_plan_.plan_id;axis_path.feature_id=cut.name;
+            axis_path.cut_id=goal_handle->get_goal()->cut_id;axis_path.tcp_link=plasma_link_;
+            axis_path.execution_version=execution_version_;
+            axis_path.geometry_version=execution_state_.geometry_version;axis_path.pose_version=execution_state_.pose_version;
+            axis_path.start_state=cut.process.cut.start_state_;
+            axis_path.trajectory=cut.process.cut.trajectory_;
+            axis_path.header.frame_id=move_group_->getRobotModel()->getModelFrame();
+            axis_path.header.stamp=now();
+            if(!axis_path.trajectory.joint_trajectory.points.empty()) {
+                axis_path.trajectory.joint_trajectory.header=axis_path.header;
+                axis_trajectory_pub_->publish(axis_path);
+                RCLCPP_INFO(get_logger(),"[TORCH AXIS PATH] plan=%s feature=%s points=%zu link=%s source=executable_planned_fk",
+                    axis_path.plan_id.c_str(),cut.name.c_str(),axis_path.trajectory.joint_trajectory.points.size(),plasma_link_.c_str());
+            }
             active_segment_=cut.name;
             RCLCPP_INFO(
             get_logger(),
@@ -4860,74 +5052,11 @@ void CutProfileServer::requestRecoveryStop()
                         const planning_scene::PlanningSceneConstPtr& scene,
                         const std::string& group)
                     {
-                        if (!scene) return false;
-
-                        const auto& jt = plan.trajectory_.joint_trajectory;
-                        if (jt.points.empty() || jt.joint_names.empty())
-                            return false;
-
-                        auto state = scene->getCurrentState();
-                        const auto* jmg = state.getJointModelGroup(group);
-                        if (!jmg ||
-                            jt.joint_names.size() !=
-                                jmg->getActiveJointModels().size())
-                            return false;
-
-                        for (const auto* joint : jmg->getActiveJointModels()) {
-                            if (std::count(jt.joint_names.begin(),
-                                        jt.joint_names.end(),
-                                        joint->getName()) != 1)
-                                return false;
-                        }
-
-                        for (const auto& point : jt.points) {
-                            if (point.positions.size() != jt.joint_names.size())
-                                return false;
-                            for (double q : point.positions)
-                                if (!std::isfinite(q)) return false;
-                        }
-
-                        auto collisionFree = [&](const std::vector<double>& q) {
-                            for (size_t j = 0; j < q.size(); ++j)
-                                state.setVariablePosition(jt.joint_names[j], q[j]);
-
-                            state.update();
-                            
-                            return state.satisfiesBounds(jmg) &&
-                                !scene->isStateColliding(state, group);
-                        };
-
-                        if (!collisionFree(jt.points.front().positions))
-                            return false;
-
-                        for (size_t i = 1; i < jt.points.size(); ++i) {
-                            const auto& a = jt.points[i - 1].positions;
-                            const auto& b = jt.points[i].positions;
-
-                            double max_delta = 0.0;
-                            for (size_t j = 0; j < a.size(); ++j)
-                                max_delta =
-                                    std::max(max_delta, std::abs(b[j] - a[j]));
-
-                            const int steps = std::max(
-                                1, static_cast<int>(
-                                    std::ceil(max_delta / 0.01)));
-
-                            for (int k = 1; k <= steps; ++k) {
-                                std::vector<double> q(a.size());
-
-                                const double alpha =
-                                    static_cast<double>(k) / steps;
-
-                                for (size_t j = 0; j < a.size(); ++j)
-                                    q[j] = a[j] + alpha * (b[j] - a[j]);
-
-                                if (!collisionFree(q))
-                                    return false;
-                            }
-                        }
-
-                        return true;
+                        std::string failure;
+                        const bool valid=motion::checkedJointPath(plan.trajectory_,scene,group,failure);
+                        if(!valid) RCLCPP_WARN(rclcpp::get_logger("cut_profile_server"),
+                            "[CUT RECOVERY PATH REJECT] predicate=%s",failure.c_str());
+                        return valid;
                     }
 
                     } // anonymous namespace
@@ -5155,11 +5284,16 @@ void CutProfileServer::finishRecoveryMotion()
                     jmg, "inspection_home");
 
                 home.update();
-                const bool recover_to_station=stored.consumed && stored.station && stored.local_context.localized;
+                const bool recover_to_station=bool(stored.station);
+                const bool reuse_cut_exit=stored.consumed && recover_to_station && stored.local_context.localized;
+                // A failed acquisition/adaptation has a station even without a
+                // committed correction. Copy identity before clearing stale fits.
+                const auto destination_context=stored.local_context.localized ? stored.local_context :
+                    (stored.station ? stored.station->context : CutLocalContext{});
                 auto destination=home;
                 const std::string destination_name=recover_to_station ? "saved_inspection_station" : "inspection_home";
                 if(recover_to_station) {
-                    const auto& context=stored.local_context;
+                    const auto& context=destination_context;
                     const auto& joints=context.station;
                     if(context.cut_id!=stored.cut_id || context.feature_id!=cut.name ||
                         context.context_id.empty() || joints.name.size()!=joints.position.size() || joints.name.empty()) {
@@ -5173,7 +5307,7 @@ void CutProfileServer::finishRecoveryMotion()
                         destination.setVariablePosition(name,q);
                     }
                     destination.update();
-                    if(!cut.transit_out) {fail("Saved corrected retract-to-station route missing");return;}
+                    if(reuse_cut_exit && !cut.transit_out) {fail("Saved corrected retract-to-station route missing");return;}
                 }
 
                 std::optional<
@@ -5215,6 +5349,11 @@ void CutProfileServer::finishRecoveryMotion()
                     // Preserve the same approval/stop/scene gates, but submit no motion.
                     to_retract=recovery_transit(*actual,*actual);
                     if(to_retract) to_destination=recovery_transit(*actual,*actual);
+                } else if(recover_to_station && !stored.consumed) {
+                    // No cutting motion occurred: return directly to the exact
+                    // saved station; do not visit the nominal retract or home.
+                    to_retract=recovery_transit(*actual,destination);
+                    if(to_retract) to_destination=recovery_transit(destination,destination);
                 } else if (request->prefer_retract_endpoint) {
                     // Before a cut, the shared station is the recovery waypoint;
                     // after cutting, retain the executed plan's actual retract.
@@ -5233,7 +5372,7 @@ void CutProfileServer::finishRecoveryMotion()
                         return;
                     }
                     if (to_retract) {
-                        if(recover_to_station) {
+                        if(reuse_cut_exit) {
                             // This is the cut-approved corrected retract -> nominal retract
                             // -> station route. Revalidate it; do not plan it again.
                             to_destination=*cut.transit_out;
@@ -5249,7 +5388,10 @@ void CutProfileServer::finishRecoveryMotion()
                     fail("Recovery canceled or preconditions changed during planning");
                     return;
                 }
-                if (!setFlapClosed(false)) {
+                if (!setFlapClosed(false, [&] {
+                        return goal->is_canceling() || escape_busy_.load() ||
+                            stop_generation_.load()!=recovery_stop_generation;
+                    })) {
                     fail("Could not open camera flap for recovery");
                     return;
                 }
@@ -5302,7 +5444,7 @@ void CutProfileServer::finishRecoveryMotion()
 
             if (!recoveryPathValid(*to_retract, scene, planning_group_) ||
                 !recoveryPathValid(*to_destination, scene, planning_group_) ||
-                (stored.station && !already_at_station && !relocalizer_->pathValid(recover_to_station ? stored.station->exit_to_station : *to_destination,recovery_parent,stored.local_context,true))) {
+                (stored.station && !already_at_station && !relocalizer_->pathValid(reuse_cut_exit ? stored.station->exit_to_station : *to_destination,recovery_parent,stored.local_context,true))) {
                 fail("Recovery trajectory collision/bounds validation failed");
                 return;
             }
@@ -5394,8 +5536,9 @@ void CutProfileServer::finishRecoveryMotion()
                 get_logger(),
                 "[CUT RECOVERY] Awaiting operator approval: "
                 "plan=%s route=%s",
-                request->interrupted_plan_id.c_str(),recover_to_station ?
-                "actual->corrected_retract->nominal_retract->saved_station" : "actual->retract->inspection_home");
+                request->interrupted_plan_id.c_str(),already_at_station ? "saved_station_hold (no motion)" :
+                reuse_cut_exit ? "actual->corrected_retract->nominal_retract->saved_station" :
+                recover_to_station ? "actual->saved_station" : "actual->retract->inspection_home");
             const uint64_t stop_generation_before_approval = recovery_stop_generation;
             const auto approval = waitForRecoveryApproval(goal);
 
@@ -5454,7 +5597,7 @@ void CutProfileServer::finishRecoveryMotion()
                 scene->getWorld()->hasObject("inspection_workpiece") ||
                 !recoveryPathValid(*to_retract, scene, planning_group_) ||
                 !recoveryPathValid(*to_destination, scene, planning_group_) ||
-                (stored.station && !already_at_station && !relocalizer_->pathValid(recover_to_station ? stored.station->exit_to_station : *to_destination,recovery_home_parent,stored.local_context,true))) {
+                (stored.station && !already_at_station && !relocalizer_->pathValid(reuse_cut_exit ? stored.station->exit_to_station : *to_destination,recovery_home_parent,stored.local_context,true))) {
                 fail("Recovery paths invalid after approval");
                 return;
             }
@@ -5564,7 +5707,7 @@ void CutProfileServer::finishRecoveryMotion()
             result->success = true;
             result->home_reached = !recover_to_station;
             result->station_reached = recover_to_station;
-            result->local_context_id = recover_to_station ? stored.local_context.context_id : "";
+            result->local_context_id = recover_to_station ? destination_context.context_id : "";
             result->interrupted = false;
             result->pose_revalidation_required = !taskStateFreshness().state.workpiece_pose_valid;
             result->message = "Recovery completed at "+destination_name;

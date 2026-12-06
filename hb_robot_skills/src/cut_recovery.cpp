@@ -120,6 +120,7 @@ CutProfileServer::~CutProfileServer() {
   // Workers may still wait for height feedback while exiting. Join them first,
   // then stop the isolated receiver before its cache/mutex members are destroyed.
   if(height_status_receiver_) height_status_receiver_->stop();
+  if(height_service_receiver_) height_service_receiver_->stop();
 }
 
 

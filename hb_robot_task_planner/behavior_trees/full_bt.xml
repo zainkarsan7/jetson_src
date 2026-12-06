@@ -35,11 +35,11 @@
     <Sequence>
       <SubTree ID="ObserveAndEvaluate"/>
       <Fallback>
-        <KerfVerified/>
+        <KerfAccepted/>
         <Sequence>
           <KerfInconclusive/>
           <SubTree ID="ObserveAndEvaluate"/>
-          <KerfVerified/>
+          <KerfAccepted/>
         </Sequence>
         <Sequence>
           <ResidualDetected/>
@@ -50,7 +50,7 @@
           <ValidateTaskState/>
           <ExecuteRecut/>
           <SubTree ID="ObserveAndEvaluate"/>
-          <KerfVerified/>
+          <KerfAccepted/>
         </Sequence>
       </Fallback>
     </Sequence>

@@ -1,4 +1,7 @@
 #include "hb_robot_skills/motion/transit_planner.hpp"
+#include "hb_robot_skills/motion/checked_joint_path.hpp"
+#include "hb_robot_skills/motion/guided_transit_bridge.hpp"
+#include "hb_robot_skills/motion/planning_budget.hpp"
 #include <moveit/robot_trajectory/robot_trajectory.h>
 #include <moveit/trajectory_processing/iterative_time_parameterization.h>
 
@@ -22,8 +25,10 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
     const rclcpp::Logger& logger,
     const moveit::core::RobotState& start_state,
     const moveit::core::RobotState& target_state,
-    const TransitPlannerOptions& options)
+    const TransitPlannerOptions& options,
+    GuidedPTPDiagnostics* diagnostics)
 {
+    if (diagnostics) *diagnostics = {};
     using State = moveit::core::RobotState;
     using Plan = MoveGroup::Plan;
     using Trajectory = robot_trajectory::RobotTrajectory;
@@ -658,135 +663,79 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
             break;
     }
 }
-    if (!bridge_leg)
-    {
-        RCLCPP_INFO(
-            logger,
-            "[GUIDED PTP] failed waypoints=%u "
-            "IK=%u PTP=%u",
-            accepted_waypoints,
-            ik_calls,
-            ptp_calls);
+    const auto assemble = [&](const Plan& bridge) -> std::optional<Plan> {
+        std::vector<Plan> segments(front_legs.begin(), front_legs.end());
+        segments.push_back(bridge);
+        segments.insert(segments.end(), back_legs.begin(), back_legs.end());
+        std::string error;
+        auto result = assembleGuidedTransit(start_state, target_state, planning_group,
+            segments, options.velocity_scaling, options.acceleration_scaling,
+            [&](const Plan& candidate) {
+                return validTrajectory(candidate, start_state, target_state) &&
+                    (!options.validate || options.validate(candidate));
+            }, error);
+        if (!result)
+            RCLCPP_WARN(logger, "[GUIDED ASSEMBLY] rejected predicate=%s", error.c_str());
+        return result;
+    };
 
-        return std::nullopt;
+    std::optional<Plan> result;
+    std::string bridge_planner;
+    if (bridge_leg) result = assemble(*bridge_leg);
+    if (!bridge_leg && options.guided_sampling_bridge_enabled &&
+        (!front_legs.empty() || !back_legs.empty())) {
+        RCLCPP_INFO(logger,
+            "[GUIDED BRIDGE] retaining front_legs=%zu back_legs=%zu remaining_joint=%.3f; PTP exhausted IK=%u PTP=%u",
+            front_legs.size(), back_legs.size(), jointDifference(front, back), ik_calls, ptp_calls);
+        result = selectGuidedSamplingBridge(front_legs.size()+back_legs.size(),
+            [&](const GuidedBridgePlanner& choice) -> std::optional<Plan> {
+                const double time_s = PlanningBudgetScope::slice(choice.time_s, "guided sampling bridge");
+                group.clearPoseTargets();
+                group.clearPathConstraints();
+                group.setStartState(front);
+                if (!group.setJointValueTarget(back)) return {};
+                group.setPlanningPipelineId("ompl");
+                group.setPlannerId(choice.id);
+                group.setPlanningTime(time_s);
+                group.setNumPlanningAttempts(choice.attempts);
+                group.setMaxVelocityScalingFactor(options.velocity_scaling);
+                group.setMaxAccelerationScalingFactor(options.acceleration_scaling);
+                const auto attempt_started = Clock::now();
+                Plan bridge;
+                const auto code = options.request_plan ? options.request_plan(group, bridge) : group.plan(bridge);
+                PlanningBudgetScope::check("guided sampling bridge result");
+                const bool valid = code == moveit::core::MoveItErrorCode::SUCCESS &&
+                    validTrajectory(bridge, front, back);
+                RCLCPP_INFO(logger,
+                    "[GUIDED BRIDGE TRY] planner=ompl/%s code=%d valid=%d elapsed_s=%.3f remaining_joint=%.3f scene=retained",
+                    choice.id, code.val, int(valid),
+                    std::chrono::duration<double>(Clock::now()-attempt_started).count(), jointDifference(front, back));
+                if (!valid) return {};
+                return bridge;
+            }, [&](const Plan& bridge) {
+                auto whole = assemble(bridge);
+                if (whole) RCLCPP_INFO(logger, "[GUIDED BRIDGE ROUTE] whole_route_cost=%.3f points=%zu",
+                    guidedRouteCost(*whole), whole->trajectory_.joint_trajectory.points.size());
+                return whole;
+            }, bridge_planner);
     }
-
-    // --------------------------------------------------
-    // 5. Assemble the successful PTP segments
-    // --------------------------------------------------
-
-    std::vector<Plan> segments;
-    segments.reserve(
-        front_legs.size() + 1 + back_legs.size());
-
-    for (const auto& leg : front_legs)
-        segments.push_back(leg);
-
-    segments.push_back(*bridge_leg);
-
-    for (const auto& leg : back_legs)
-        segments.push_back(leg);
-
-    Trajectory combined(model, planning_group);
-
-    State segment_start(start_state);
-
-    for (const auto& segment : segments)
-    {
-        Trajectory part(model, planning_group);
-
-        part.setRobotTrajectoryMsg(
-            segment_start, segment.trajectory_);
-
-        if (part.getWayPointCount() < 2)
-            return std::nullopt;
-
-        for (std::size_t i = 0;
-             i < part.getWayPointCount(); ++i)
-        {
-            // Avoid duplicating the shared endpoint.
-            if (!combined.empty() && i == 0)
-                continue;
-
-            combined.addSuffixWayPoint(
-                part.getWayPoint(i), 0.0);
-        }
-
-        segment_start = part.getLastWayPoint();
+    if (!result) {
+        RCLCPP_INFO(logger, "[GUIDED PTP] failed waypoints=%u IK=%u PTP=%u retained_front=%zu retained_back=%zu bridge_repair=%d",
+            accepted_waypoints, ik_calls, ptp_calls, front_legs.size(), back_legs.size(),
+            int(options.guided_sampling_bridge_enabled));
+        return {};
     }
-
-    if (combined.getWayPointCount() < 2)
-        return std::nullopt;
-
-    // Check exact requested endpoints.
-    if (jointDifference(
-            combined.getFirstWayPoint(),
-            start_state) > 1e-3 ||
-        jointDifference(
-            combined.getLastWayPoint(),
-            target_state) > 1e-3)
-    {
-        return std::nullopt;
+    result->planning_time_ = std::chrono::duration<double>(Clock::now()-started).count();
+    if (diagnostics) {
+        diagnostics->sampling_bridge_used = !bridge_planner.empty();
+        diagnostics->bridge_planner = bridge_planner;
     }
-
-    // Recheck the entire combined trajectory.
-    for (std::size_t i = 0;
-         i < combined.getWayPointCount(); ++i)
-    {
-        if (!validState(combined.getWayPoint(i)))
-            return std::nullopt;
-
-        if (i > 0 &&
-            !validEdge(
-                combined.getWayPoint(i - 1),
-                combined.getWayPoint(i)))
-        {
-            return std::nullopt;
-        }
-    }
-
-    // --------------------------------------------------
-    // 6. Time parameterization
-    // --------------------------------------------------
-
-    trajectory_processing::IterativeParabolicTimeParameterization
-        time_parameterization;
-
-    if (!time_parameterization.computeTimeStamps(
-            combined,
-            options.velocity_scaling,
-            options.acceleration_scaling))
-    {
-        RCLCPP_WARN(
-            logger,
-            "[GUIDED PTP] Time parameterization failed");
-
-        return std::nullopt;
-    }
-
-    Plan result;
-
-    moveit::core::robotStateToRobotStateMsg(
-        start_state, result.start_state_);
-
-    combined.getRobotTrajectoryMsg(result.trajectory_);
-
-    result.planning_time_ =
-        std::chrono::duration<double>(
-            Clock::now() - started).count();
-
-    RCLCPP_INFO(
-        logger,
-        "[GUIDED PTP] SUCCESS waypoints=%u "
-        "segments=%zu IK=%u PTP=%u "
-        "trajectory_points=%zu time=%.3fs",
-        accepted_waypoints,
-        segments.size(),
-        ik_calls,
-        ptp_calls,
-        combined.getWayPointCount(),
-        result.planning_time_);
-
+    RCLCPP_INFO(logger,
+        "[GUIDED PTP] SUCCESS mode=%s bridge=%s waypoints=%u segments=%zu IK=%u PTP=%u trajectory_points=%zu time=%.3fs",
+        bridge_planner.empty() ? "ptp" : "ptp_with_ompl_bridge",
+        bridge_planner.empty() ? "PTP" : bridge_planner.c_str(), accepted_waypoints,
+        front_legs.size()+1+back_legs.size(), ik_calls, ptp_calls,
+        result->trajectory_.joint_trajectory.points.size(), result->planning_time_);
     return result;
 }
     
@@ -855,6 +804,14 @@ std::optional<MoveGroup::Plan> planTransit(
     const auto score = [&](const Plan& plan)
         -> std::optional<Metrics>
     {
+        // A planner reporting SUCCESS does not authorize a colliding path.
+        // Reject inside selection so guided PTP/OMPL can repair the connection.
+        std::string failure;
+        if (options.scene && !checkedJointPath(plan.trajectory_, options.scene,
+                group.getName(), failure, options.guided_check_step_rad)) {
+            RCLCPP_WARN(logger,"[TRANSIT CANDIDATE REJECT] predicate=%s; trying remaining planners",failure.c_str());
+            return std::nullopt;
+        }
         if (options.validate && !options.validate(plan)) return std::nullopt;
         const auto& jt = plan.trajectory_.joint_trajectory;
 
@@ -935,6 +892,7 @@ std::optional<MoveGroup::Plan> planTransit(
     std::string best_planner;
     int successful = 0;
     int attempts = 0;
+    bool compare_repaired_route = false;
 
     const auto tryPlanner = [&](const std::string& pipeline,
                                 const std::string& planner,
@@ -969,6 +927,9 @@ std::optional<MoveGroup::Plan> planTransit(
                 std::chrono::steady_clock::now() - t0).count();
 
         if (result != moveit::core::MoveItErrorCode::SUCCESS) {
+            if (compare_repaired_route) RCLCPP_INFO(logger,
+                "[TRANSIT COMPARE] direct=%s/%s code=%d result=planning_failed",
+                pipeline.c_str(), planner.c_str(), result.val);
             RCLCPP_DEBUG(
                 logger,
                 "[TRANSIT TRY] %s/%s failed time=%.2fs",
@@ -979,9 +940,12 @@ std::optional<MoveGroup::Plan> planTransit(
         auto metrics = score(candidate);
 
         if (!metrics) {
-            RCLCPP_DEBUG(
+            if (compare_repaired_route) RCLCPP_INFO(logger,
+                "[TRANSIT COMPARE] direct=%s/%s result=validation_rejected",
+                pipeline.c_str(), planner.c_str());
+            RCLCPP_WARN(
                 logger,
-                "[TRANSIT TRY] %s/%s rejected by trajectory checks time=%.2fs",
+                "[TRANSIT TRY] %s/%s rejected by trajectory checks time=%.2fs; fallback eligible",
                 pipeline.c_str(), planner.c_str(), elapsed_s);
             return false;
         }
@@ -993,6 +957,9 @@ std::optional<MoveGroup::Plan> planTransit(
             metrics->cost, metrics->max_joint, elapsed_s);
 
         ++successful;
+        if (compare_repaired_route) RCLCPP_INFO(logger,
+            "[TRANSIT COMPARE] direct=%s/%s cost=%.3f max_joint=%.3f best_before=%.3f",
+            pipeline.c_str(), planner.c_str(), metrics->cost, metrics->max_joint, best_metrics.cost);
 
         if (!best || metrics->cost < best_metrics.cost) {
             best = std::move(candidate);
@@ -1013,16 +980,18 @@ std::optional<MoveGroup::Plan> planTransit(
     tryPlanner("pilz_industrial_motion_planner", "PTP", 2.0,1);
     if (!goodEnough() && options.guided_ptp_enabled)
         {
+            GuidedPTPDiagnostics guided_info;
             auto guided = planGuidedPTP(
                 group,
                 logger,
                 start_state,
                 target_state,
-                options);
+                options, &guided_info);
 
             if (guided)
             {
                 auto metrics = score(*guided);
+                compare_repaired_route = metrics && guided_info.sampling_bridge_used;
                 if(metrics)
                     RCLCPP_INFO(
                     logger,
@@ -1039,11 +1008,13 @@ std::optional<MoveGroup::Plan> planTransit(
                 {
                     best = std::move(*guided);
                     best_metrics = *metrics;
-                    best_planner = "guided_ptp";
+                    best_planner = guided_info.sampling_bridge_used ?
+                        "guided_ptp+ompl/" + guided_info.bridge_planner : "guided_ptp";
                 }
             }
         }
-    if (!goodEnough()) {
+    if (!goodEnough() || compare_repaired_route) {
+        unsigned direct_choices = 0;
         for (const auto& choice : fallback) {
             tryPlanner(
                 choice.pipeline,
@@ -1052,8 +1023,11 @@ std::optional<MoveGroup::Plan> planTransit(
                 choice.planning_attempts
             );
 
-            if (!options.compare_all_fallbacks && goodEnough())
-                break;
+            ++direct_choices;
+            // Useful guided waypoints are optional: also compare a direct route
+            // from the original endpoints with BOTH bridge-capable planners.
+            if (!options.compare_all_fallbacks && goodEnough() &&
+                (!compare_repaired_route || direct_choices >= 2)) break;
         }
     }
     

@@ -29,6 +29,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/RevalidateWorkpiece.action"
   "action/Escape.action"
   "msg/CutTraj.msg"
+  "msg/CutAxisTrajectory.msg"
   "msg/KerfObservation.msg"
   "msg/KerfProcessSample.msg"
   "msg/KerfProcessHistory.msg"

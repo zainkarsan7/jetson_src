@@ -21,7 +21,7 @@
           <InspectKerf/>
           <ValidateKerf/>
           <Fallback>
-            <KerfVerified/>
+            <KerfAccepted/>
             <SequenceStar>
               <ResidualDetected/>
               <PlanRecut/>
@@ -30,12 +30,12 @@
               <ExecuteRecut/>
               <InspectKerf/>
               <ValidateKerf/>
-              <KerfVerified/>
+              <KerfAccepted/>
             </SequenceStar>
           </Fallback>
         </SequenceStar>
       </ForEachRecoveryFeature>
-      <AllActiveFeaturesVerified/>
+      <AllActiveFeaturesAccepted/>
     </SequenceStar>
   </BehaviorTree>
 </root>

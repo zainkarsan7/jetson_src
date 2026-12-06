@@ -1,4 +1,5 @@
 #include "hb_robot_skills/motion/planning_budget.hpp"
+#include "hb_robot_skills/motion/torch_axis_geometry.hpp"
 #include "hb_robot_skills/motion/stopped_transit_join.hpp"
 
 
@@ -438,7 +439,11 @@ CutGraphPlanner::jointMotionMetrics(const Plan& plan) const
                     for (std::size_t i = 0; i < trajectory.getWayPointCount(); ++i) {
                         auto state = trajectory.getWayPoint(i);
                         state.update();
-                        const Eigen::Vector3d point = state.getGlobalLinkTransform(options_.tcp_link).translation();
+                        const auto equivalent=normalOffsetPoint(state.getGlobalLinkTransform(options_.tcp_link),
+                            segment.start_pose.translation()-segment.standoff*segment.start_pose.linear().col(2),
+                            segment.start_pose.linear().col(2));
+                        if(!equivalent) return false;
+                        const Eigen::Vector3d point=*equivalent;
                         if ((i == 0 && (point - a.translation()).norm() > segment.pos_tol) ||
                             (i + 1 == trajectory.getWayPointCount() && (point - b.translation()).norm() > segment.pos_tol))
                             return false;
