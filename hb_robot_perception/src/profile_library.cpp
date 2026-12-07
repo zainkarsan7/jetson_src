@@ -1,4 +1,7 @@
 #include "hb_robot_perception/profile_library.hpp"
+#include <algorithm>
+#include <set>
+#include <stdexcept>
 
 namespace hb_perception{
 
@@ -109,62 +112,92 @@ namespace hb_perception{
                 return profile;
              }
 
-    std::vector<ProfileModel> ProfileLibrary::ipnProfiles(){
-        std::vector<ProfileModel>profiles;
-
-        profiles.emplace_back(
-        makeIPN(
-            "IPN_120",
-            0.120f,
-            0.058f,
-            0.0051f,
-            0.0077f));
-
-        // profiles.emplace_back(
-        //     makeIPN(
-        //         "IPN_140",
-        //         0.140f,
-        //         0.066f,
-        //         0.0057f,
-        //         0.0086f));
-
-        profiles.emplace_back(
-            makeIPN(
-                "IPN_160",
-                0.160f,
-                0.074f,
-                0.0063f,
-                0.0095f));
-
-        // profiles.emplace_back(
-        //     makeIPN(
-        //         "IPN_180",
-        //         0.180f,
-        //         0.082f,
-        //         0.0069f,
-        //         0.0104f));
-
-        profiles.emplace_back(
-            makeIPN(
-                "IPN_200",
-                0.200f,
-                0.090f,
-                0.0075f,
-                0.0113f));
+    std::vector<ProfileModel> ProfileLibrary::flangedProfiles() {
+        // Nominal h,b,tw,tf in mm: ArcelorMittal Sections and Merchant Bars,
+        // tables IPE / HE / IPN (PDF pages 57,59,65,67,99).
+        // https://sections.arcelormittal.com/repository2/Sections/Sections_MB_ArcelorMittal_FR_EN_DE_V2026-1.pdf
+        // Retain the existing 12-line sharp-corner representation and IPN taper
+        // convention; these are matching approximations, not detailed mill CAD.
+        struct Dimensions { const char* name; float h, b, tw, tf, slope; };
+        static const Dimensions dimensions[] = {
+            {"IPN_120", 120.0f, 58.0f, 5.1f, 7.7f, 0.14f},
+            {"IPN_140", 140.0f, 66.0f, 5.7f, 8.6f, 0.14f},
+            {"IPN_160", 160.0f, 74.0f, 6.3f, 9.5f, 0.14f},
+            {"IPN_180", 180.0f, 82.0f, 6.9f, 10.4f, 0.14f},
+            {"IPN_200", 200.0f, 90.0f, 7.5f, 11.3f, 0.14f},
+            {"IPN_240", 240.0f, 106.0f, 8.7f, 13.1f, 0.14f},
+            {"IPN_300", 300.0f, 125.0f, 10.8f, 16.2f, 0.14f},
+            {"IPE_120", 120.0f, 64.0f, 4.4f, 6.3f, 0.0f},
+            {"IPE_140", 140.0f, 73.0f, 4.7f, 6.9f, 0.0f},
+            {"IPE_160", 160.0f, 82.0f, 5.0f, 7.4f, 0.0f},
+            {"IPE_180", 180.0f, 91.0f, 5.3f, 8.0f, 0.0f},
+            {"IPE_200", 200.0f, 100.0f, 5.6f, 8.5f, 0.0f},
+            {"IPE_240", 240.0f, 120.0f, 6.2f, 9.8f, 0.0f},
+            {"IPE_300", 300.0f, 150.0f, 7.1f, 10.7f, 0.0f},
+            {"HEA_120", 114.0f, 120.0f, 5.0f, 8.0f, 0.0f},
+            {"HEA_140", 133.0f, 140.0f, 5.5f, 8.5f, 0.0f},
+            {"HEA_160", 152.0f, 160.0f, 6.0f, 9.0f, 0.0f},
+            {"HEA_180", 171.0f, 180.0f, 6.0f, 9.5f, 0.0f},
+            {"HEA_200", 190.0f, 200.0f, 6.5f, 10.0f, 0.0f},
+            {"HEA_240", 230.0f, 240.0f, 7.5f, 12.0f, 0.0f},
+            {"HEA_300", 290.0f, 300.0f, 8.5f, 14.0f, 0.0f},
+            {"HEB_120", 120.0f, 120.0f, 6.5f, 11.0f, 0.0f},
+            {"HEB_140", 140.0f, 140.0f, 7.0f, 12.0f, 0.0f},
+            {"HEB_160", 160.0f, 160.0f, 8.0f, 13.0f, 0.0f},
+            {"HEB_180", 180.0f, 180.0f, 8.5f, 14.0f, 0.0f},
+            {"HEB_200", 200.0f, 200.0f, 9.0f, 15.0f, 0.0f},
+            {"HEB_240", 240.0f, 240.0f, 10.0f, 17.0f, 0.0f},
+            {"HEB_300", 300.0f, 300.0f, 11.0f, 19.0f, 0.0f},
+        };
+        std::vector<ProfileModel> profiles;
+        for (const auto& d : dimensions)
+            profiles.push_back(makeIPN(d.name, d.h/1000.0f, d.b/1000.0f,
+                                       d.tw/1000.0f, d.tf/1000.0f, d.slope));
         return profiles;
-
-    };   
-    
-    std::optional<ProfileModel> ProfileLibrary::find(const std::string& name){
-        const auto profiles = ipnProfiles();
-        const auto it = std::find_if(profiles.begin(),profiles.end(),[&name](const ProfileModel& p){
-            return p.name==name;
-        });
-        if (it==profiles.end()){
-            return std::nullopt;
-        }
-        return *it;
     }
 
+    std::vector<ProfileModel> ProfileLibrary::select(
+        const std::vector<std::string>& families, const std::vector<std::string>& names,
+        const std::string& expected) {
+        const std::set<std::string> supported{"IPN", "IPE", "HEA", "HEB"};
+        const std::set<std::string> allowed(families.begin(), families.end());
+        if (allowed.empty()) throw std::invalid_argument("profile_families must not be empty");
+        for (const auto& family : allowed)
+            if (!supported.count(family))
+                throw std::invalid_argument("Unknown profile family '"+family+"'; supported: IPN, IPE, HEA, HEB");
+        auto profiles = flangedProfiles();
+        const auto familyOf = [](const std::string& name) { return name.substr(0, name.find('_')); };
+        const auto validate = [&](const std::string& name) {
+            if (std::none_of(profiles.begin(), profiles.end(), [&](const auto& p){return p.name==name;}))
+                throw std::invalid_argument("Unknown profile name: "+name);
+            if (!allowed.count(familyOf(name)))
+                throw std::invalid_argument("Profile "+name+" excluded by profile_families");
+        };
+        const std::set<std::string> selected_names(names.begin(), names.end());
+        for (const auto& name : selected_names) validate(name);
+        if (!expected.empty()) {
+            validate(expected);
+            if (!selected_names.empty() && !selected_names.count(expected))
+                throw std::invalid_argument("expected_profile "+expected+" excluded by profile_names");
+        }
+        profiles.erase(std::remove_if(profiles.begin(), profiles.end(), [&](const auto& p) {
+            return !allowed.count(familyOf(p.name)) ||
+                (!selected_names.empty() && !selected_names.count(p.name)) ||
+                (!expected.empty() && p.name!=expected);
+        }), profiles.end());
+        if (profiles.empty()) throw std::invalid_argument("Profile selection contains no candidates");
+        return profiles;
+    }
 
+    std::vector<ProfileModel> ProfileLibrary::ipnProfiles() {
+        // Preserve the deployed non-experiment shortlist for legacy callers.
+        return select({"IPN"}, {"IPN_120", "IPN_160", "IPN_200"});
+    }
+
+    std::optional<ProfileModel> ProfileLibrary::find(const std::string& name) {
+        const auto profiles = flangedProfiles();
+        const auto it = std::find_if(profiles.begin(),profiles.end(),[&name](const auto& p){return p.name==name;});
+        if (it==profiles.end()) return std::nullopt;
+        return *it;
+    }
 }

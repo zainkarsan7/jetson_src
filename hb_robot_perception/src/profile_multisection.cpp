@@ -42,12 +42,16 @@ SectionModel reduce(const SectionModel& input, const MultiSectionConfig& config)
 std::optional<MultiSectionFit> fitProfileSections(
     const WorkpieceModel& input, const std::vector<Eigen::Vector3f>& cameras,
     const std::vector<ProfileModel>& profiles, const ProfileMatcher& matcher,
-    const MultiSectionConfig& config) {
+    const MultiSectionConfig& config, const ProfileSearchProgress& progress) {
     if (!input.cloud || input.cloud->empty() || profiles.empty()) return std::nullopt;
     if (config.offsets_m.empty() || config.offsets_m.size()>9 ||
         !std::isfinite(config.voxel_m) || config.voxel_m<=0 ||
         !std::isfinite(config.thickness_m) || config.thickness_m<=0 ||
-        config.min_points_per_section<3 || config.max_points_per_section<config.min_points_per_section)
+        config.min_points_per_section<3 || config.max_points_per_section<config.min_points_per_section ||
+        config.coarse_points_per_section<0 || config.refine_top_n<0 ||
+        (config.coarse_points_per_section>0 &&
+         (config.coarse_points_per_section<config.min_points_per_section ||
+          config.coarse_points_per_section>config.max_points_per_section)))
         throw std::invalid_argument("Invalid multi-section fitting configuration");
     MultiSectionFit result;
     WorkpieceExtractor extractor;
@@ -82,14 +86,39 @@ std::optional<MultiSectionFit> fitProfileSections(
             [&](const auto& previous){return (previous-xy).norm()<0.02f;}))
             result.section.camera_origins_2d.push_back(xy);
     }
+    SectionModel coarse=result.section;
+    auto coarse_config=config;
+    coarse_config.max_points_per_section=config.coarse_points_per_section;
     for (auto& slice:slices) {
         slice.camera_origins_2d=result.section.camera_origins_2d;
         result.section.points_2d.insert(result.section.points_2d.end(),slice.points_2d.begin(),slice.points_2d.end());
         result.section.normals_2d.insert(result.section.normals_2d.end(),slice.normals_2d.begin(),slice.normals_2d.end());
         result.section.point_weights.insert(result.section.point_weights.end(),slice.point_weights.begin(),slice.point_weights.end());
         *result.section.cloud+=*slice.cloud;
+        if (config.coarse_points_per_section>0) {
+            // Sample each slice separately: retain equal section weights and
+            // keep point/normal indices paired, including sparsely seen faces.
+            const auto reduced=reduce(slice,coarse_config);
+            coarse.points_2d.insert(coarse.points_2d.end(),reduced.points_2d.begin(),reduced.points_2d.end());
+            coarse.normals_2d.insert(coarse.normals_2d.end(),reduced.normals_2d.begin(),reduced.normals_2d.end());
+            coarse.point_weights.insert(coarse.point_weights.end(),reduced.point_weights.begin(),reduced.point_weights.end());
+        }
     }
-    result.matches=matcher.match(result.section,profiles);
+    if (config.coarse_points_per_section>0) {
+        auto search=searchProfiles(result.section,coarse,profiles,matcher,config.refine_top_n,progress);
+        result.matches=std::move(search.matches);
+        result.candidate_evaluations=std::move(search.candidates);
+        result.coarse_points=coarse.points_2d.size();
+    } else {
+        result.matches=matcher.match(result.section,profiles);
+        result.coarse_points=result.section.points_2d.size();
+        for (std::size_t i=0;i<result.matches.size();++i) {
+            ProfileCandidateEvaluation candidate;
+            candidate.coarse=candidate.full=result.matches[i];
+            candidate.refined=true;candidate.coarse_rank=candidate.full_rank=i+1;
+            result.candidate_evaluations.push_back(std::move(candidate));
+        }
+    }
     if (result.matches.empty() || !std::isfinite(result.matches.front().fit_cost)) return std::nullopt;
     const auto& common=result.matches.front();
     for (std::size_t i=0;i<slices.size();++i) {

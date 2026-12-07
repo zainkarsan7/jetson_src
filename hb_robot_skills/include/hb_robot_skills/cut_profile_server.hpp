@@ -197,7 +197,12 @@ bool latchObservedMotionStop(const char* reason);
             CutLocalContext local_context;
             bool localization_started=false;
             bool superseded=false;
+            bool retained_residual=false;
         };
+        void planRetainedResidual(const CutProfile::Goal& goal, CutProfile::Result& result,
+            const TaskState& versions, const moveit::core::RobotState& actual,
+            const planning_scene::PlanningSceneConstPtr& scene,
+            const std::function<bool()>& canceled);
         struct TaskStateFreshness {
                 TaskState state;
                 bool received = false;

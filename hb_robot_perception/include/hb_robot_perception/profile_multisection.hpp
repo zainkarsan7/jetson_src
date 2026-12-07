@@ -1,5 +1,6 @@
 #pragma once
 #include "hb_robot_perception/workpiece_extractor.hpp"
+#include "hb_robot_perception/profile_search.hpp"
 
 namespace hb_perception {
 struct MultiSectionConfig {
@@ -10,6 +11,8 @@ struct MultiSectionConfig {
     int max_points_per_section=240;
     int min_points_per_section=12;
     int target_sections=3;
+    int coarse_points_per_section=0; // 0 retains the legacy full-cloud search
+    int refine_top_n=5; // 0 refines all active candidates
     double agreement_translation_m=0.006;
     double agreement_rotation_rad=0.052359878;
 };
@@ -31,9 +34,11 @@ struct MultiSectionFit {
     double max_rotation_rad=0;
     std::vector<SectionAgreement> sections;
     std::vector<ProfileSurfaceError> surfaces;
+    std::vector<ProfileCandidateEvaluation> candidate_evaluations;
+    std::size_t coarse_points=0;
 };
 std::optional<MultiSectionFit> fitProfileSections(
     const WorkpieceModel& workpiece, const std::vector<Eigen::Vector3f>& cameras,
     const std::vector<ProfileModel>& profiles, const ProfileMatcher& matcher,
-    const MultiSectionConfig& config={});
+    const MultiSectionConfig& config={}, const ProfileSearchProgress& progress={});
 } // namespace hb_perception

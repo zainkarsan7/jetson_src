@@ -23,6 +23,22 @@ struct LaserSweepPlan {
 };
 struct LaserSweepSeed {std::string name;moveit::core::RobotState state;};
 
+struct LaserIKClosestRejection {
+  bool present=false,bounds_ok=false;
+  double score=0.,station_delta=0.,step_delta=0.;
+  std::string station_joint,step_joint;
+  void consider(bool bounds,double station,double step,const std::string& joint,
+      const std::string& adjacent,double station_limit,double step_limit,bool check_step) {
+    const double violation=std::max(std::max(0.,station/station_limit-1.),
+        check_step?std::max(0.,step/step_limit-1.):0.);
+    const double candidate=(bounds?0.:1e6)+violation;
+    if(!present||candidate<score) {
+      present=true;bounds_ok=bounds;score=candidate;station_delta=station;step_delta=step;
+      station_joint=joint;step_joint=adjacent;
+    }
+  }
+};
+
 inline double laserJointDelta(const moveit::core::RobotState& a,const moveit::core::RobotState& b,
     const moveit::core::JointModelGroup* group) {
   double result=0;
@@ -160,7 +176,7 @@ inline LaserSweepPlan planLaserSweep(moveit::planning_interface::MoveGroupInterf
       config.ik_timeout*1000,config.step*1000,config.station_delta,config.joint_step);
   RCLCPP_INFO(logger,"[KERF LASER SEARCH BOUNDS] geometry_choices=%zu standoff_search_radius_mm=%.1f incidence_limit_deg=%.3f station_joint_limit_unchanged=%.3f",
       choices.size(),config.standoff_search_radius*1000,config.axis_angle*180/M_PI,config.station_delta);
-  std::vector<std::string> failures;size_t candidate=0,furthest=0;
+  std::vector<std::string> failures;size_t candidate=0,furthest=0,validated_points_best=0;
   std::map<std::string,size_t> failure_counts;
   const auto solver=group->getSolverInstance();
   RCLCPP_INFO(logger,"[KERF LASER IK CONFIG] group=%s target_link=%s solver_base=%s solver_tip=%s per_call_budget_ms=%.1f; IK search failure is not proof of unreachability",
@@ -204,7 +220,7 @@ inline LaserSweepPlan planLaserSweep(moveit::planning_interface::MoveGroupInterf
       }
     };
     robot_trajectory::RobotTrajectory linear(move.getRobotModel(),move.getName());
-    auto state=seed.state;bool solved=true;
+    auto state=seed.state;bool solved=true;double peak_station=0.,peak_step=0.;std::string peak_station_joint;
     for(size_t i=0;i<=steps;++i) {
       motion::PlanningBudgetScope::check("laser sweep IK");
       const auto previous=state;
@@ -215,6 +231,7 @@ inline LaserSweepPlan planLaserSweep(moveit::planning_interface::MoveGroupInterf
       const auto ik_begin=std::chrono::steady_clock::now();
       size_t rejected_branches=0,rejected_bounds=0,rejected_station=0,rejected_step=0;
       double rejected_delta=0.,rejected_step_delta=0.;std::string rejected_joint,rejected_step_joint;
+      LaserIKClosestRejection closest;
       const moveit::core::GroupStateValidityCallbackFn near_branch=[&](moveit::core::RobotState* q,
           const moveit::core::JointModelGroup* g,const double* values) {
         q->setJointGroupPositions(g,values);laserNearestEquivalent(*q,previous,g);
@@ -231,6 +248,7 @@ inline LaserSweepPlan planLaserSweep(moveit::planning_interface::MoveGroupInterf
         const bool acceptable=bounds_ok&&station_ok&&step_ok;
         if(!acceptable) {
           ++rejected_branches;
+          closest.consider(bounds_ok,station_delta,step_delta,joint,step_joint,config.station_delta,config.joint_step,i>0);
           if(station_delta>rejected_delta){rejected_delta=station_delta;rejected_joint=joint;}
           if(!step_ok&&step_delta>rejected_step_delta){rejected_step_delta=step_delta;rejected_step_joint=step_joint;}
         }
@@ -239,17 +257,28 @@ inline LaserSweepPlan planLaserSweep(moveit::planning_interface::MoveGroupInterf
       if(!state.setFromIK(group,body,ik_link,ik_budget,near_branch)) {
         const auto seed_pose=previous.getGlobalLinkTransform(config.sensor_frame);
         std::ostringstream detail;
-        detail<<"No IK solution returned within search budget; NOT a collision rejection or proof of unreachable pose. budget_ms="<<ik_budget*1000
+        detail<<(rejected_branches?"IK returned solutions, but all violated configured constraints. ":"IK returned no solution within the search budget. ")
+              <<"Collision was not the rejecting predicate; this is not proof of unreachability. budget_ms="<<ik_budget*1000
               <<" elapsed_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-ik_begin).count()
               <<" seed_to_target_mm="<<(seed_pose.translation()-target.translation()).norm()*1000
               <<" seed_to_target_deg="<<Eigen::AngleAxisd(target.linear()*seed_pose.linear().transpose()).angle()*180/M_PI
               <<" collision_checked=0 rejected_joint_branches="<<rejected_branches
               <<" joint_bounds_rejections="<<rejected_bounds<<" station_travel_rejections="<<rejected_station
               <<" adjacent_step_rejections="<<rejected_step;
+        if(closest.present) detail<<" closest_station_delta_rad="<<closest.station_delta<<" closest_station_joint="<<closest.station_joint
+              <<" station_excess_rad="<<std::max(0.,closest.station_delta-config.station_delta)
+              <<" closest_adjacent_delta_rad="<<closest.step_delta<<" closest_adjacent_joint="<<closest.step_joint
+              <<" adjacent_excess_rad="<<(i?std::max(0.,closest.step_delta-config.joint_step):0.)
+              <<" closest_bounds_ok="<<closest.bounds_ok;
         if(rejected_branches) detail<<" largest_station_delta_rad="<<rejected_delta<<" joint="<<rejected_joint
               <<" station_limit_rad="<<config.station_delta<<" adjacent_limit_rad="<<config.joint_step;
         if(rejected_step) detail<<" largest_adjacent_delta_rad="<<rejected_step_delta<<" adjacent_joint="<<rejected_step_joint;
-        d.detail=detail.str();d.predicate=rejected_branches?"ik_joint_branch_rejected":"ik_search_no_solution";solved=false;break;
+        d.detail=detail.str();d.predicate=rejected_branches?"ik_joint_branch_rejected":"ik_search_no_solution";
+        if(closest.present&&closest.bounds_ok&&closest.station_delta>config.station_delta&&(!i||closest.step_delta<=config.joint_step))
+          d.predicate="station_allowance_exceeded";
+        else if(closest.present&&closest.bounds_ok&&closest.station_delta<=config.station_delta&&i&&closest.step_delta>config.joint_step)
+          d.predicate="adjacent_joint_step_exceeded";
+        solved=false;break;
       }
       laserNearestEquivalent(state,previous,group);
       inspect(state,previous,target);d.stage="waypoint_validation";d.predicate.clear();d.detail.clear();
@@ -281,10 +310,16 @@ inline LaserSweepPlan planLaserSweep(moveit::planning_interface::MoveGroupInterf
         }
         if(!solved) break;
       }
+      inspect(state,previous,target);d.s=double(i)/steps;
       linear.addSuffixWayPoint(state,0.);
+      validated_points_best=std::max(validated_points_best,i+1);
+      if(d.station_delta>peak_station) {peak_station=d.station_delta;peak_station_joint=d.station_joint;}
+      if(i) peak_step=std::max(peak_step,laserJointDelta(previous,state,group));
       furthest=std::max(furthest,i);
     }
     if(!solved) {emit(true);continue;}
+    RCLCPP_INFO(logger,"[KERF LASER IK COMPLETE] feature=%s candidate=%zu validated_points=%zu/%zu max_station_delta_rad=%.6f joint=%s station_limit_rad=%.6f margin_rad=%.6f max_adjacent_step_rad=%.6f adjacent_limit_rad=%.6f; transit_and_final_validation_pending=1",
+        feature.c_str(),d.candidate,linear.getWayPointCount(),steps+1,peak_station,peak_station_joint.c_str(),config.station_delta,config.station_delta-peak_station,peak_step,config.joint_step);
     d.stage="time_parameterization";
     trajectory_processing::IterativeParabolicTimeParameterization timing;
     if(!timing.computeTimeStamps(linear,transit.velocity_scaling,transit.acceleration_scaling)) {
@@ -346,6 +381,7 @@ inline LaserSweepPlan planLaserSweep(moveit::planning_interface::MoveGroupInterf
   }
   std::ostringstream summary;summary<<"No acceptable full laser sweep: candidates="<<failures.size()
       <<" furthest_waypoint="<<furthest<<'/'<<steps<<" nominal_standoff_mm="<<config.standoff*1000
+              <<" validated_waypoints_best="<<validated_points_best<<'/'<<(steps+1)<<" (furthest_waypoint may be a rejected target)"
       <<" standoff_search_mm="<<config.standoff_search_radius*1000<<" incidence_limit_deg="<<config.axis_angle*180/M_PI
       <<"; rejections={";
   for(const auto& item:failure_counts) summary<<item.first<<':'<<item.second<<' ';

@@ -94,6 +94,7 @@ struct KerfInProcess::Impl {
     add("main_overlay_pub","/inspect_cut_server/diagnostics/pixel_overlay/compressed","sensor_msgs/msg/CompressedImage");
     add("marker_pub","/inspect_cut_server/diagnostics/bins","visualization_msgs/msg/MarkerArray");
     add("strip_pub","/kerf_identification/strip/compressed","sensor_msgs/msg/CompressedImage");
+    add("depth_pub","/inspect_cut_server/diagnostics/depth_residual/compressed","sensor_msgs/msg/CompressedImage");
     add("info_pub","/kerf_identification/camera_info","sensor_msgs/msg/CameraInfo");
     RCLCPP_INFO(logger,"[KERF INFERENCE] owner=inspect_cut_server transport=in_process config=%s; diagnostic DDS is output-only",
         config.c_str());

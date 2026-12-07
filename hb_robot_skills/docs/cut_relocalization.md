@@ -354,3 +354,22 @@ Record `/cut_profile/local_context` and `/rosout` alongside the normal inspectio
 observations/evidence. A low observable rank means some transform directions
 remain prior-dependent; a small residual alone is not proof of a fully measured
 six-degree-of-freedom pose.
+# Recut reuse
+
+Independent recuts retain the original feature's corrected executable, station,
+local measurement and checked station transits. The residual is cut from the
+stored joint path using geometric progress, with interpolated endpoints and new
+stopped timing. It never uses elapsed time or waypoint index as the cut coordinate.
+The retained path prefix/suffix connect to the residual with torch OFF and height
+HOME; the original approach/retract and return-to-station routes remain in use.
+Only a missing actual-position-to-saved-start connection invokes a planner.
+
+Every retained and assembled path is checked against the current private scene;
+changed geometry/pose/scene identities invalidate reuse. An invalid retained path
+reports its phase and collision pair instead of silently starting another global
+graph search. The subsequent RelocalizeCut action validates the same correction
+without acquiring new images, changing the correction, or moving the station.
+ExecuteRecut still requires its own approval and all existing execution watchdogs.
+Logs: `[RECUT REUSE]` and `[RELOCALIZE REUSE]` identify the retained parent, interval,
+connection work and approval requirement.
+

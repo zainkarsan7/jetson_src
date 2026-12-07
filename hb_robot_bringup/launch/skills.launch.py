@@ -33,6 +33,9 @@ def _inspection_measurement_parameters(context):
     return parameters
 
 def generate_launch_description():
+    profile_config = Path(get_package_share_directory("hb_robot_skills")) / "config" / "profile_inspection.yaml"
+    with profile_config.open() as stream:
+        profile_defaults = yaml.safe_load(stream)["inspect_profile_server"]["ros__parameters"]
     # Preserve the YAML as the default while allowing a per-run mode override.
     relocalization_config = Path(get_package_share_directory("hb_robot_skills")) / "config" / "cut_relocalization.yaml"
     with relocalization_config.open() as stream:
@@ -81,8 +84,9 @@ def generate_launch_description():
         parameters = [moveit_config.robot_description,
         moveit_config.robot_description_semantic,
         moveit_config.robot_description_kinematics,
-        PathJoinSubstitution([FindPackageShare("hb_robot_skills"), "config", "profile_inspection.yaml"]),
+        profile_defaults,
         {"skip_inspection_motion": False,
+        "get_env_collision_objects": ParameterValue(LaunchConfiguration("get_env_collision_objects"), value_type=bool),
         "platform_imu_topic": LaunchConfiguration("platform_imu_topic"),
         "platform_imu_2_topic": ParameterValue(LaunchConfiguration("platform_imu_2_topic"), value_type=str),
         "require_plan_approval": True,
@@ -177,6 +181,11 @@ def generate_launch_description():
         ]
 
     return LaunchDescription([
+        DeclareLaunchArgument("get_env_collision_objects",
+            default_value=str(profile_defaults.get("get_env_collision_objects", False)).lower(),
+            description="Capture robot-filtered LiDAR collision objects before InspectProfile; no workpiece exclusion. Default off."),
+        DeclareLaunchArgument("inspection_environment_voxel_size_m", default_value="0.02",
+            description="Pre-profile LiDAR voxel edge in metres; also the full collision cube size."),
         DeclareLaunchArgument("relocalization_correction_mode", default_value=correction_mode_default,
             choices=["0", "1", "2"],
             description="Local correction: 0=depth only, 1=XYZ translation with fixed rotation, 2=full pose. Defaults to cut_relocalization.yaml."),
@@ -248,6 +257,7 @@ def generate_launch_description():
                     "jacket_padding_m": 0.075,
                     "workpiece_margin_m": 0.3,
                     "voxel_size_m": 0.05,
+                    "inspection_voxel_size_m": ParameterValue(LaunchConfiguration("inspection_environment_voxel_size_m"), value_type=float),
                     "min_voxel_scans": 3,
                     "capture_duration_s": 4.0,
                     "debug_allow_invalid_scene": True,

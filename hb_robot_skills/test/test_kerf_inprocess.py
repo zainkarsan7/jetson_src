@@ -72,6 +72,7 @@ class LocalInferenceTests(unittest.TestCase):
     def test_no_image_trace_and_known_no_process_recut_full_line(self):
         self.h.arm_cut_requested=False;self.h.samples=[]
         self.ob.rgb.data=bytes([180])*(320*240*3)
+        self.ob.depth.data=np.full((240,320),.314,dtype=np.float32).tobytes()
         result=self.frames()
         self.assertTrue(all(not b.trace_located and b.verdict==b.NO_SUPPORT for b in result.bins))
         self.assertEqual(result.bins[0].s0,0.);self.assertEqual(result.bins[-1].s1,1.)
@@ -79,6 +80,21 @@ class LocalInferenceTests(unittest.TestCase):
     def test_missing_history_is_unknown_not_measured_zero(self):
         result=self.call('observation',self.ob)[0][-1]
         self.assertTrue(all(b.verdict==b.UNKNOWN for b in result.bins))
+    def test_depth_location_survives_compaction_and_does_not_change_p_g(self):
+        self.ob.rgb.data=bytes([180])*(320*240*3)
+        result=self.frames()
+        located=[b for b in result.bins if b.trace_located]
+        self.assertGreater(len(located),len(result.bins)*.8)
+        self.assertTrue(all(b.classification==4 for b in located))
+        self.assertTrue(all(b.rgb_support_fraction==0 for b in result.bins))
+        self.assertTrue(all(b.verdict==b.UNKNOWN for b in result.bins))
+        self.ob.header.stamp=stamp(24)
+        _,out,logs=self.call('observation',self.ob,enabled=TOPICS)
+        self.assertIn('/inspect_cut_server/diagnostics/depth_residual/compressed',out)
+        self.assertFalse(any(level=='warning' for level,_ in logs))
+        result=self.call('laser',self.laser)[0][-1]
+        self.assertEqual(result.identification,'KERF')
+        self.assertTrue(all(b.verdict==b.KERF for b in result.bins))
     def test_late_rviz_can_receive_markers_without_image_subscribers(self):
         _,out,_=self.call('observation',self.ob)
         self.assertIn('/inspect_cut_server/diagnostics/bins',out)

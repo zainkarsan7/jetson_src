@@ -84,7 +84,8 @@ struct ScopeExit
 
 bool environmentObject(const Object & object)
 {
-  return object.id.rfind("cut_environment_", 0) == 0;
+  return object.id.rfind("cut_environment_", 0) == 0 ||
+         object.id.rfind("profile_environment_", 0) == 0;
 }
 
 Transform makeTransform(
@@ -578,6 +579,8 @@ public:
     padding_ = declare_parameter("jacket_padding_m", 0.045);
     margin_ = declare_parameter("workpiece_margin_m", 0.025);
     voxel_size_ = declare_parameter("voxel_size_m", 0.04);
+    inspection_voxel_size_ = declare_parameter("inspection_voxel_size_m", 0.02);
+    inspection_frame_ = declare_parameter<std::string>("inspection_environment_frame", "world");
     duration_ = declare_parameter("capture_duration_s", 0.5);
     max_state_age_ = declare_parameter("max_state_age_s", 0.5);
     min_scans_ = declare_parameter("min_voxel_scans", 2);
@@ -605,6 +608,7 @@ public:
         !bounded(padding_, 0.0, 0.25) ||
         !bounded(margin_, 0.0, 2.0) ||
         !bounded(voxel_size_, 0.01, 0.2) ||
+        !bounded(inspection_voxel_size_, 0.01, 0.2) || inspection_frame_.empty() ||
         !bounded(duration_, 0.5, 30.0) ||
         !bounded(max_state_age_, 0.01, 30.0) ||
         min_scans_ < 1 || min_scans_ > max_clouds ||
@@ -683,6 +687,15 @@ public:
       rmw_qos_profile_services_default,
       service_group_);
 
+    // Same acquisition/filtering path, before a workpiece has been estimated.
+    // A separate endpoint keeps the cut-capture contract and request unchanged.
+    inspection_capture_service_ = create_service<Capture>(
+      "capture_profile_environment",
+      [this](const std::shared_ptr<Capture::Request> request,
+             std::shared_ptr<Capture::Response> response) {
+        capture(*request, *response, true);
+      }, rmw_qos_profile_services_default, service_group_);
+
     std::random_device random;
     std::ostringstream identifier;
     identifier << std::hex << random() << random() << random() << random();
@@ -734,7 +747,7 @@ private:
     return
       age >= 0 &&
       age <= static_cast<int64_t>(max_state_age_ * 1e9) &&
-      (state_->scene_valid || debug_invalid_scene_) &&
+      (inspection_capture_ || state_->scene_valid || debug_invalid_scene_) &&
       state_->imu_stable &&
       state_->supervision_valid &&
       !state_->motion_fault_active &&
@@ -923,6 +936,7 @@ private:
     {
       std::lock_guard<std::mutex> guard(mutex_);
       active_ = false;
+      inspection_capture_ = false;
       collecting_ = false;
       scans_.clear();
       captured_bytes_ = 0;
@@ -1029,7 +1043,8 @@ private:
     uint32_t scan_index,
     const Poses & poses,
     const Transform & mesh_from_world,
-    const Extrusion & profile,
+    const Extrusion * profile,
+    double voxel_size,
     Votes & votes)
   {
     const uint32_t x_offset = fieldOffset(scan, "x");
@@ -1115,11 +1130,11 @@ private:
           continue;
         }
 
-        if (profile.contains(mesh_from_world * point)) {
+        if (profile && profile->contains(mesh_from_world * point)) {
           continue;
         }
 
-        const Cell cell = cellForPoint(point, voxel_size_);
+        const Cell cell = cellForPoint(point, voxel_size);
         auto found = votes.find(cell);
 
         if (found == votes.end()) {
@@ -1145,7 +1160,8 @@ private:
   void publishMarkers(
     const Poses & poses,
     const std::string & frame,
-    const std::vector<Cell> & cells)
+    const std::vector<Cell> & cells,
+    double voxel_size)
   {
     if (!publish_markers_) {
       return;
@@ -1219,9 +1235,9 @@ private:
       marker.type = Marker::CUBE_LIST;
       marker.action = Marker::ADD;
       marker.pose.orientation.w = 1.0;
-      marker.scale.x = voxel_size_;
-      marker.scale.y = voxel_size_;
-      marker.scale.z = voxel_size_;
+      marker.scale.x = voxel_size;
+      marker.scale.y = voxel_size;
+      marker.scale.z = voxel_size;
       marker.color.r = 1.0F;
       marker.color.g = 0.5F;
       marker.color.a = 0.5F;
@@ -1229,9 +1245,9 @@ private:
 
       for (const auto & cell : cells) {
         geometry_msgs::msg::Point point;
-        point.x = (static_cast<double>(cell.x) + 0.5) * voxel_size_;
-        point.y = (static_cast<double>(cell.y) + 0.5) * voxel_size_;
-        point.z = (static_cast<double>(cell.z) + 0.5) * voxel_size_;
+        point.x = (static_cast<double>(cell.x) + 0.5) * voxel_size;
+        point.y = (static_cast<double>(cell.y) + 0.5) * voxel_size;
+        point.z = (static_cast<double>(cell.z) + 0.5) * voxel_size;
         marker.points.push_back(point);
       }
 
@@ -1243,10 +1259,12 @@ private:
 
   Object voxelObject(
     const std::vector<Cell> & cells,
-    const std::string & frame)
+    const std::string & frame,
+    double voxel_size,
+    bool for_inspection)
   {
     Object object;
-    object.id = "cut_environment_" + instance_id_ + "_" +
+    object.id = std::string(for_inspection ? "profile_environment_" : "cut_environment_") + instance_id_ + "_" +
       std::to_string(++sequence_);
     object.header.frame_id = frame;
     object.header.stamp = now();
@@ -1268,16 +1286,16 @@ private:
       const double length = static_cast<double>(end - begin);
 
       const Vec3 center(
-        (static_cast<double>(cells[begin].x) + 0.5) * voxel_size_,
-        (static_cast<double>(cells[begin].y) + 0.5) * voxel_size_,
-        (static_cast<double>(cells[begin].z) + length * 0.5) * voxel_size_);
+        (static_cast<double>(cells[begin].x) + 0.5) * voxel_size,
+        (static_cast<double>(cells[begin].y) + 0.5) * voxel_size,
+        (static_cast<double>(cells[begin].z) + length * 0.5) * voxel_size);
 
       shape_msgs::msg::SolidPrimitive box;
       box.type = shape_msgs::msg::SolidPrimitive::BOX;
 
       // BOX dimensions are full side lengths.
       box.dimensions = {
-        voxel_size_, voxel_size_, voxel_size_ * length
+        voxel_size, voxel_size, voxel_size * length
       };
 
       object.primitives.push_back(std::move(box));
@@ -1311,8 +1329,9 @@ private:
   }
 
   void capture(
-    const Capture::Request & request,
-    Capture::Response & response)
+    Capture::Request request,
+    Capture::Response & response,
+    bool for_inspection = false)
   {
     std::unique_lock<std::mutex> operation(operation_mutex_, std::try_to_lock);
     if (!operation.owns_lock()) {
@@ -1325,6 +1344,14 @@ private:
     try {
       {
         std::lock_guard<std::mutex> guard(mutex_);
+        inspection_capture_ = for_inspection;
+        // There is no accepted workpiece yet. Still pin the current revision
+        // and retain freshness, supervision, IMU and fault checks throughout.
+        if (for_inspection && state_) {
+          request.geometry_version = state_->geometry_version;
+          request.pose_version = state_->pose_version;
+          request.scene_version = state_->scene_version;
+        }
         if (!validLocked(request)) {
           throw std::runtime_error("Invalid task state");
         }
@@ -1339,19 +1366,27 @@ private:
           return object.id == "wk_workpiece_collision";
         });
 
-      if (work == objects.end() ||
+      if (!for_inspection && (work == objects.end() ||
           work->header.frame_id.empty() ||
           work->meshes.size() != 1 ||
-          work->mesh_poses.size() != 1)
+          work->mesh_poses.size() != 1))
       {
         throw std::runtime_error("Missing accepted workpiece extrusion");
       }
 
-      const std::string frame = work->header.frame_id;
-      const Extrusion profile(work->meshes.front(), margin_);
-      const Transform mesh_from_world =
-        (poseTransform(work->pose) *
-         poseTransform(work->mesh_poses.front())).inverse();
+      const std::string frame = for_inspection ? inspection_frame_ : work->header.frame_id;
+      const double voxel_size = for_inspection ? inspection_voxel_size_ : voxel_size_;
+      std::unique_ptr<Extrusion> profile;
+      Transform mesh_from_world = Transform::Identity();
+      if (!for_inspection) {
+        profile = std::make_unique<Extrusion>(work->meshes.front(), margin_);
+        mesh_from_world = (poseTransform(work->pose) *
+          poseTransform(work->mesh_poses.front())).inverse();
+      }
+      RCLCPP_INFO(get_logger(),
+        "[ENV CAPTURE] mode=%s frame=%s voxel_m=%.3f robot_mask=1 workpiece_mask=%d duration_s=%.2f",
+        for_inspection ? "pre_profile" : "cut", frame.c_str(), voxel_size,
+        static_cast<int>(!for_inspection), duration_);
 
       auto scans = acquire(request);
       const std::size_t scan_count = scans.size();
@@ -1370,7 +1405,7 @@ private:
         checkStability(poses, initial);
         filterScan(
           *entry.second, scan_index++, poses,
-          mesh_from_world, profile, votes);
+          mesh_from_world, profile.get(), voxel_size, votes);
 
         // Release each raw cloud as soon as processing completes.
         entry.second.reset();
@@ -1389,7 +1424,7 @@ private:
       std::sort(occupied.begin(), occupied.end());
 
       requireValid();
-      publishMarkers(initial, frame, occupied);
+      publishMarkers(initial, frame, occupied, voxel_size);
 
       response.occupied_voxels = static_cast<uint32_t>(occupied.size());
 
@@ -1405,7 +1440,7 @@ private:
       std::string environment_id;
 
       if (!occupied.empty()) {
-        auto object = voxelObject(occupied, frame);
+        auto object = voxelObject(occupied, frame, voxel_size, for_inspection);
         environment_id = object.id;
         apply->scene.world.collision_objects.push_back(std::move(object));
       }
@@ -1473,6 +1508,8 @@ private:
   double padding_;
   double margin_;
   double voxel_size_;
+  double inspection_voxel_size_;
+  std::string inspection_frame_;
   double duration_;
   double max_state_age_;
   double estimated_hz_;
@@ -1494,6 +1531,7 @@ private:
   Capture::Request request_;
 
   bool active_ = false;
+  bool inspection_capture_ = false;  // guarded by mutex_; operation_mutex_ serializes modes
   bool collecting_ = false;
   bool invalid_ = false;
   bool overflow_ = false;
@@ -1520,6 +1558,7 @@ private:
   rclcpp::Publisher<MarkerArray>::SharedPtr marker_pub_;
 
   rclcpp::Service<Capture>::SharedPtr capture_service_;
+  rclcpp::Service<Capture>::SharedPtr inspection_capture_service_;
   rclcpp::Service<Trigger>::SharedPtr clear_service_;
 
   std::shared_ptr<tf2_ros::Buffer> tf_;

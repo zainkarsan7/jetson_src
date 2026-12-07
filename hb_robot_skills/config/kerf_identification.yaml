@@ -2,6 +2,10 @@ kerf_identification:
   ros__parameters:
     acceptance_threshold: 0.8
     bin_size_m: 0.002
+    # Depth geometry locates the trace; RGB contrast is diagnostic, not a veto.
+    # Set rgb to reproduce the legacy contrast-led locator.
+    surface.trace_strategy: depth
+    surface.depth_temporal_tolerance_mm: 2.0
     surface.search_half_width_mm: 20.0
     surface.rgb_min_contrast: 0.12
     surface.min_frame_support_fraction: 0.6

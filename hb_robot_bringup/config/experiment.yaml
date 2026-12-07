@@ -1,0 +1,118 @@
+# Isolated InspectProfile campaign: this is the configuration for all three nodes.
+# The normal skills launch does not load this file. Restart this launch after edits.
+# profile_families: any nonempty subset of [IPN, IPE, HEA, HEB].
+# profile_names: [] = all sizes in those families; e.g. [IPN_160, IPE_200, HEA_240].
+# expected_profile: "" = identify; a name pins the fit and must pass both allowlists.
+# Library sizes per family: 120, 140, 160, 180, 200, 240, 300.
+# Supervision, fit, registration and NBV values mirror current skills settings.
+# The experiment enables robot-filtered LiDAR capture with 20 mm cubes by default.
+# Acquisition budgets remain fields of the InspectProfile action goal (see docs).
+experiment:
+  start_task_state: true
+  use_sim_time: false
+  scene_base_frame: world
+inspect_profile_server:
+  ros__parameters:
+    get_env_collision_objects: true
+    environment_capture_timeout_s: 120.0
+    expected_profile: ''
+    profile_min_distinct_views: 3
+    profile_min_model_margin_m: 0.00075
+    profile_min_model_relative_margin: 0.15
+    rms_target: 0.004
+    inlier_fraction_target: 0.6
+    coverage_target: 0.4
+    registration:
+      max_correspondence_m: 0.025
+      max_translation_m: 1.02
+      max_rotation_rad: 1.035
+      max_fitness_m2: 1.000025
+      fusion_voxel_m: 0.0025
+      icp_voxel_m: 0.005
+      publish_debug_clouds: true
+      debug_max_points: 12000
+    profile_fit:
+      # Search every active candidate on a balanced coarse sample, then refine
+      # top N on the full section. Leading full-score challengers are also refined.
+      coarse_points_per_section: 48  # 0 restores the full-cloud search
+      refine_top_n: 5  # 0 refines all; work limit, not an acceptance threshold
+      # Optional per-goal shortlist after each view. 1.0 keeps all candidates;
+      # 0.5 retains half each time. Resets at the start of the next inspection.
+      candidate_retention_fraction: 1.0
+      candidate_retention_minimum: 2
+      section_offsets_m:
+      - -0.06
+      - -0.03
+      - 0.0
+      - 0.03
+      - 0.06
+      section_thickness_m: 0.015
+      section_voxel_m: 0.002
+      max_points_per_section: 240
+      target_sections: 3
+      agreement_translation_m: 0.006
+      agreement_rotation_rad: 0.052359878
+      normal_weight_m: 0.02
+      visibility_aware: true
+    exploration_weight_: 100.0
+    motion_weight_: 0.5
+    inspection_pos_tol: 0.03
+    inspection_ang_tol: 0.1
+    nbv:
+      max_orbit_rad: 0.5235987756
+      min_view_separation_rad: 0.2617993878
+      max_home_distance_m: 0.35
+      max_home_joint_delta_rad: 1.2
+      max_home_joint_total_rad: 3.0
+      max_step_joint_delta_rad: 1.0
+      max_step_joint_total_rad: 3.0
+      roll_tolerance_rad: 0.35
+      diversity_weight: 8.0
+      horizontal_fov_rad: 1.3962634016
+      vertical_fov_rad: 1.0471975512
+      novelty_angle_rad: 0.5235987756
+      min_information_gain: 0.01
+    profile_families:
+    - IPN
+    - IPE
+    - HEA
+    - HEB
+    profile_names: []
+    skip_inspection_motion: false
+    require_plan_approval: true
+task_state_server:
+  ros__parameters:
+    platform_imu_topic: /mpu6050/imu
+    platform_imu_2_topic: /mpu6050_2/imu
+    platform_imu.mpu6050_gyro_bias:
+    - -0.0787
+    - 0.0088
+    - -0.0031
+    platform_imu.mpu6050_2_gyro_bias:
+    - -0.0787
+    - 0.0088
+    - -0.0031
+    platform_imu.max_gyro_rms: 10.01
+    platform_imu.max_accel_rms: 10.15
+    platform_imu.max_mean_gyro: 10.03
+    platform_imu.confidence_window_s: 2.0
+    platform_imu.confidence_acquire: 0.9
+    platform_imu.confidence_release: 0.65
+    platform_imu.supervision_grace_s: 0.8
+    platform_imu.hard_peak_gyro_rad_s: 10.2
+    platform_imu.hard_peak_accel_m_s2: 10.8
+capture_cut_environment:
+  ros__parameters:
+    jacket_padding_m: 0.075
+    workpiece_margin_m: 0.3
+    voxel_size_m: 0.05
+    min_voxel_scans: 3
+    capture_duration_s: 4.0
+    debug_allow_invalid_scene: true
+    debug_publish_only: false
+    publish_debug_markers: true
+    max_state_age_s: 1.0
+    lidar_max_range_m: 3.0
+    scan_lenience: 10
+    robot_description_node: /robot_state_publisher
+    inspection_voxel_size_m: 0.02

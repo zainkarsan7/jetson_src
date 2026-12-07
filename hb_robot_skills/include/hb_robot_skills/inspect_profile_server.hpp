@@ -10,6 +10,7 @@
 #include <optional>
 #include <functional>
 #include <condition_variable>
+#include <unordered_map>
 
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
@@ -36,7 +37,9 @@
 #include <hb_robot_interfaces/action/inspect_profile.hpp>
 #include <hb_robot_interfaces/srv/approve_motion.hpp>
 #include <hb_robot_interfaces/srv/commit_workpiece.hpp>
+#include <hb_robot_interfaces/srv/capture_cut_environment.hpp>
 #include <hb_robot_interfaces/msg/profile_estimate.hpp>
+#include <hb_robot_interfaces/msg/profile_candidate_evaluations.hpp>
 #include <hb_robot_interfaces/msg/workpiece_reference.hpp>
 #include "hb_robot_perception/rgbd_acquisition.hpp"
 #include "hb_robot_perception/cropped_rgbd_acquisition.hpp"
@@ -142,7 +145,9 @@ private:
         double depth_range,
         const std::function<bool()>& canceled);
 
-    std::optional<ProfileEstimate> estimateProfile();
+    std::optional<ProfileEstimate> estimateProfile(uint32_t view_index);
+    void publishCandidateEvaluations(const hb_perception::MultiSectionFit&,
+        const std::vector<std::string>& retained, uint32_t view_index, double elapsed_ms);
 
     void publishProfile(
         const ProfileEstimate&);
@@ -214,6 +219,8 @@ private:
 
     rclcpp::Client<CommitWorkpiece>::SharedPtr
         commit_client_;
+    rclcpp::Client<hb_robot_interfaces::srv::CaptureCutEnvironment>::SharedPtr
+        environment_client_;
 
     rclcpp::Publisher<
         moveit_msgs::msg::DisplayTrajectory>::SharedPtr
@@ -251,6 +258,8 @@ private:
     double stability_timeout_ = 5.0;
     double acquisition_timeout_ = 5.0;
     double commit_timeout_ = 10.0;
+    bool get_env_collision_objects_ = false;
+    double environment_capture_timeout_ = 120.0;
 
     float rms_target_ = 0.004f;
     float inlier_fraction_target_ = 0.6f;
@@ -261,6 +270,14 @@ private:
     double min_model_margin_m_ = 0.00075;
     double min_model_relative_margin_ = 0.15;
     std::string expected_profile_;
+    std::vector<hb_perception::ProfileModel> matching_profiles_;
+    std::vector<hb_perception::ProfileModel> active_profiles_;
+    double candidate_retention_fraction_=1.0;
+    int candidate_retention_minimum_=2;
+    std::string search_inspection_id_;
+    std::unordered_map<std::string,uint32_t> candidate_last_views_;
+    rclcpp::Publisher<hb_robot_interfaces::msg::ProfileCandidateEvaluations>::SharedPtr
+        candidate_evaluations_pub_;
     hb_perception::MultiSectionConfig fit_config_;
     hb_perception::SceneIntegrationConfig integration_config_;
     bool registration_debug_clouds_=true;

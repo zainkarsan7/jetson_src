@@ -25,6 +25,7 @@ class KerfIdentificationNode(Node):
             ('main_overlay_pub', CompressedImage, '/inspect_cut_server/diagnostics/pixel_overlay/compressed'),
             ('marker_pub', MarkerArray, '/inspect_cut_server/diagnostics/bins'),
             ('strip_pub', CompressedImage, '~/strip/compressed'),
+            ('depth_pub', CompressedImage, '/inspect_cut_server/diagnostics/depth_residual/compressed'),
             ('info_pub', CameraInfo, '~/camera_info'))}
         self.engine = KerfIdentificationEngine(parameters, outputs, self.get_logger())
         self.observations = self.create_subscription(KerfObservation, '/inspect_cut_server/observations',

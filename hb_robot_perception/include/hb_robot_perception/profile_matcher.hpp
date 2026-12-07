@@ -33,6 +33,11 @@ namespace hb_perception{
                 const std::vector<ProfileModel>& candidates
             ) const;
 
+            // Input has already been spatially sampled, with aligned metadata.
+            ProfileMatch matchCandidate(const SectionModel& section, const ProfileModel& profile) const {
+                return fitCand(section, profile);
+            }
+
             ProfileMatch refineMatch(const SectionModel& section, const ProfileMatch& seed,
                                      float translation_bound = 0.01f,
                                      float rotation_bound = 0.08726646f) const;

@@ -87,10 +87,11 @@ TEST(KerfInProcess, FullSizeFramesWithOverlaySubscribers) {
     rclcpp::Parameter("kerf_inference_module_path",std::string(KERF_TEST_SOURCE_PATH)+"/scripts"),
     rclcpp::Parameter("kerf_identification_config",std::string(KERF_TEST_SOURCE_PATH)+"/config/kerf_identification.yaml")});
   auto node=std::make_shared<rclcpp::Node>("kerf_overlay_regression_test",options);
-  std::array<unsigned,3> received{};
+  std::array<unsigned,4> received{};
   std::vector<rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr> subscriptions;
-  const std::array<std::string,3> topics={"/kerf_identification/pixel_overlay/compressed",
-      "/inspect_cut_server/diagnostics/pixel_overlay/compressed","/kerf_identification/strip/compressed"};
+  const std::array<std::string,4> topics={"/kerf_identification/pixel_overlay/compressed",
+      "/inspect_cut_server/diagnostics/pixel_overlay/compressed","/kerf_identification/strip/compressed",
+      "/inspect_cut_server/diagnostics/depth_residual/compressed"};
   for(size_t i=0;i<topics.size();++i)
     subscriptions.push_back(node->create_subscription<sensor_msgs::msg::CompressedImage>(topics[i],
         rclcpp::QoS(1).best_effort().transient_local(),[&,i](sensor_msgs::msg::CompressedImage::ConstSharedPtr m){

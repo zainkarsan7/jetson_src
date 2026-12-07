@@ -199,7 +199,7 @@ target_link_libraries(revalidate_workpiece_server hb_robot_perception::hb_percep
 
 add_executable(cut_profile_server
 src/cut_profile_server.cpp src/cut_recovery.cpp)
-target_sources(cut_profile_server PRIVATE src/cut_relocalizer.cpp src/relocalize_cut_action.cpp)
+target_sources(cut_profile_server PRIVATE src/cut_relocalizer.cpp src/relocalize_cut_action.cpp src/recut_reuse.cpp)
 ament_target_dependencies(cut_profile_server moveit_ros_planning)
 
 ament_target_dependencies(cut_profile_server
@@ -250,13 +250,15 @@ install(
 )
 
 install(PROGRAMS scripts/capture_cut_environment scripts/plot_kerf_depth.py scripts/kerf_identification_node.py DESTINATION lib/${PROJECT_NAME})
-install(FILES scripts/kerf_inprocess.py scripts/kerf_opencv_runtime.py scripts/kerf_identification_engine.py scripts/kerf_operational_support.py scripts/kerf_surface_support.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/kerf_inprocess.py scripts/kerf_opencv_runtime.py scripts/kerf_identification_engine.py scripts/kerf_operational_support.py scripts/kerf_surface_support.py scripts/kerf_depth_locator.py DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config docs DESTINATION share/${PROJECT_NAME})
 install(FILES scripts/cut_environment_filter.py DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
+  ament_add_gtest(residual_trajectory_test test/residual_trajectory_test.cpp)
+  ament_target_dependencies(residual_trajectory_test moveit_core moveit_msgs moveit_ros_planning_interface)
   ament_add_gtest(kerf_inprocess_test test/kerf_inprocess_test.cpp)
   target_link_libraries(kerf_inprocess_test kerf_inprocess)
   ament_target_dependencies(kerf_inprocess_test rclcpp hb_robot_interfaces sensor_msgs)
@@ -291,6 +293,7 @@ if(BUILD_TESTING)
   ament_target_dependencies(cut_graph_planner_test moveit_core moveit_msgs moveit_ros_planning_interface)
   target_link_libraries(cut_graph_planner_test hb_motion hb_robot_perception::hb_perception)
   ament_add_pytest_test(kerf_surface_support_test test/test_kerf_surface_support.py)
+  ament_add_pytest_test(kerf_depth_locator_test test/test_kerf_depth_locator.py)
   ament_add_pytest_test(kerf_operational_support_test test/test_kerf_operational_support.py)
   ament_add_pytest_test(kerf_delivery_test test/test_kerf_delivery.py)
   ament_add_pytest_test(kerf_multimodal_test test/test_kerf_multimodal.py)

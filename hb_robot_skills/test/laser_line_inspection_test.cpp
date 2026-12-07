@@ -4,6 +4,16 @@
 #include <srdfdom/model.h>
 
 using namespace hb_robot_skills;
+TEST(LaserIKDiagnostics, ReportsNearBoundaryInsteadOfUnrelatedBranchFlip) {
+  LaserIKClosestRejection r;
+  r.consider(true,4.64928,4.35675,"elbow","elbow",1.,.15,true);
+  r.consider(true,1.00579,.0063,"shoulder_pan","shoulder_pan",1.,.15,true);
+  r.consider(true,4.24461,3.95208,"elbow","elbow",1.,.15,true);
+  ASSERT_TRUE(r.present);EXPECT_EQ(r.station_joint,"shoulder_pan");
+  EXPECT_DOUBLE_EQ(r.station_delta,1.00579);EXPECT_DOUBLE_EQ(r.step_delta,.0063);
+  r.consider(false,.1,.001,"wrist","wrist",1.,.15,true);
+  EXPECT_TRUE(r.bounds_ok);EXPECT_EQ(r.station_joint,"shoulder_pan");
+}
 namespace {
 struct Fixture {
   hb_perception::ProfileModel model;

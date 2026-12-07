@@ -58,6 +58,18 @@ TEST(ProfileRegistration, SharedFitRetainsAvailableSlicesWithoutFailingAgreement
     const auto world=ProfileMatcher().makeProfilePose(fit->section,fit->matches.front());
     EXPECT_LT((world.translation().head<2>()-translation).norm(),0.003);
     EXPECT_LT(fit->matches.front().rms_dist,0.003);
+    config.coarse_points_per_section=48;config.refine_top_n=5;
+    const auto staged=fitProfileSections(model,{Eigen::Vector3f(0.4f,0.4f,0)}, {profile},ProfileMatcher(),config);
+    ASSERT_TRUE(staged);
+    EXPECT_EQ(staged->sections.size(),fit->sections.size());
+    EXPECT_FALSE(staged->agreement_target_met);
+    EXPECT_LE(staged->coarse_points,48u*staged->sections.size());
+    EXPECT_GT(staged->section.points_2d.size(),staged->coarse_points);
+    EXPECT_EQ(staged->section.points_2d.size(),staged->section.normals_2d.size());
+    EXPECT_EQ(staged->section.points_2d.size(),staged->section.point_weights.size());
+    ASSERT_EQ(staged->candidate_evaluations.size(),1u);
+    EXPECT_TRUE(staged->candidate_evaluations.front().refined);
+    EXPECT_NEAR(staged->matches.front().rms_dist,fit->matches.front().rms_dist,0.001);
 }
 
 TEST(ProfileRegistration, SinglePlaneReportsAxisAmbiguity) {

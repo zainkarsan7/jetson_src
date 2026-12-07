@@ -42,6 +42,10 @@ class KerfIdentificationEngine:
         values = {f.name: parameters.get('surface.'+f.name, getattr(Config(), f.name))
                   for f in dataclasses.fields(Config)}
         self.cfg = Config(**values)
+        self.logger.info('[KERF LOCATOR] strategy=%s depth_native_pixels=1 temporal_tolerance_mm=%.2f; '
+                         'RGB contrast is %s; P/G verdict policy unchanged' %
+                         (self.cfg.trace_strategy,self.cfg.depth_temporal_tolerance_mm,
+                          'diagnostic only' if self.cfg.trace_strategy=='depth' else 'the legacy location gate'))
         self.acceptance = float(parameters.get('acceptance_threshold', .8))
         if not .5 < self.acceptance <= 1.: raise ValueError('Invalid support acceptance threshold')
         self.lasers = collections.OrderedDict()
@@ -182,16 +186,20 @@ class KerfIdentificationEngine:
         # Only small per-bin aggregates are retained across frames.
         if len(group['stamps']) > 64: group['stamps'] = set(sorted(group['stamps'])[-64:])
         small_depth = {k: v for k, v in frame['depth'].items() if k != 'residual_mm'}
-        group['frames'].append(dict(rgb=frame['rgb'], depth=small_depth))
+        compact=dict(rgb=frame['rgb'], depth=small_depth, trace=frame['trace'])
+        if 'depth_trace' in frame: compact['depth_trace']=frame['trace']
+        group['frames'].append(compact)
         group['image'] = rgb; group['frame'] = frame
         result = self.publish_result(group)
         try:
             if self.is_current_visual(group) and self.strip_pub.get_subscription_count():
                 strip = np.uint8(np.clip(np.nan_to_num(frame['strip'])*255, 0, 255))
                 self.publish_image(self.strip_pub, strip, ob.rgb.header)
+            if self.is_current_visual(group) and self.depth_pub.get_subscription_count():
+                self.publish_image(self.depth_pub,self.depth_overlay(frame),ob.rgb.header)
         except Exception as error:
             self.get_logger().warning('[KERF STRIP DIAGNOSTIC] '+str(error))
-        self.get_logger().info('[KERF IDENTIFICATION FRAME] feature=%s frames=%d result=%s rgb_fraction=%.3f '
+        self.get_logger().info('[KERF IDENTIFICATION FRAME] feature=%s frames=%d result=%s located_fraction=%.3f '
             'longest=%.3f plane=%s noise_mm=%.3f raw_depth_pixels=%d stride=%d process=%s '
             'processing_ms=%.1f queue_ms=%.1f dropped=%d' %
             (ob.feature_name, len(group['frames']), result['identification'], result['trace_fraction'],
@@ -226,7 +234,7 @@ class KerfIdentificationEngine:
             attempted=any(x.segment_id==ob.feature_name and x.s0 < b['s1'] and x.s1 > b['s0'] for x in ob.attempted_intervals)
             if prior and len(prior)==n and not attempted and prior[i]['verdict']==1:
                 b.update(prior[i]);b['reason']='retained_previous_kerf_outside_recut_interval'
-            b['trace_located'] = b['label'] in ('RGB_TRACE_ONLY', 'TRACE_WITH_DEPTH_SUPPORT')
+            b['trace_located'] = b['label'] in ('RGB_TRACE_ONLY', 'TRACE_WITH_DEPTH_SUPPORT','DEPTH_TRACE','DEPTH_EDGE_CANDIDATE')
         if laser_complete and len(group['frames'])>=self.cfg.min_usable_frames:
             self.accepted_cache[prior_key]=[{k:b[k] for k in ('verdict','reason','p','g','score','p_coverage','g_coverage')} for b in result['bins']]
             while len(self.accepted_cache)>16:self.accepted_cache.popitem(last=False)
@@ -242,7 +250,8 @@ class KerfIdentificationEngine:
         msg.trace_fraction = float(result['trace_fraction']); msg.longest_trace_fraction = float(result['longest_trace_fraction'])
         msg.through_thickness = 'NOT_ASSESSED'; msg.voltage_source = self.voltage_source
         msg.voltage_scoring_enabled = self.voltage_enabled
-        labels = {'INSUFFICIENT_DATA': 0, 'NO_TRACE_SUPPORT': 1, 'RGB_TRACE_ONLY': 2, 'TRACE_WITH_DEPTH_SUPPORT': 3}
+        labels = {'INSUFFICIENT_DATA': 0, 'NO_TRACE_SUPPORT': 1, 'RGB_TRACE_ONLY': 2, 'TRACE_WITH_DEPTH_SUPPORT': 3,
+                  'DEPTH_TRACE':4,'DEPTH_EDGE_CANDIDATE':5}
         for b in result['bins']:
             item = KerfIdentificationBin(); item.s0 = b['s0']; item.s1 = b['s1']; item.classification = labels[b['label']]
             item.trace_offset_m = b['median_axial_mm']/1000; item.rgb_contrast = b['median_rgb_contrast']
@@ -278,10 +287,10 @@ class KerfIdentificationEngine:
             group['reported'] = summary
             labels = collections.Counter(b['label'] for b in result['bins'])
             self.get_logger().info('[KERF TRACE GATES] feature=%s processed_frames=%d min_frames=%d located=%d/%d '
-                'rgb_contrast_min=%.3f frame_fraction_min=%.3f labels=%s voltage_band=[%.3f,%.3f] '
+                'locator=%s rgb_contrast_min=%.3f rgb_gate_applied=%d frame_fraction_min=%.3f labels=%s voltage_band=[%.3f,%.3f] '
                 'decision_scope=per_bin evidence=process_and_gap location_fallback=projected_not_observed' %
                 (ob.feature_name,msg.frames,self.cfg.min_usable_frames,sum(b['trace_located'] for b in result['bins']),n,
-                 self.cfg.rgb_min_contrast,self.cfg.min_frame_support_fraction,dict(labels),
+                 self.cfg.trace_strategy,self.cfg.rgb_min_contrast,int(self.cfg.trace_strategy=='rgb'),self.cfg.min_frame_support_fraction,dict(labels),
                  self.voltage_target-self.voltage_half_width,self.voltage_target+self.voltage_half_width))
             for b in result['bins']:
                 self.get_logger().debug('[KERF SUPPORT] feature=%s s=[%.4f,%.4f] %s verdict=%s '
@@ -307,7 +316,8 @@ class KerfIdentificationEngine:
             text.type=Marker.TEXT_VIEW_FACING; text.action=Marker.ADD; text.pose.orientation.w=1.
             mid=points.mean(axis=0); mid[2]+=.012+(i%5)*.014
             text.pose.position=Point(x=float(mid[0]),y=float(mid[1]),z=float(mid[2])); text.scale.z=.0025
-            text.color=m.color; text.text=label(b).replace(' ', '\n')+('' if b['trace_located'] else '\nprojected')
+            source={'DEPTH_TRACE':'depth','DEPTH_EDGE_CANDIDATE':'depth edges; interior missing'}.get(b['label'],'image')
+            text.color=m.color; text.text=label(b).replace(' ', '\n')+('\n'+source if b['trace_located'] else '\nprojected')
             out.markers.append(text)
         self.marker_pub.publish(out)
 
@@ -340,7 +350,7 @@ class KerfIdentificationEngine:
             supported = b[i]['trace_located']
             rgb_color = color(b[i]['verdict'])
             cv2.circle(image, tuple(np.rint(p).astype(int)), 3, rgb_color, -1 if b[i]['trace_located'] else 1, cv2.LINE_AA)
-            if i and supported and b[i-1]['label'] in ('RGB_TRACE_ONLY', 'TRACE_WITH_DEPTH_SUPPORT'):
+            if i and supported and b[i-1]['trace_located']:
                 line(uv[i-1:i+1], rgb_color, 2)
         # Keep labels legible even when 2 mm bins project to only a few pixels.
         # Every bin's P/G/S is in RViz and the result message; this image shows a
@@ -349,7 +359,7 @@ class KerfIdentificationEngine:
         cv2.rectangle(image, (0, 0), (image.shape[1]-1, 43), (20,20,20), -1)
         cv2.putText(image, 'KERF: green | NO SUPPORT: red | UNKNOWN: grey', (5,14),cv2.FONT_HERSHEY_SIMPLEX,font,(255,255,255),1)
         cv2.putText(image, 'P=process G=gap S=min(P,G) | not separation', (5,29),cv2.FONT_HERSHEY_SIMPLEX,font,(255,255,255),1)
-        note=(' | projected, not observed' if not any(x['trace_located'] for x in b) else '')+' | frames=%d/%d'%(result['frames'],self.cfg.min_usable_frames)
+        note=(' | projected, not observed' if not any(x['trace_located'] for x in b) else '')+' | %s frames=%d/%d'%(self.cfg.trace_strategy,result['frames'],self.cfg.min_usable_frames)
         cv2.putText(image,ob.feature_name+' | '+result['identification']+' | located %d/%d'%(sum(x['trace_located'] for x in b),len(b))+note,(5,41),cv2.FONT_HERSHEY_SIMPLEX,font,(255,255,255),1)
         chosen=[i for i,x in enumerate(b) if x['verdict']==2][:4]
         for i in np.linspace(0,len(b)-1,4).astype(int):
@@ -360,6 +370,27 @@ class KerfIdentificationEngine:
             text='s=%.3f  '%centres[i]+label(b[i])
             cv2.putText(image,text,(5,top+12+14*row),cv2.FONT_HERSHEY_SIMPLEX,font,color(b[i]['verdict']),1,cv2.LINE_AA)
         return image
+
+    @staticmethod
+    def depth_overlay(frame):
+        # Rectified feature ribbon; intentionally not a full camera image.
+        depth=frame['depth_strip_mm'];finite=np.isfinite(depth)
+        scaled=np.uint8(np.clip((np.nan_to_num(depth)+10.)/20.*255,0,255))
+        image=cv2.applyColorMap(scaled,cv2.COLORMAP_TURBO)[:,:,::-1]
+        image[~finite]=255
+        image=cv2.resize(image,(608,300),interpolation=cv2.INTER_NEAREST)
+        low,high=float(frame['axial_grid'][0]),float(frame['axial_grid'][-1])
+        def y(z):return int(round((z-low)/(high-low)*299))
+        cv2.line(image,(0,y(0)),(607,y(0)),(0,255,255),1)
+        trace=frame.get('trace',frame['rgb'])
+        for i,s in enumerate(trace['s']):
+            if not trace['observed'][i]:continue
+            kind=trace.get('kind',np.ones(len(trace['s']),int))[i]
+            cv2.circle(image,(int(round(s*607)),y(trace['axial_mm'][i])),3,(255,165,0) if kind==2 else (0,255,0),-1)
+        banner=np.full((42,608,3),20,np.uint8)
+        cv2.putText(banner,'Depth from modeled face: clipped -10 to +10 mm; white=no return',(4,14),cv2.FONT_HERSHEY_SIMPLEX,.36,(255,255,255),1)
+        cv2.putText(banner,'Green=recess candidate | orange=bounded missing corridor | s: 0 -> 1',(4,31),cv2.FONT_HERSHEY_SIMPLEX,.35,(255,255,255),1)
+        return np.vstack([banner,image])
 
     @staticmethod
     def publish_image(publisher, image, header):

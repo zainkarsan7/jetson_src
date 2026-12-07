@@ -42,12 +42,21 @@ add_library(hb_perception
   src/workpiece_extractor.cpp
   src/profile_matcher.cpp
   src/profile_multisection.cpp
+  src/profile_search.cpp
   src/profile_library.cpp
   src/profile_observation_model.cpp
   src/imu_stability_monitor.cpp
   src/observation_registrar.cpp
   src/profile_mesh_builder.cpp
 )
+
+# Optimise only the profile fitting hot path, including Eigen expressions.
+# Keep debug symbols, assertions and existing floating-point semantics.
+option(HB_OPTIMIZE_PROFILE_FIT "Compile profile fitting with -O2 and debug symbols" ON)
+if(HB_OPTIMIZE_PROFILE_FIT AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties(src/profile_matcher.cpp src/profile_multisection.cpp
+    src/profile_search.cpp PROPERTIES COMPILE_OPTIONS "-O2;-g")
+endif()
 
 target_include_directories(hb_perception
   PUBLIC 
@@ -228,6 +237,12 @@ ament_export_dependencies(
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(profile_search_test test/profile_search_test.cpp TIMEOUT 180)
+  target_link_libraries(profile_search_test hb_perception)
+  add_executable(profile_search_benchmark test/profile_search_benchmark.cpp)
+  target_link_libraries(profile_search_benchmark hb_perception)
+  ament_add_gtest(profile_library_test test/profile_library_test.cpp TIMEOUT 300)
+  target_link_libraries(profile_library_test hb_perception)
   ament_add_gtest(rgbd_projection_test test/rgbd_projection_test.cpp)
   target_link_libraries(rgbd_projection_test hb_perception)
   # Exhaustive reflected/quarter-turn search is intentionally slow on the Jetson.

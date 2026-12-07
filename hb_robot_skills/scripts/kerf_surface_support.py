@@ -13,6 +13,8 @@ import numpy as np
 
 @dataclass(frozen=True)
 class Config:
+    trace_strategy: str = 'depth'  # depth | rgb (legacy contrast locator)
+    depth_temporal_tolerance_mm: float = 2.0
     search_half_width_mm: float = 6.0
     center_step_mm: float = .5
     rgb_center_half_width_mm: float = .75
@@ -34,9 +36,12 @@ class Config:
     min_usable_frames: int = 3
 
     def __post_init__(self):
-        if not all(np.isfinite(v) for v in asdict(self).values()):
+        if self.trace_strategy not in ('depth', 'rgb'):
+            raise ValueError('trace_strategy must be depth or rgb')
+        if not all(np.isfinite(v) for k,v in asdict(self).items() if k != 'trace_strategy'):
             raise ValueError('Nonfinite kerf surface configuration')
-        if not (.25 <= self.center_step_mm <= self.search_half_width_mm <= 20 and
+        if not (.25 <= self.depth_temporal_tolerance_mm <= 5 and
+                .25 <= self.center_step_mm <= self.search_half_width_mm <= 20 and
                 0 < self.rgb_center_half_width_mm < self.rgb_side_inner_mm < self.rgb_side_outer_mm and
                 0 < self.plane_side_inner_mm < self.plane_side_outer_mm <= 15 and
                 self.rgb_side_outer_mm <= 15 and 0 < self.depth_center_half_width_mm <= 5 and
@@ -181,19 +186,34 @@ def aggregate(frames, cfg):
     frac = rgb_seen.sum(axis=0)/np.maximum(usable, 1)
     joint_frac = (rgb_seen & depth_support).sum(axis=0)/np.maximum(usable, 1)
     missing = np.array([f['depth']['bin_missing_fraction'] for f in frames])
+    traces=[f.get('trace',f['rgb']) for f in frames]
+    trace_seen=np.array([t['observed'] for t in traces])
+    trace_usable=np.array([t.get('usable',np.isfinite(f['rgb']['contrast'])) for t,f in zip(traces,frames)])
+    locations=np.array([t['axial_mm'] for t in traces])
+    depth_led=all('depth_trace' in f for f in frames) and cfg.trace_strategy=='depth'
+    kinds=np.array([t.get('kind',np.zeros(len(t['s']),dtype=int)) for t in traces])
+    if depth_led:
+        centre=median(np.where(trace_seen,locations,np.nan),axis=0)
+        trace_seen &= abs(locations-centre[None,:])<=cfg.depth_temporal_tolerance_mm
+    trace_counts=trace_usable.sum(axis=0)
+    trace_frac=(trace_seen & trace_usable).sum(axis=0)/np.maximum(trace_counts,1)
     n = contrast.shape[1]; bins = []
     for i in range(n):
-        enough = usable[i] >= cfg.min_usable_frames
+        enough = trace_counts[i] >= cfg.min_usable_frames
         if not enough: label = 'INSUFFICIENT_DATA'
-        elif frac[i] < cfg.min_frame_support_fraction: label = 'NO_TRACE_SUPPORT'
+        elif trace_frac[i] < cfg.min_frame_support_fraction: label = 'NO_TRACE_SUPPORT'
+        elif depth_led:
+            measured=((kinds[:,i]==1)&trace_seen[:,i]&trace_usable[:,i]).sum()/max(trace_counts[i],1)
+            label='DEPTH_TRACE' if measured>=cfg.min_frame_support_fraction else 'DEPTH_EDGE_CANDIDATE'
         elif joint_frac[i] >= cfg.min_frame_support_fraction: label = 'TRACE_WITH_DEPTH_SUPPORT'
         else: label = 'RGB_TRACE_ONLY'
         finite_depth = depths[:, i][np.isfinite(depths[:, i])]
         bins.append(dict(s0=i/n, s1=(i+1)/n, label=label,
                          rgb_frame_support=float(frac[i]), joint_frame_support=float(joint_frac[i]),
                          rgb_usable_frames=int(usable[i]), depth_usable_frames=int(len(finite_depth)),
+                         trace_frame_support=float(trace_frac[i]),trace_usable_frames=int(trace_counts[i]),
                          median_missing_depth_fraction=float(median(missing[:, i])) if np.any(np.isfinite(missing[:, i])) else None,
-                         median_axial_mm=float(np.median([f['rgb']['axial_mm'][i] for f in frames])),
+                         median_axial_mm=float(np.median(locations[trace_seen[:,i],i]) if trace_seen[:,i].any() else np.median(locations[:,i])),
                          median_rgb_contrast=float(median(contrast[:, i])),
                          median_depth_mm=float(np.median(finite_depth)) if len(finite_depth) else None))
     return dict(config=asdict(cfg), frames=len(frames), bins=bins,
@@ -303,8 +323,20 @@ def analyse_observation(rgb, depth, k, d, camera_from_cut, start, end, inward,
     measured = depth[v.ravel(), u.ravel()]
     points = origin+measured[:, None]*direction
     depths = (points-start)@inward*1000
+    rgb_candidate=trace
+    extra={}
+    if cfg.trace_strategy=='depth':
+        from kerf_depth_locator import depth_trace
+        trace=depth_trace(s[keep],z[keep]*1000,depths[keep],n,cfg)
+        extra['depth_trace']=trace
+        # Report contrast at the geometry-selected location; it cannot veto it.
+        nearest=np.abs(rgb_candidate['candidate_axial_mm'][:,None]-trace['axial_mm'][None,:]).argmin(axis=0)
+        contrast=rgb_candidate['contrast_grid'][nearest,np.arange(n)]
+        rgb_candidate=dict(rgb_candidate,axial_mm=trace['axial_mm'],contrast=contrast,
+                           observed=np.isfinite(contrast)&(contrast>=cfg.rgb_min_contrast))
     response = local_depth(s[keep], z[keep]*1000, depths[keep], trace, length*1000, cfg)
-    return dict(rgb=trace, depth=response, strip=strip, s_grid=ss, axial_grid=zz,
+    return dict(rgb=rgb_candidate, trace=trace, depth=response, strip=strip, s_grid=ss, axial_grid=zz,
+                depth_strip_mm=normal_depth_mm,**extra,
                 camera_from_cut=camera_from_cut, start=start, end=end, k=k, d=d,
                 raw_depth_pixels=int(keep.sum()), depth_stride=stride)
 
@@ -321,8 +353,8 @@ def fuse_support(frames, cfg, process=None):
         b['process_samples'] = int(p['samples']); b['arc_samples'] = int(p['arc_samples'])
         b['arc_fraction'] = p['arc_samples']/p['samples'] if p['samples'] else None
         b['voltage_samples'] = int(p['voltage_samples']); b['voltage_support'] = p.get('voltage_support')
-        enough = b['rgb_usable_frames'] >= cfg.min_usable_frames
-        supported = enough and b['rgb_frame_support'] >= cfg.min_frame_support_fraction
+        enough = b['trace_usable_frames'] >= cfg.min_usable_frames
+        supported = enough and b['trace_frame_support'] >= cfg.min_frame_support_fraction
         visible.append(supported)
         score, weight = .65*b['rgb_frame_support'], .65
         if b['depth_usable_frames'] >= cfg.min_usable_frames:
@@ -331,13 +363,13 @@ def fuse_support(frames, cfg, process=None):
             corroboration = b['arc_fraction']
             if p['voltage_samples']: corroboration *= .7+.3*p['voltage_support']
             score += .1*corroboration; weight += .1
-        # Process or depth alone cannot create an identified visual trace.
-        b['support_score'] = float(score/weight) if enough else None
+        # This is location support only. P/G verdicts remain separate.
+        b['support_score'] = (b['trace_frame_support'] if cfg.trace_strategy=='depth' else float(score/weight)) if enough else None
     longest = run = 0
     for value in visible:
         run = run+1 if value else 0; longest = max(longest, run)
     result['trace_fraction'] = sum(visible)/n; result['longest_trace_fraction'] = longest/n
-    if not any(b['rgb_usable_frames'] >= cfg.min_usable_frames for b in result['bins']):
+    if not any(b['trace_usable_frames'] >= cfg.min_usable_frames for b in result['bins']):
         result['identification'] = 'INSUFFICIENT_DATA'
     elif sum(visible)/n >= .5 and longest/n >= .4:
         result['identification'] = 'KERF_LIKE_TRACE'

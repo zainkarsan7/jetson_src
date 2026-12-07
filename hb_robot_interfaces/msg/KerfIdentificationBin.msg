@@ -4,6 +4,9 @@ uint8 INSUFFICIENT_DATA=0
 uint8 NO_TRACE_SUPPORT=1
 uint8 RGB_TRACE=2
 uint8 RGBD_TRACE=3
+# Geometry-led location classes; neither asserts a measured width or cut-through.
+uint8 DEPTH_TRACE=4
+uint8 DEPTH_EDGE_CANDIDATE=5
 uint8 classification
 float64 trace_offset_m
 float64 rgb_contrast

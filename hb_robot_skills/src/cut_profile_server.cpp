@@ -3353,6 +3353,20 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
             goal_handle,
             "authoritative cutting snapshot ready");
 
+        if(cut_planning_mode_==CutPlanningMode::Independent && !goal->intervals.empty()) {
+            try {
+                planRetainedResidual(*goal,*result,planning_versions,*current_state,scene_snapshot,
+                    [&]{checkPlanningCancellation();return false;});
+                checkPlanningCancellation();
+                releaseGoalAdmission();
+                goal_handle->succeed(result);
+            } catch(const std::exception& error) {
+                checkPlanningCancellation();
+                fail(0,std::string("[recut_reuse] ")+error.what());
+            }
+            return;
+        }
+
         // Continue with the existing geometry planner.
 
         RCLCPP_INFO(get_logger(), "cut entering geo planner");

@@ -39,6 +39,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/TorchStatus.msg"
   "msg/TaskState.msg"
   "msg/ProfileEstimate.msg"
+  "msg/ProfileCandidateEvaluation.msg"
+  "msg/ProfileCandidateEvaluations.msg"
   "msg/PlatformImuMetrics.msg"
   "msg/PlatformSupervision.msg"
   "msg/KerfDepthProfile.msg"

@@ -1,0 +1,15 @@
+std_msgs/Header header
+string inspection_id
+uint32 view_index
+uint32 configured_candidates
+uint32 active_candidates
+uint32 refined_candidates
+uint32 retained_candidates
+uint32 coarse_points
+uint32 full_points
+bool two_stage_search
+bool retained_subset_search
+float64 retention_fraction
+float64 elapsed_ms
+string score_semantics
+hb_robot_interfaces/ProfileCandidateEvaluation[] candidates

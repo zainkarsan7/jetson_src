@@ -256,6 +256,27 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
       display_traj_pub_->publish(display);
     };
     auto parent=scene();
+    if(stored.retained_residual) {
+      phase="retained_recut_validation";
+      if(!stored.local_context.localized || !localBaselineMatches(stored.local_context,state))
+        throw std::runtime_error("Retained recut measurement is no longer valid");
+      const auto& cut=stored.executable.cuts.front();
+      for(const auto* p:{&cut.transit_in,&cut.process.approach,&cut.process.cut,&cut.process.retract,&*cut.transit_out}) {
+        if(canceled() || !relocalizer_->pathValid(*p,parent,stored.local_context))
+          throw std::runtime_error("Retained recut trajectory no longer valid");
+      }
+      const auto markers=localCutMarkers(move_group_->getRobotModel(),plasma_link_,cut,
+          stored.local_context,result->plan_id,stored.intervals,now());
+      publish({cut.transit_in,cut.process.approach,cut.process.cut,cut.process.retract,*cut.transit_out},true);
+      local_cut_markers_pub_->publish(markers);local_context_pub_->publish(stored.local_context);
+      if(canceled()) throw std::runtime_error("Retained recut handoff canceled/invalidated");
+      result->local_context=stored.local_context;result->success=true;
+      RCLCPP_INFO(get_logger(),
+          "[RELOCALIZE REUSE] plan=%s parent=%s context=%s fresh_capture=0 adaptation=0 station_motion=0; same corrected residual, ExecuteRecut approval required",
+          result->plan_id.c_str(),stored.parent_id.c_str(),stored.local_context.context_id.c_str());
+      finish("Retained local correction and station validated; recut awaits its own approval");
+      return;
+    }
     auto station_transit=stored.station->to_station;
     const auto parked=move_group_->getCurrentState(2.0);
     const auto station_state=getFinalState(station_transit);

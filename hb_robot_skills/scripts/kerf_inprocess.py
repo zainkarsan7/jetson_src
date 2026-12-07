@@ -17,6 +17,7 @@ TOPICS = {
     'main_overlay_pub': '/inspect_cut_server/diagnostics/pixel_overlay/compressed',
     'marker_pub': '/inspect_cut_server/diagnostics/bins',
     'strip_pub': '/kerf_identification/strip/compressed',
+    'depth_pub': '/inspect_cut_server/diagnostics/depth_residual/compressed',
     'info_pub': '/kerf_identification/camera_info',
 }
 

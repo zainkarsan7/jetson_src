@@ -118,6 +118,11 @@ InspectProfileServer::InspectProfileServer(
         declare_parameter<double>(
             "acquisition_timeout", 5.0);
 
+    get_env_collision_objects_ = declare_parameter("get_env_collision_objects", false);
+    environment_capture_timeout_ = declare_parameter("environment_capture_timeout_s", 120.0);
+    if (!std::isfinite(environment_capture_timeout_) || environment_capture_timeout_ <= 0.0)
+        throw std::invalid_argument("environment_capture_timeout_s must be positive and finite");
+
     commit_timeout_ =
         declare_parameter<double>(
             "workpiece_commit_timeout", 10.0);
@@ -167,6 +172,17 @@ InspectProfileServer::InspectProfileServer(
     fit_config_.voxel_m=declare_parameter<double>("profile_fit.section_voxel_m",0.002);
     fit_config_.max_points_per_section=declare_parameter<int>("profile_fit.max_points_per_section",240);
     fit_config_.target_sections=declare_parameter<int>("profile_fit.target_sections",3);
+    fit_config_.coarse_points_per_section=declare_parameter<int>("profile_fit.coarse_points_per_section",48);
+    fit_config_.refine_top_n=declare_parameter<int>("profile_fit.refine_top_n",5);
+    candidate_retention_fraction_=declare_parameter<double>("profile_fit.candidate_retention_fraction",1.0);
+    candidate_retention_minimum_=declare_parameter<int>("profile_fit.candidate_retention_minimum",2);
+    if (fit_config_.coarse_points_per_section<0 || fit_config_.refine_top_n<0 ||
+        (fit_config_.coarse_points_per_section>0 &&
+         (fit_config_.coarse_points_per_section<fit_config_.min_points_per_section ||
+          fit_config_.coarse_points_per_section>fit_config_.max_points_per_section)) ||
+        !std::isfinite(candidate_retention_fraction_) || candidate_retention_fraction_<=0 ||
+        candidate_retention_fraction_>1 || candidate_retention_minimum_<2)
+        throw std::invalid_argument("Invalid profile search: coarse points must be 0 or min..max section points; refine_top_n>=0; retention fraction in (0,1], minimum>=2");
     fit_config_.agreement_translation_m=declare_parameter<double>("profile_fit.agreement_translation_m",0.006);
     fit_config_.agreement_rotation_rad=declare_parameter<double>("profile_fit.agreement_rotation_rad",0.052359878);
     hb_perception::ProfileMatcher::Parameters fit_parameters;
@@ -193,11 +209,20 @@ InspectProfileServer::InspectProfileServer(
     registered_cloud_pub_=create_publisher<sensor_msgs::msg::PointCloud2>("/profile_inspection/registration/registered",debug_qos);
     registration_target_pub_=create_publisher<sensor_msgs::msg::PointCloud2>("/profile_inspection/registration/target",debug_qos);
     fit_surface_pub_=create_publisher<visualization_msgs::msg::MarkerArray>("/profile_inspection/fit_surfaces",debug_qos);
-    if (!expected_profile_.empty()) {
-        const auto library=hb_perception::ProfileLibrary::ipnProfiles();
-        if (std::none_of(library.begin(),library.end(),[&](const auto& p){return p.name==expected_profile_;}))
-            throw std::invalid_argument("expected_profile not found in section library: "+expected_profile_);
+    const auto families = declare_parameter<std::vector<std::string>>("profile_families", {"IPN"});
+    const auto names = declare_parameter<std::vector<std::string>>("profile_names", std::vector<std::string>{});
+    matching_profiles_ = hb_perception::ProfileLibrary::select(families, names, expected_profile_);
+    active_profiles_=matching_profiles_;
+    RCLCPP_INFO(get_logger(),"[PROFILE SEARCH CONFIG] coarse_points_per_section=%d refine_top_n=%d retention_fraction=%.3f retention_minimum=%d; no error-budget pruning; retention resets per goal",
+        fit_config_.coarse_points_per_section,fit_config_.refine_top_n,
+        candidate_retention_fraction_,candidate_retention_minimum_);
+    std::ostringstream candidates;
+    for (const auto& profile : matching_profiles_) {
+        if (candidates.tellp() > 0) candidates << ",";
+        candidates << profile.name;
     }
+    RCLCPP_INFO(get_logger(), "[PROFILE LIBRARY] candidates=%zu names=[%s] expected_profile='%s'",
+                matching_profiles_.size(), candidates.str().c_str(), expected_profile_.c_str());
     nbv_policy_.max_orbit_rad = declare_parameter<double>("nbv.max_orbit_rad", 0.5235987756);
     nbv_policy_.min_view_separation_rad = declare_parameter<double>("nbv.min_view_separation_rad", 0.2617993878);
     nbv_policy_.max_home_distance_m = declare_parameter<double>("nbv.max_home_distance_m", 0.35);
@@ -319,6 +344,8 @@ void InspectProfileServer::initialize()
     commit_client_ =
         create_client<CommitWorkpiece>(
             "/task_state/commit_workpiece");
+    environment_client_ = create_client<hb_robot_interfaces::srv::CaptureCutEnvironment>(
+        "/capture_profile_environment");
 
     const auto qos =
         rclcpp::QoS(1).reliable().transient_local();
@@ -353,6 +380,9 @@ void InspectProfileServer::initialize()
         create_publisher<
             hb_robot_interfaces::msg::ProfileEstimate>(
             "/profile_inspection/estimate", qos);
+
+    candidate_evaluations_pub_=create_publisher<hb_robot_interfaces::msg::ProfileCandidateEvaluations>(
+        "/profile_inspection/candidate_evaluations",rclcpp::QoS(10).best_effort().transient_local());
 
     rms_pub_ =
         create_publisher<std_msgs::msg::Float64>(
@@ -972,8 +1002,59 @@ void InspectProfileServer::publishSceneCloud()
     scene_cloud_pub_->publish(msg);
 }
 
+void InspectProfileServer::publishCandidateEvaluations(
+    const hb_perception::MultiSectionFit& fit, const std::vector<std::string>& retained,
+    uint32_t view_index, double elapsed_ms) {
+    hb_robot_interfaces::msg::ProfileCandidateEvaluations message;
+    message.header.stamp=now(); message.header.frame_id=scene_frame_;
+    message.inspection_id=search_inspection_id_; message.view_index=view_index;
+    message.configured_candidates=matching_profiles_.size();
+    message.active_candidates=active_profiles_.size(); message.retained_candidates=retained.size();
+    message.coarse_points=fit.coarse_points; message.full_points=fit.section.points_2d.size();
+    message.two_stage_search=fit_config_.coarse_points_per_section>0;
+    message.retained_subset_search=active_profiles_.size()<matching_profiles_.size();
+    message.retention_fraction=candidate_retention_fraction_; message.elapsed_ms=elapsed_ms;
+    message.score_semantics="support=max(0,1-rms_m/0.02)*inlier_fraction; not a probability; full scores use identical points, refined flags distinguish optimisation";
+    const double missing=std::numeric_limits<double>::quiet_NaN();
+    for (const auto& profile:matching_profiles_) {
+        hb_robot_interfaces::msg::ProfileCandidateEvaluation row;
+        row.profile_name=profile.name;
+        row.retained_for_next_view=std::find(retained.begin(),retained.end(),profile.name)!=retained.end();
+        row.coarse_fit_cost_m=row.coarse_rms_m=row.coarse_inlier_fraction=row.coarse_score=row.coarse_elapsed_ms=missing;
+        row.full_fit_cost_m=row.full_rms_m=row.full_inlier_fraction=row.full_score=row.refine_elapsed_ms=missing;
+        row.full_pose.orientation.w=1.0;
+        const auto it=std::find_if(fit.candidate_evaluations.begin(),fit.candidate_evaluations.end(),[&](const auto& c) {
+            return c.full.profile.name==profile.name;
+        });
+        if (it!=fit.candidate_evaluations.end()) {
+            row.evaluated=true; row.refined=it->refined;
+            row.coarse_rank=it->coarse_rank; row.full_rank=it->full_rank;
+            row.coarse_fit_cost_m=it->coarse.fit_cost; row.coarse_rms_m=it->coarse.rms_dist;
+            row.coarse_inlier_fraction=it->coarse.inlier_fraction; row.coarse_score=it->coarse.score;
+            row.coarse_elapsed_ms=it->coarse_ms;
+            row.full_fit_cost_m=it->full.fit_cost; row.full_rms_m=it->full.rms_dist;
+            row.full_inlier_fraction=it->full.inlier_fraction; row.full_score=it->full.score;
+            row.refine_elapsed_ms=it->refine_ms;
+            const Eigen::Isometry3d pose=matcher_.makeProfilePose(fit.section,it->full).cast<double>();
+            row.full_pose=tf2::toMsg(pose);
+            row.state=message.two_stage_search?(row.refined?"full_refined":"full_scored_coarse_pose"):"full_search";
+            if (!std::isfinite(row.full_fit_cost_m)) row.state="invalid_fit";
+            candidate_last_views_[profile.name]=view_index;
+            if (row.refined) ++message.refined_candidates;
+        } else row.state="retired_not_evaluated";
+        row.last_evaluated_view=candidate_last_views_[profile.name];
+        message.candidates.push_back(std::move(row));
+    }
+    candidate_evaluations_pub_->publish(message);
+    std::ostringstream names;
+    for (const auto& name:retained) {if (names.tellp()>0) names<<",";names<<name;}
+    RCLCPP_INFO(get_logger(),"[PROFILE SEARCH RESULT] view=%u active=%u/%u coarse_points=%u full_points=%u refined=%u retained_next=%u names=[%s] elapsed_ms=%.1f; scores=/profile_inspection/candidate_evaluations support_not_probability=1",
+        view_index,message.active_candidates,message.configured_candidates,message.coarse_points,message.full_points,
+        message.refined_candidates,message.retained_candidates,names.str().c_str(),elapsed_ms);
+}
+
 std::optional<InspectProfileServer::ProfileEstimate>
-InspectProfileServer::estimateProfile()
+InspectProfileServer::estimateProfile(uint32_t view_index)
 {
     const auto cloud = scene_model_->cloud();
 
@@ -982,18 +1063,23 @@ InspectProfileServer::estimateProfile()
 
     auto workpiece=extractor_.extract(cloud,integration_config_.fusion_voxel_m);
     if (!workpiece) return std::nullopt;
-    auto profiles=hb_perception::ProfileLibrary::ipnProfiles();
-    if (!expected_profile_.empty())
-        profiles.erase(std::remove_if(profiles.begin(),profiles.end(),[&](const auto& p) {
-            return p.name!=expected_profile_;
-        }),profiles.end());
     std::vector<Eigen::Vector3f> cameras;
     for (const auto& observation:scene_model_->observations()) {
         const auto& t=observation.camera_pose.transform.translation;
         cameras.emplace_back(t.x,t.y,t.z);
     }
     const auto started=std::chrono::steady_clock::now();
-    auto fit=hb_perception::fitProfileSections(*workpiece,cameras,profiles,matcher_,fit_config_);
+    RCLCPP_INFO(get_logger(),"[PROFILE SEARCH START] view=%u active=%zu configured=%zu coarse_points_per_section=%d refine_top_n=%d",
+        view_index,active_profiles_.size(),matching_profiles_.size(),fit_config_.coarse_points_per_section,fit_config_.refine_top_n);
+    const auto progress=[&](const char* stage,const hb_perception::ProfileCandidateEvaluation& candidate,
+                           std::size_t index,std::size_t total) {
+        const bool coarse=std::string(stage)=="coarse";
+        const auto& match=coarse?candidate.coarse:candidate.full;
+        RCLCPP_INFO(get_logger(),"[PROFILE CANDIDATE] view=%u stage=%s progress=%zu/%zu name=%s cost_mm=%.3f rms_mm=%.3f support=%.3f elapsed_ms=%.1f",
+            view_index,stage,index,total,match.profile.name.c_str(),1000*match.fit_cost,1000*match.rms_dist,
+            match.score,coarse?candidate.coarse_ms:candidate.refine_ms);
+    };
+    auto fit=hb_perception::fitProfileSections(*workpiece,cameras,active_profiles_,matcher_,fit_config_,progress);
     if (!fit || fit->matches.empty()) return std::nullopt;
     auto section=std::make_optional(fit->section);
     const auto& matches=fit->matches;
@@ -1057,12 +1143,22 @@ InspectProfileServer::estimateProfile()
         policy << " runner_up=" << matches[1].profile.name << " runner_up_rms_mm=" << 1000*matches[1].rms_dist
                << " margin_mm=" << 1000*(matches[1].rms_dist-best.rms_dist)
                << " required_margin_mm=" << 1000*std::max(min_model_margin_m_,min_model_relative_margin_*matches[1].rms_dist);
-    else policy << " expected_profile=" << expected_profile_;
+    policy << " candidate_count=" << active_profiles_.size()
+           << " configured_candidates=" << matching_profiles_.size()
+           << " identity_scope=" << (active_profiles_.size()==matching_profiles_.size()?"configured_library":"retained_subset");
+    if (!expected_profile_.empty()) policy << " expected_profile=" << expected_profile_;
     policy << " fit_cost_mm=" << 1000*best.fit_cost << " sections=" << fit->sections.size()
            << " section_agreement=" << fit->agreement_target_met
            << " section_max_shift_mm=" << 1000*fit->max_translation_m
            << " section_max_rotation_deg=" << fit->max_rotation_rad*180/M_PI;
+    const auto retained=hb_perception::retainProfileNames(matches,candidate_retention_fraction_,candidate_retention_minimum_);
+    publishCandidateEvaluations(*fit,retained,view_index,
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
+    policy << " retained_next=" << retained.size();
     estimate.selection_reason=policy.str();
+    active_profiles_.erase(std::remove_if(active_profiles_.begin(),active_profiles_.end(),[&](const auto& profile) {
+        return std::find(retained.begin(),retained.end(),profile.name)==retained.end();
+    }),active_profiles_.end());
     estimate.fit_diagnostics=std::move(*fit);
     publishFitDiagnostics(estimate);
     return estimate;
@@ -1524,6 +1620,11 @@ void InspectProfileServer::execute(
     first_observation_.reset();
     scene_model_->clear();
     registration_sequence_=0;
+    active_profiles_=matching_profiles_;
+    candidate_last_views_.clear();
+    std::ostringstream inspection_id;
+    for (auto byte:handle->get_goal_id()) inspection_id<<std::hex<<std::setw(2)<<std::setfill('0')<<int(byte);
+    search_inspection_id_=inspection_id.str();
     observation_model_.reset();
 
     auto fail =
@@ -1563,6 +1664,56 @@ void InspectProfileServer::execute(
 
     std::optional<ProfileEstimate> estimate;
     bool latest_fit_usable = false;
+
+    if (get_env_collision_objects_)
+    {
+        if (canceled()) return;
+        if (!waitForStability()) {
+            fail(InspectProfile::Result::ACQUISITION_FAILED,
+                 "Platform not stable before LiDAR environment capture");
+            return;
+        }
+        if (!environment_client_->wait_for_service(3s)) {
+            fail(InspectProfile::Result::ACQUISITION_FAILED,
+                 "LiDAR environment service /capture_profile_environment unavailable");
+            return;
+        }
+        RCLCPP_INFO(get_logger(), "[PROFILE ENV] Capturing LiDAR before RGB-D/NBV; robot mask only, no workpiece exclusion");
+        auto request = std::make_shared<hb_robot_interfaces::srv::CaptureCutEnvironment::Request>();
+        // This endpoint snapshots TaskState revisions itself: no accepted
+        // workpiece/scene is required before the first profile observation.
+        auto future = environment_client_->async_send_request(request);
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::duration<double>(environment_capture_timeout_);
+        // Stay stationary until the service completes, including on cancel.
+        // Services cannot be canceled; never start NBV with an update in flight.
+        while (rclcpp::ok() && future.wait_for(50ms) != std::future_status::ready) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                environment_client_->remove_pending_request(future);
+                fail(InspectProfile::Result::ACQUISITION_FAILED,
+                     "LiDAR environment capture timed out; remote outcome unknown; no inspection motion started");
+                return;
+            }
+        }
+        if (!rclcpp::ok()) return;
+        const auto response = future.get();
+        if (canceled()) return;
+        if (!response || !response->success) {
+            fail(InspectProfile::Result::ACQUISITION_FAILED,
+                 "LiDAR environment capture failed: " +
+                 (response ? response->message : std::string("empty response")));
+            return;
+        }
+        // ApplyPlanningScene has completed remotely. Synchronize the local
+        // collision scene before any viewpoint or transit is planned.
+        if (!planning_scene_monitor_->requestPlanningSceneState("/get_planning_scene")) {
+            fail(InspectProfile::Result::PLANNING_FAILED,
+                 "Cannot synchronize captured LiDAR collision objects");
+            return;
+        }
+        RCLCPP_INFO(get_logger(), "[PROFILE ENV] Applied and synchronized: id=%s voxels=%u; %s",
+            response->environment_id.c_str(), response->occupied_voxels, response->message.c_str());
+    }
 
     const auto initial =
         move_group_->getCurrentState(2.0);
@@ -1640,7 +1791,7 @@ void InspectProfileServer::execute(
         scene_model_->downsample(integration_config_.fusion_voxel_m);
         publishSceneCloud();
 
-        auto updated_estimate = estimateProfile();
+        auto updated_estimate = estimateProfile(view+1);
         latest_fit_usable = updated_estimate.has_value();
         if (updated_estimate) estimate = std::move(updated_estimate);
         else if (estimate)
