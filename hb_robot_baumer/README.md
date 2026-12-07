@@ -20,15 +20,16 @@ source /opt/ros/humble/setup.bash
 rosdep install --from-paths src/hb_robot_baumer --ignore-src -r -y
 colcon build --packages-select hb_robot_baumer
 source install/setup.bash
-ls -l /dev/serial/by-id/
-ros2 launch hb_robot_baumer baumer.launch.py \
-  port:=/dev/serial/by-id/REPLACE_WITH_THE_RS485_ADAPTER \
-  baud_rate:=115200 poll_rate_hz:=50.0 measurement_mode:=gap_width
+ros2 launch hb_robot_baumer baumer.launch.py
 ```
 
-Match the baud rate and address to the sensor display. The node does not auto-open a port: selecting the wrong USB serial device could address the height board. For permission errors, check membership in `dialout` and log in again after adding it. Use one RS485 master.
+The supplied YAML defaults to `/dev/ttyUSB0` at **57600 baud**. A plain launch uses
+these values. Explicit `port:=...` and `baud_rate:=...` arguments still override
+them, including a `/dev/serial/by-id/...` path for a stable adapter name.
+Match the baud rate and address to the sensor settings. For permission errors,
+check membership in `dialout` and log in again after adding it. Use one RS485 master.
 
-The launch file accepts `config:=/absolute/path/baumer.yaml`. Copy the supplied YAML to adjust address, adapter behavior, monitor rate or optional settings. Launch arguments override their corresponding YAML values. Parameters are read-only while running.
+The launch file accepts `config:=/absolute/path/baumer.yaml`. Copy the supplied YAML to adjust serial settings, address, adapter behavior, monitor rate or optional settings. Empty/default `port` and `baud_rate` launch arguments inherit the selected YAML; explicit serial arguments override it. Other launch arguments override their corresponding YAML values. Parameters are read-only while running.
 
 ## Topics and timing
 

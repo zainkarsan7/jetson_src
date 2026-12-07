@@ -1,8 +1,8 @@
 baumer_oxe7:
   ros__parameters:
-    # Supply the exact /dev/serial/by-id/... path through the launch argument.
-    port: ''
-    baud_rate: 115200
+    # Used by a plain launch; port:= and baud_rate:= are optional overrides.
+    port: '/dev/ttyUSB0'
+    baud_rate: 57600
     address: 1
     measurement_mode: gap_width
     poll_rate_hz: 50.0
