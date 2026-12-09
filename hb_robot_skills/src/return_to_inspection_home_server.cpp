@@ -1,3 +1,4 @@
+#include "hb_robot_skills/inspection_home.hpp"
 #include <atomic>
 #include <cmath>
 #include <thread>
@@ -17,6 +18,8 @@ public:
   explicit HomeServer(const rclcpp::Node::SharedPtr& node)
       : node_(node), group_(node, node->get_parameter_or<std::string>("planning_group", "manipulator")),
         monitor_(std::make_shared<planning_scene_monitor::PlanningSceneMonitor>(node, "robot_description")) {
+    inspection_home_state_ = hb_robot_skills::inspectionHomeParameter(*node_);
+    hb_robot_skills::validateInspectionHome(group_.getRobotModel(), group_.getName(), inspection_home_state_);
     if (!monitor_->getPlanningScene())
       throw std::runtime_error("Cannot initialize the inspection home planning scene");
     server_ = rclcpp_action::create_server<Action>(
@@ -33,7 +36,7 @@ public:
             try {
               run(goal);
               result->success = true;
-              result->message = "At inspection home";
+              result->message = "At inspection home: " + inspection_home_state_;
             } catch (const std::exception& error) {
               result->message = error.what();
             }
@@ -93,8 +96,8 @@ private:
     auto start = group_.getCurrentState(2.0);
     if (!start) throw std::runtime_error("Current robot state unavailable");
     auto target = *start;
-    if (!target.setToDefaultValues(group_.getName(), "inspection_home"))
-      throw std::runtime_error("Named state inspection_home unavailable");
+    if (!target.setToDefaultValues(group_.getName(), inspection_home_state_))
+      throw std::runtime_error("Named home state unavailable: " + inspection_home_state_);
     syncScene();
     auto plan = hb_robot_skills::motion::planTransit(
         group_, node_->get_logger(), *start, target,
@@ -110,6 +113,7 @@ private:
 
   rclcpp::Node::SharedPtr node_;
   MoveGroup group_;
+  std::string inspection_home_state_;
   planning_scene_monitor::PlanningSceneMonitorPtr monitor_;
   rclcpp_action::Server<Action>::SharedPtr server_;
   std::atomic_bool busy_{false};

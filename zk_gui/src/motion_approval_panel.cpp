@@ -1,5 +1,6 @@
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <cstdint>
@@ -51,6 +52,19 @@ namespace
 using namespace std::chrono_literals;
 
 using Clock = std::chrono::steady_clock;
+
+// Poll from Qt timers; never block Qt on service discovery. Motion/approval
+// clicks retain a two-second send lifetime; read-only readiness may wait longer.
+std::atomic<uint64_t> panel_cancel_epoch{0};
+struct DiscoveryWait {
+  bool active = false;
+  Clock::time_point started{};
+  uint64_t epoch = 0;
+  void begin() { active = true; started = Clock::now(); epoch = panel_cancel_epoch.load(); }
+  bool cancelled() const { return epoch != panel_cancel_epoch.load(); }
+  bool expired() const { return Clock::now() - started >= std::chrono::seconds(20); }
+  bool staleClick() const { return Clock::now() - started >= std::chrono::seconds(2); }
+};
 
 using Approval =
     hb_robot_interfaces::srv::ApproveMotion;
@@ -122,14 +136,18 @@ public:
 private:
   void send()
   {
-    if (pending_.valid() ||
-        outcome_.valid() ||
-        !client_->action_server_is_ready())
+    if (pending_.valid() || outcome_.valid() || discovery_.active)
     {
       refresh();
       return;
     }
 
+    if (!client_->action_server_is_ready()) {
+      discovery_.begin();
+      status_->setText("Discovering home server (up to 20 s); nothing sent");
+      refresh();
+      return;
+    }
     button_->setEnabled(false);
 
     try
@@ -150,6 +168,20 @@ private:
 
   void refresh()
   {
+    if (discovery_.active && discovery_.cancelled()) {
+      discovery_.active=false; status_->setText("Home request canceled before sending");
+    }
+    if (discovery_.active) {
+      if (client_->action_server_is_ready()) {
+        const bool stale = discovery_.staleClick();
+        discovery_.active = false;
+        if (stale) status_->setText("Home server discovered; click again. Expired click was not sent");
+        else { send(); return; }
+      } else if (discovery_.expired()) {
+        discovery_.active = false;
+        status_->setText("Home server unavailable after 20 s; nothing sent");
+      }
+    }
     try
     {
       if (pending_.valid() &&
@@ -203,10 +235,10 @@ private:
 
     button_->setEnabled(
         !pending_.valid() &&
-        !outcome_.valid() &&
-        client_->action_server_is_ready());
+        !outcome_.valid() && !discovery_.active);
   }
 
+  DiscoveryWait discovery_;
   rclcpp_action::Client<Action>::SharedPtr client_;
 
   std::shared_future<GoalHandle::SharedPtr> pending_;
@@ -287,13 +319,19 @@ public:
 private:
   void send(bool approve)
   {
-    if (pending_.valid() ||
-        !client_->service_is_ready())
+    if (pending_.valid() || discovery_.active)
     {
       refresh();
       return;
     }
 
+    if (!client_->service_is_ready()) {
+      discovery_.begin();
+      deferred_approve_ = approve;
+      result_ = "Discovering approval server (up to 20 s); nothing sent";
+      refresh();
+      return;
+    }
     auto request =
         std::make_shared<Approval::Request>();
 
@@ -326,6 +364,20 @@ private:
 
   void refresh()
   {
+    if (discovery_.active && discovery_.cancelled()) {
+      discovery_.active=false; result_="Approval canceled before sending";
+    }
+    if (discovery_.active) {
+      if (client_->service_is_ready()) {
+        const bool stale = discovery_.staleClick();
+        discovery_.active = false;
+        if (stale) result_ = "Server discovered; click again. Expired approval was not sent";
+        else { send(deferred_approve_); return; }
+      } else if (discovery_.expired()) {
+        discovery_.active = false;
+        result_ = "Approval server unavailable after 20 s; nothing sent";
+      }
+    }
     if (pending_.valid())
     {
       if (pending_.wait_for(0s) ==
@@ -366,10 +418,10 @@ private:
         client_->service_is_ready();
 
     approve_->setEnabled(
-        online && !pending_.valid());
+        !pending_.valid() && !discovery_.active);
 
     reject_->setEnabled(
-        online && !pending_.valid());
+        !pending_.valid() && !discovery_.active);
 
     const QString availability =
         online
@@ -382,6 +434,8 @@ private:
             : availability + " | " + result_);
   }
 
+  DiscoveryWait discovery_;
+  bool deferred_approve_ = true;
   rclcpp::Client<Approval>::SharedPtr client_;
 
   std::shared_future<
@@ -1114,6 +1168,7 @@ class TaskSessionRow : public QGroupBox {
     rclcpp::Client<Trigger>::SharedFuture pending;
     int64_t request_id=0;
     Clock::time_point deadline{};
+    DiscoveryWait discovery;
   };
 public:
   explicit TaskSessionRow(const rclcpp::Node::SharedPtr& node)
@@ -1160,10 +1215,10 @@ public:
   }
 private:
   bool enabled(const Command& command) const {
-    if (command.pending.valid() || !command.client->service_is_ready()) return false;
+    if (command.pending.valid() || command.discovery.active) return false;
     // A slow reset/home reply must never disable the operator's cancel button.
     if(command.name!="cancel" && std::any_of(commands_.begin(),commands_.end(),
-        [](const auto& c){return c.pending.valid();})) return false;
+        [](const auto& c){return c.pending.valid() || c.discovery.active;})) return false;
     // Bench reset/home owns its own fresh-feedback and busy checks server-side.
     if (command.height_operation) return true;
     std::lock_guard<std::mutex> lock(snapshot_->mutex);
@@ -1173,16 +1228,42 @@ private:
   void send(std::size_t i) {
     auto& command=commands_.at(i);
     if (!enabled(command)) {refresh();return;}
+    if (command.name=="cancel") {
+      ++panel_cancel_epoch;
+      for (auto& other:commands_) other.discovery.active=false;
+    }
+    if (!command.client->service_is_ready()) {
+      command.discovery.begin();
+      result_->setText(command.label+": discovering server (up to 20 s); nothing sent");
+      refresh();return;
+    }
+    sendRequest(command);
+    refresh();
+  }
+  void sendRequest(Command& command) {
     try {
       auto sent=command.client->async_send_request(std::make_shared<Trigger::Request>());
       command.request_id=sent.request_id;command.pending=sent.share();
       command.deadline=Clock::now()+(command.name=="reset_height"?60s:5s);
       result_->setText(command.label+": request sent");
     } catch (const std::exception& e) {result_->setText(QString("Request failed: ")+e.what());}
-    refresh();
   }
   void refresh() {
     for(auto& command:commands_) {
+      if(command.discovery.active && command.discovery.cancelled()) command.discovery.active=false;
+      if(command.discovery.active) {
+        if(command.client->service_is_ready()) {
+          const bool stale=command.discovery.staleClick();
+          command.discovery.active=false;
+          if(stale && command.name!="readiness" && command.name!="cancel")
+            result_->setText(command.label+": server discovered; click again. Nothing sent");
+          else if(enabled(command)) sendRequest(command);
+          else result_->setText(command.label+": state changed during discovery; nothing sent");
+        } else if(command.discovery.expired()) {
+          command.discovery.active=false;
+          result_->setText(command.label+": server unavailable after 20 s; nothing sent");
+        }
+      }
       if(!command.pending.valid()) continue;
       if (command.pending.wait_for(0s)==std::future_status::ready) {
         try {
@@ -1283,6 +1364,8 @@ public:
 }  // namespace zk_gui
 
 
+#ifndef ZK_GUI_PANEL_TEST
 PLUGINLIB_EXPORT_CLASS(
     zk_gui::MotionApprovalPanel,
     rviz_common::Panel)
+#endif

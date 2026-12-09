@@ -20,8 +20,9 @@
           <FeatureReadyForInspection/>
           <InspectKerf/>
           <ValidateKerf/>
-          <Fallback>
-            <KerfAccepted/>
+          <!-- Repeat only completed, reinspected recuts. Failures still contain;
+               each ExecuteRecut opens its own operator approval window. -->
+          <ForEachResidual>
             <SequenceStar>
               <ResidualDetected/>
               <PlanRecut/>
@@ -30,9 +31,8 @@
               <ExecuteRecut/>
               <InspectKerf/>
               <ValidateKerf/>
-              <KerfAccepted/>
             </SequenceStar>
-          </Fallback>
+          </ForEachResidual>
         </SequenceStar>
       </ForEachRecoveryFeature>
       <AllActiveFeaturesAccepted/>

@@ -1066,6 +1066,15 @@ std::optional<MoveGroup::Plan> planTransit(
     const moveit::core::RobotState& start_state, const moveit::core::RobotState& target_state,
     const TransitValidator& validate, bool compare_all_fallbacks)
 {
+    return planTransit(group, logger, start_state, target_state, validate, compare_all_fallbacks, {});
+}
+
+std::optional<MoveGroup::Plan> planTransit(
+    MoveGroup& group, const rclcpp::Logger& logger,
+    const moveit::core::RobotState& start_state, const moveit::core::RobotState& target_state,
+    const TransitValidator& validate, bool compare_all_fallbacks,
+    const std::function<moveit::core::MoveItErrorCode(MoveGroup&, MoveGroup::Plan&)>& request_plan)
+{
     using Plan = MoveGroup::Plan;
 
     struct Metrics {
@@ -1210,7 +1219,7 @@ std::optional<MoveGroup::Plan> planTransit(
         const auto t0 = std::chrono::steady_clock::now();
 
         Plan candidate;
-        const auto result = group.plan(candidate);
+        const auto result = request_plan ? request_plan(group, candidate) : group.plan(candidate);
 
         const double elapsed_s =
             std::chrono::duration<double>(

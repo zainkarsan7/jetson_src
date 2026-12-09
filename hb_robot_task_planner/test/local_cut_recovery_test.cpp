@@ -292,6 +292,10 @@ TEST(LocalCutTree, OptionalMeasurementPrecedesOriginalAndRecutAndFailurePrevents
         [&](const auto& name,const auto& config) {
           return std::make_unique<hb_robot_task_planner::ForEachPending>(name,config,[&]{return !verified;});
         });
+    factory.registerBuilder<hb_robot_task_planner::ForEachPending>("ForEachResidual",
+        [&](const auto& name,const auto& config) {
+          return std::make_unique<hb_robot_task_planner::ForEachPending>(name,config,[&]{return !verified;});
+        });
     auto tree=factory.createTreeFromFile(INDEPENDENT_TREE);
     auto status=BT::NodeStatus::RUNNING;
     for(int ticks=0;ticks<20 && status==BT::NodeStatus::RUNNING;++ticks) status=tree.tickRoot();

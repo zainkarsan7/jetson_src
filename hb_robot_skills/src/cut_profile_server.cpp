@@ -1,3 +1,4 @@
+#include "hb_robot_skills/inspection_home.hpp"
 #include "hb_robot_skills/motion/checked_joint_path.hpp"
 #include "hb_robot_skills/service_reply_timing.hpp"
 #include "hb_robot_skills/flap_command_wait.hpp"
@@ -69,6 +70,16 @@ void checkPlanningCancellation() {
             planning_group_ = declare_parameter<std::string>("planning_group", "manipulator");
         }
         get_parameter("planning_group",planning_group_);
+        inspection_home_state_ = inspectionHomeParameter(*this);
+        if (!has_parameter("cut_speed_m_s"))
+            declare_parameter<double>("cut_speed_m_s", cut_process_params_.cut_speed_m_s);
+        cut_process_params_.cut_speed_m_s = get_parameter("cut_speed_m_s").as_double();
+        // makeLinPlan uses Pilz's configured 1 m/s maximum to convert to scaling.
+        if (!std::isfinite(cut_process_params_.cut_speed_m_s) ||
+            cut_process_params_.cut_speed_m_s <= 0.0 || cut_process_params_.cut_speed_m_s > 1.0)
+            throw std::invalid_argument("cut_speed_m_s must be finite and in (0, 1] m/s");
+        RCLCPP_INFO(get_logger(), "[CUT PROCESS CONFIG] cut_speed_m_s=%.6f (%.3f mm/s); startup setting for new plans",
+                    cut_process_params_.cut_speed_m_s, 1000.0 * cut_process_params_.cut_speed_m_s);
         
         if(!has_parameter("plasma_link")){
             plasma_link_ = declare_parameter<std::string>("plasma_link","ur10e_torch_link");
@@ -524,6 +535,7 @@ void checkPlanningCancellation() {
                 "synchoronized epsm with move group");
         const auto robot_model =
                 move_group_->getRobotModel();
+        validateInspectionHome(robot_model, planning_group_, inspection_home_state_);
 
         
 
@@ -1268,15 +1280,15 @@ void checkPlanningCancellation() {
             if (std::find(
                     state_names.begin(),
                     state_names.end(),
-                    "inspection_home") == state_names.end())
+                    inspection_home_state_) == state_names.end())
             {
                 RCLCPP_ERROR(
                     get_logger(),
-                    "[GUIDED PTP] No named 'inspection_home' state");
+                    "[GUIDED PTP] No named home state: %s", inspection_home_state_.c_str());
 
                 return std::nullopt;
             }
-        home.setToDefaultValues(jmg, "inspection_home");
+        home.setToDefaultValues(jmg, inspection_home_state_);
 
         home.copyJointGroupPositions(
             jmg, options.home_joints);
@@ -3055,13 +3067,13 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
         if (std::find(
                 home_names.begin(),
                 home_names.end(),
-                "inspection_home") == home_names.end()) {
-            fail(0, "SRDF inspection_home state is missing");
+                inspection_home_state_) == home_names.end()) {
+            fail(0, "SRDF home state is missing: " + inspection_home_state_);
             return;
         }
 
         inspection_home.setToDefaultValues(
-            home_jmg, "inspection_home");
+            home_jmg, inspection_home_state_);
 
         inspection_home.update();
 
@@ -3584,9 +3596,10 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
                 auto executable = cut_graph_planner_->plan(
                     plan,
                     candidates_by_segment,
-                    arbitrary_start_state,
+                    inspection_home,
                     "cut_plan_001",
-                    estimate.profile_name);
+                    estimate.profile_name,
+                    &arbitrary_start_state);
 
                 checkPlanningCancellation();
                 if (!executable) {
@@ -3858,9 +3871,11 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
             // If you added StoredPlan::batch_id, assign it here.
             // stored.batch_id = batch_id;
 
+            // Retain the requested process speed for local adaptation and residual reuse,
+            // including plans created with relocalization disabled.
+            for(auto& cut:stored.executable.cuts) cut.parameters=cut_process_params_;
             if(relocalize_cut_) {
                 try {
-                    for(auto& cut:stored.executable.cuts) cut.parameters=cut_process_params_;
                     stored.station=relocalizer_->planStation(stored.executable.cuts.front(),stored.geometry,
                         estimate,planning_versions,goal->cut_id,id,scene_snapshot,
                         [&]{return goal_handle->is_canceling() || stop_generation_.load()!=planning_stop_generation;});
@@ -5289,13 +5304,13 @@ void CutProfileServer::finishRecoveryMotion()
                 if (std::find(
                         names.begin(),
                         names.end(),
-                        "inspection_home") == names.end()) {
-                    fail("SRDF inspection_home missing");
+                        inspection_home_state_) == names.end()) {
+                    fail("SRDF home state is missing: " + inspection_home_state_);
                     return;
                 }
 
                 home.setToDefaultValues(
-                    jmg, "inspection_home");
+                    jmg, inspection_home_state_);
 
                 home.update();
                 const bool recover_to_station=bool(stored.station);
@@ -5305,7 +5320,7 @@ void CutProfileServer::finishRecoveryMotion()
                 const auto destination_context=stored.local_context.localized ? stored.local_context :
                     (stored.station ? stored.station->context : CutLocalContext{});
                 auto destination=home;
-                const std::string destination_name=recover_to_station ? "saved_inspection_station" : "inspection_home";
+                const std::string destination_name=recover_to_station ? "saved_inspection_station" : inspection_home_state_;
                 if(recover_to_station) {
                     const auto& context=destination_context;
                     const auto& joints=context.station;
@@ -5552,7 +5567,7 @@ void CutProfileServer::finishRecoveryMotion()
                 "plan=%s route=%s",
                 request->interrupted_plan_id.c_str(),already_at_station ? "saved_station_hold (no motion)" :
                 reuse_cut_exit ? "actual->corrected_retract->nominal_retract->saved_station" :
-                recover_to_station ? "actual->saved_station" : "actual->retract->inspection_home");
+                recover_to_station ? "actual->saved_station" : ("actual->retract->" + inspection_home_state_).c_str());
             const uint64_t stop_generation_before_approval = recovery_stop_generation;
             const auto approval = waitForRecoveryApproval(goal);
 

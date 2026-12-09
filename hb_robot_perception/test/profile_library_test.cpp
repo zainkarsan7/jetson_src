@@ -7,7 +7,7 @@ using hb_perception::ProfileLibrary;
 
 TEST(ProfileLibrary, CatalogHasClosedClockwiseBoundariesAndOutwardFeatures) {
     const auto profiles = ProfileLibrary::flangedProfiles();
-    ASSERT_EQ(profiles.size(), 28u);
+    ASSERT_EQ(profiles.size(), 31u);
     std::set<std::string> names;
     for (const auto& p : profiles) {
         SCOPED_TRACE(p.name);
@@ -47,20 +47,36 @@ TEST(ProfileLibrary, PreservesLegacyIPNAndUsesActualHEAHeight) {
     EXPECT_EQ(ProfileLibrary::ipnProfiles().size(),3u);
     EXPECT_NEAR(ProfileLibrary::find("HEA_200")->height,.190,1e-7);
     EXPECT_NEAR(ProfileLibrary::find("HEB_200")->height,.200,1e-7);
-    for (const auto& p:ProfileLibrary::select({"IPE","HEA","HEB"})) {
+    for (const auto& p:ProfileLibrary::select({"IPE","HEA","HEB","WF"})) {
         const auto& inner=std::get<hb_perception::LineSegment2D>(p.boundary[2]);
         EXPECT_NEAR(inner.a.y(),inner.b.y(),1e-7);
     }
 }
 
 TEST(ProfileLibrary, SelectionHonorsFamiliesExactNamesAndKnownSize) {
-    EXPECT_EQ(ProfileLibrary::select({"IPE","HEA"}).size(),14u);
+    EXPECT_EQ(ProfileLibrary::select({"IPE","HEA"}).size(),15u);
     const auto chosen=ProfileLibrary::select({"IPE","IPN","IPE"},{"IPN_160","IPE_200","IPE_200"});
     ASSERT_EQ(chosen.size(),2u);
     EXPECT_EQ(chosen[0].name,"IPN_160"); EXPECT_EQ(chosen[1].name,"IPE_200");
     const auto pinned=ProfileLibrary::select({"IPN","IPE"},{},"IPE_160");
     ASSERT_EQ(pinned.size(),1u); EXPECT_EQ(pinned[0].name,"IPE_160");
     EXPECT_FALSE(ProfileLibrary::find("IPE_999"));
+    const auto measured=ProfileLibrary::select({"WF"},{},"WF_325x300x15");
+    ASSERT_EQ(measured.size(),1u);
+    EXPECT_NEAR(measured[0].width,.300,1e-7);
+    EXPECT_NEAR(measured[0].height,.325,1e-7);
+    const auto& web=std::get<hb_perception::LineSegment2D>(measured[0].boundary[3]);
+    EXPECT_NEAR(web.a.x(),.0075,1e-7);
+    EXPECT_NEAR(web.a.y(),.1475,1e-7);
+    EXPECT_NEAR(web.b.y(),-.1475,1e-7);
+    const auto larger=ProfileLibrary::select({"WF"},{},"WF_405x360x15");
+    ASSERT_EQ(larger.size(),1u);
+    EXPECT_NEAR(larger[0].width,.360,1e-7);
+    EXPECT_NEAR(larger[0].height,.405,1e-7);
+    const auto& larger_web=std::get<hb_perception::LineSegment2D>(larger[0].boundary[3]);
+    EXPECT_NEAR(larger_web.a.x(),.0075,1e-7);
+    EXPECT_NEAR(larger_web.a.y(),.1875,1e-7);
+    EXPECT_NEAR(larger_web.b.y(),-.1875,1e-7);
 }
 
 TEST(ProfileLibrary, InvalidSelectionsDoNotSilentlyBroadenMatching) {
@@ -68,15 +84,16 @@ TEST(ProfileLibrary, InvalidSelectionsDoNotSilentlyBroadenMatching) {
     EXPECT_THROW(ProfileLibrary::select({"H"}),std::invalid_argument);
     EXPECT_THROW(ProfileLibrary::select({"IPE"},{"IPE_999"}),std::invalid_argument);
     EXPECT_THROW(ProfileLibrary::select({"IPE"},{"IPN_160"}),std::invalid_argument);
+    EXPECT_THROW(ProfileLibrary::select({"HEA","HEB"},{"WF_325x300x15"}),std::invalid_argument);
     EXPECT_THROW(ProfileLibrary::select({"IPE"},{},"IPN_160"),std::invalid_argument);
     EXPECT_THROW(ProfileLibrary::select({"IPE"},{"IPE_200"},"IPE_160"),std::invalid_argument);
 }
 
 TEST(ProfileLibrary, MatcherDistinguishesNewFamiliesAndQuarterTurns) {
     const auto library=ProfileLibrary::select({"IPN","IPE","HEA","HEB"},
-        {"IPN_160","IPE_160","IPE_200","HEA_160","HEA_200","HEB_160","HEB_200"});
+        {"IPN_160","IPE_160","IPE_200","IPE_600","HEA_160","HEA_200","HEB_160","HEB_200"});
     hb_perception::ProfileMatcher matcher;
-    for (const auto& name:{"IPE_160","HEA_200","HEB_200"}) for (float angle:{.061f,1.621f}) {
+    for (const auto& name:{"IPE_160","IPE_600","HEA_200","HEB_200"}) for (float angle:{.061f,1.621f}) {
         SCOPED_TRACE(std::string(name)+" angle="+std::to_string(angle));
         const auto truth=ProfileLibrary::find(name).value();
         hb_perception::SectionModel section;

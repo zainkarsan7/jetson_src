@@ -3,6 +3,7 @@
 #include "hb_robot_perception/profile_types.hpp"
 #include <limits.h>
 #include <array>
+#include <algorithm>
 #include <cmath>
 #include <pcl/common/centroid.h>
 #include <pcl/common/pca.h>
@@ -76,78 +77,51 @@ AxisValidation validateAxis(
         using PointT = pcl::PointXYZRGB;
         using PointCloud = pcl::PointCloud<PointT>;
         
-        PointCloud::Ptr WorkpieceExtractor::getNearestCluster(const PointCloud::ConstPtr& cloud, float voxel_m)const{
-            // convenient return if it fails
-            PointCloud::Ptr empty =std::make_shared<PointCloud>();
-
-            PointCloud::ConstPtr input;
-            if (voxel_m > 0){
-                auto downsampled =std::make_shared<PointCloud>();
+        std::vector<WorkpieceModel> WorkpieceExtractor::extractClusters(
+            const PointCloud::ConstPtr& cloud, float voxel_m) const {
+            if (!cloud || cloud->empty()) return {};
+            PointCloud::ConstPtr input=cloud;
+            if (voxel_m>0) {
+                auto downsampled=std::make_shared<PointCloud>();
                 pcl::VoxelGrid<PointT> vox;
-                vox.setInputCloud(cloud);
-                vox.setLeafSize(voxel_m,voxel_m,voxel_m);
-                vox.filter(*downsampled);
-                input = std::move(downsampled);
+                vox.setInputCloud(cloud);vox.setLeafSize(voxel_m,voxel_m,voxel_m);
+                vox.filter(*downsampled);input=downsampled;
             }
-
-            else{
-                input = cloud;
-            }
-            // make a kdtree:
-            auto tree = std::make_shared<pcl::search::KdTree<PointT>>();
+            auto tree=std::make_shared<pcl::search::KdTree<PointT>>();
             tree->setInputCloud(input);
-            std::vector<pcl::PointIndices> clust_ind;
+            std::vector<pcl::PointIndices> indices;
             pcl::EuclideanClusterExtraction<PointT> clustering;
-            clustering.setInputCloud(input);
-            clustering.setClusterTolerance(0.04);
-            clustering.setMinClusterSize(100);
-            clustering.setMaxClusterSize(input->size());
-            clustering.setSearchMethod(tree);
-            clustering.extract(clust_ind);
-            if (clust_ind.empty()){
-                return empty;
-            }
-
-            float best_distance = std::numeric_limits<float>::max();
-            float best_cluster_score = std::numeric_limits<float>::max();
-
-            const pcl::PointIndices* best_ = nullptr;
-            for (const auto & ind : clust_ind){
-                Eigen::Vector4d centroid;
-                pcl::compute3DCentroid(*input, ind.indices,centroid);
-                const float dist = centroid.head<3>().norm();
-                /// augment the distance metric here:
-                float size_metric = static_cast<float>(input->points.size())/static_cast<float>(ind.indices.size());
-                float cluster_score = dist + 0.01 * size_metric;
-                // if (dist<best_distance){
-                //     best_distance = dist;
-                //     best_ = &ind;
-                // }
-
-                 if (cluster_score<best_cluster_score){
-                    best_cluster_score = cluster_score;
-                    best_ = &ind;
+            clustering.setInputCloud(input);clustering.setClusterTolerance(0.04);
+            clustering.setMinClusterSize(100);clustering.setMaxClusterSize(input->size());
+            clustering.setSearchMethod(tree);clustering.extract(indices);
+            std::vector<std::pair<float,WorkpieceModel>> ranked;
+            for (const auto& component:indices) {
+                auto points=std::make_shared<PointCloud>();
+                points->reserve(component.indices.size());
+                for (int index:component.indices) {
+                    auto p=input->points[index];p.r=255;p.g=0;p.b=0;points->push_back(p);
                 }
+                auto model=modelFromCloud(points);
+                if (!model) continue;
+                const float score=model->centroid.norm()+0.01f*input->size()/points->size();
+                ranked.emplace_back(score,std::move(*model));
             }
-            if(!best_){
-                return empty;
-            }
-            auto result = std::make_shared<PointCloud>();
-            result->points.reserve(best_->indices.size());
-            for (const int index: best_->indices){
-                auto colored_pt = input->points[index];
-                colored_pt.r = 255;
-                colored_pt.g = 0;
-                colored_pt.b = 0;
-
-                result->points.push_back(colored_pt);
-            }
-            result->width = static_cast<uint32_t>(result->points.size());
-            result->height = 1;
-            result->is_dense = true;
+            std::stable_sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.first<b.first;});
+            std::vector<WorkpieceModel> result;
+            for (auto& entry:ranked) result.push_back(std::move(entry.second));
             return result;
+        }
 
-            
+        std::optional<WorkpieceModel> WorkpieceExtractor::modelFromCloud(const PointCloud::Ptr& cloud) const {
+            if (!cloud || cloud->empty()) return std::nullopt;
+            WorkpieceModel model;model.cloud=cloud;
+            if (!estimatePrincipalGeometry(cloud,model)) return std::nullopt;
+            return model;
+        }
+
+        PointCloud::Ptr WorkpieceExtractor::getNearestCluster(const PointCloud::ConstPtr& cloud, float voxel_m) const {
+            const auto clusters=extractClusters(cloud,voxel_m);
+            return clusters.empty()?std::make_shared<PointCloud>():clusters.front().cloud;
         }
 
         Eigen::Vector3f WorkpieceExtractor::estimateAxisFromNormals(

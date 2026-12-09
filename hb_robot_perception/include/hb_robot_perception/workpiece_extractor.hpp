@@ -33,6 +33,11 @@ class WorkpieceExtractor{
         using PointCloud = pcl::PointCloud<PointT>;
         WorkpieceExtractor() = default;
         std::optional<WorkpieceModel> extract(const PointCloud::ConstPtr &cloud, float voxel_m = 0.005f) const;
+        // Original 40 mm components, ordered by the legacy distance/size score.
+        std::vector<WorkpieceModel> extractClusters(const PointCloud::ConstPtr& cloud,
+                                                  float voxel_m = 0.005f) const;
+        // Estimate geometry without clustering an already selected union again.
+        std::optional<WorkpieceModel> modelFromCloud(const PointCloud::Ptr& cloud) const;
         /**
          * extract a cross section model using a 3d point.
          * workpiece axis is used as the plane

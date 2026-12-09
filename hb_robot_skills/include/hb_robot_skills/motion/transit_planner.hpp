@@ -86,6 +86,13 @@ std::optional<MoveGroup::Plan> planTransit(
     const moveit::core::RobotState& start_state, const moveit::core::RobotState& target_state,
     const TransitValidator& validate = {}, bool compare_all_fallbacks = false);
 
+// Same portfolio and validation, with an application-owned request/reply path.
+std::optional<MoveGroup::Plan> planTransit(
+    MoveGroup& group, const rclcpp::Logger& logger,
+    const moveit::core::RobotState& start_state, const moveit::core::RobotState& target_state,
+    const TransitValidator& validate, bool compare_all_fallbacks,
+    const std::function<moveit::core::MoveItErrorCode(MoveGroup&, MoveGroup::Plan&)>& request_plan);
+
 
 std::optional<
     MoveGroup::Plan>

@@ -1,13 +1,17 @@
 # Isolated InspectProfile campaign: this is the configuration for all three nodes.
 # The normal skills launch does not load this file. Restart this launch after edits.
-# profile_families: any nonempty subset of [IPN, IPE, HEA, HEB].
+# profile_families: any nonempty subset of [IPN, IPE, HEA, HEB, WF].
 # profile_names: [] = all sizes in those families; e.g. [IPN_160, IPE_200, HEA_240].
 # expected_profile: "" = identify; a name pins the fit and must pass both allowlists.
 # Library sizes per family: 120, 140, 160, 180, 200, 240, 300.
+# IPE additionally includes IPE_600: h=600, b=220, web=12, flange=19 mm.
+# WF_325x300x15: measured h=325, b=300, flanges=15 mm; web assumed 15 mm.
+# WF_405x360x15: measured h=405, b=360, flanges=15 mm; web assumed 15 mm.
 # Supervision, fit, registration and NBV values mirror current skills settings.
 # The experiment enables robot-filtered LiDAR capture with 20 mm cubes by default.
 # Acquisition budgets remain fields of the InspectProfile action goal (see docs).
 experiment:
+  inspection_home_state: inspection_haulotte
   start_task_state: true
   use_sim_time: false
   scene_base_frame: world
@@ -15,6 +19,8 @@ inspect_profile_server:
   ros__parameters:
     get_env_collision_objects: true
     environment_capture_timeout_s: 120.0
+    # Collision-only axial extension per end; keep campaign's prior 20 mm margin.
+    workpiece_collision_extension_m: 0.02
     expected_profile: ''
     profile_min_distinct_views: 3
     profile_min_model_margin_m: 0.00075
@@ -31,6 +37,10 @@ inspect_profile_server:
       icp_voxel_m: 0.005
       publish_debug_clouds: true
       debug_max_points: 12000
+    profile_clustering:
+      enabled: true  # false restores the original nearest 40 mm-connected cluster
+      connection_scale: 0.5  # radius=max(0.04 m, scale*hypot(profile height, width))
+      # Unions compete against the original; existing fit targets validate added surfaces.
     profile_fit:
       # Search every active candidate on a balanced coarse sample, then refine
       # top N on the full section. Leading full-score challengers are also refined.
@@ -55,21 +65,24 @@ inspect_profile_server:
       normal_weight_m: 0.02
       visibility_aware: true
     exploration_weight_: 100.0
-    motion_weight_: 0.5
-    inspection_pos_tol: 0.03
-    inspection_ang_tol: 0.1
+    motion_weight_: 0.2
+    # Broader camera pose sampling for the large column. These do not relax
+    # collision checks, trajectory joint-step limits or motion approval.
+    inspection_pos_tol: 0.10
+    inspection_ang_tol: 0.25
     nbv:
-      max_orbit_rad: 0.5235987756
+      max_orbit_rad: 1.0471975512  # +/-60 degrees about the fixed home direction.
       min_view_separation_rad: 0.2617993878
-      max_home_distance_m: 0.35
-      max_home_joint_delta_rad: 1.2
-      max_home_joint_total_rad: 3.0
-      max_step_joint_delta_rad: 1.0
-      max_step_joint_total_rad: 3.0
-      roll_tolerance_rad: 0.35
+      max_home_distance_m: 0.85
+      sample_home_distance: true  # Also sample the reachable home radius/height for columns.
+      max_home_joint_delta_rad: 2.6
+      max_home_joint_total_rad: 7.5
+      max_step_joint_delta_rad: 2.2  # Also the IK consistency window about its seed.
+      max_step_joint_total_rad: 6.5
+      roll_tolerance_rad: 1.0
       diversity_weight: 8.0
-      horizontal_fov_rad: 1.3962634016
-      vertical_fov_rad: 1.0471975512
+      horizontal_fov_rad: 0.9424777961
+      vertical_fov_rad: 0.5235987756
       novelty_angle_rad: 0.5235987756
       min_information_gain: 0.01
     profile_families:
@@ -77,6 +90,7 @@ inspect_profile_server:
     - IPE
     - HEA
     - HEB
+    - WF
     profile_names: []
     skip_inspection_motion: false
     require_plan_approval: true
@@ -106,13 +120,15 @@ capture_cut_environment:
     jacket_padding_m: 0.075
     workpiece_margin_m: 0.3
     voxel_size_m: 0.05
-    min_voxel_scans: 3
+    min_voxel_scans: 2
     capture_duration_s: 4.0
     debug_allow_invalid_scene: true
     debug_publish_only: false
     publish_debug_markers: true
     max_state_age_s: 1.0
     lidar_max_range_m: 3.0
-    scan_lenience: 10
+    estimated_hz: 11.0
+    scan_lenience: 36  # 4*11 - 36 = 8 scans minimum.
+    scan_span_lenience_s: 2.5  # Require 1.5 seconds of stamp coverage in the 4 s window.
     robot_description_node: /robot_state_publisher
     inspection_voxel_size_m: 0.02

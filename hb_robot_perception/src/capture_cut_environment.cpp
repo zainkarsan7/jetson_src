@@ -585,6 +585,7 @@ public:
     max_state_age_ = declare_parameter("max_state_age_s", 0.5);
     min_scans_ = declare_parameter("min_voxel_scans", 2);
     scan_lenience_ = declare_parameter("scan_lenience", 2);
+    scan_span_lenience_ = declare_parameter("scan_span_lenience_s", 0.20);
     
     estimated_hz_ = declare_parameter("estimated_hz", 10.0);
 
@@ -610,6 +611,8 @@ public:
         !bounded(voxel_size_, 0.01, 0.2) ||
         !bounded(inspection_voxel_size_, 0.01, 0.2) || inspection_frame_.empty() ||
         !bounded(duration_, 0.5, 30.0) ||
+        !bounded(scan_span_lenience_, 0.0, 30.0) ||
+        !bounded(estimated_hz_, 0.1, 1000.0) || scan_lenience_ < 0 ||
         !bounded(max_state_age_, 0.01, 30.0) ||
         min_scans_ < 1 || min_scans_ > max_clouds ||
         max_clouds < 5 || max_clouds > 4096 ||
@@ -916,16 +919,26 @@ private:
       static_cast<double>(result.rbegin()->first - result.begin()->first) / 1e9 :
       0.0;
 
-    // At 12 Hz this permits approximately two missing scans.
+    // Count and temporal coverage are independent acquisition requirements.
     const std::size_t required_count = static_cast<std::size_t>(
       std::max({5, min_scans_, static_cast<int>(std::floor(duration_ * estimated_hz_)) - scan_lenience_}));
 
-    const double required_span = std::max(0.33, duration_ - 0.20);
+    const double required_span = std::max(0.33, duration_ - scan_span_lenience_);
+
+    const std::string failed = result.size() < required_count ?
+      (span < required_span ? "scan_count,scan_span" : "scan_count") :
+      (span < required_span ? "scan_span" : "none");
+    RCLCPP_INFO(get_logger(),
+      "[ENV COVERAGE] scans=%zu required=%zu span_s=%.3f required_span_s=%.3f "
+      "window_s=%.3f expected_hz=%.1f count_lenience=%d span_lenience_s=%.3f failed=%s",
+      result.size(), required_count, span, required_span, duration_, estimated_hz_,
+      scan_lenience_, scan_span_lenience_, failed.c_str());
 
     if (result.size() < required_count || span < required_span) {
       throw std::runtime_error(
-          "Insufficient LiDAR coverage: " + std::to_string(result.size()) +
-          " scans, span " + std::to_string(span) + " seconds");
+          "Insufficient LiDAR coverage: failed=" + failed +
+          " scans=" + std::to_string(result.size()) + "/" + std::to_string(required_count) +
+          " span_s=" + std::to_string(span) + "/" + std::to_string(required_span));
     }
 
     return result;
@@ -1513,6 +1526,7 @@ private:
   double duration_;
   double max_state_age_;
   double estimated_hz_;
+  double scan_span_lenience_;
   int min_scans_;
   int scan_lenience_;
   bool debug_invalid_scene_;

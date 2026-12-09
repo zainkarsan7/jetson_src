@@ -467,8 +467,11 @@ std::optional<ExecutablePlan> CutGraphPlanner::plan(
     const CutPlan& cut_plan,
     const std::vector<std::vector<ProcessCandidate>>& candidates_by_segment,
     const moveit::core::RobotState& home_state,
-    const std::string& plan_id, const std::string& estimate_id)
+    const std::string& plan_id, const std::string& estimate_id,
+    const moveit::core::RobotState* initial_state)
 {
+    // The measured initial state need not equal the configured global home.
+    const auto& start_state = initial_state ? *initial_state : home_state;
     statistics_ = {};
     const auto count = cut_plan.segments.size();
     if (!count || candidates_by_segment.size() != count) return std::nullopt;
@@ -515,7 +518,8 @@ std::optional<ExecutablePlan> CutGraphPlanner::plan(
         return candidates_by_segment[info.segment_index][info.candidate_index];
     };
     const auto connect = [&](NodeId from, NodeId to) {
-        const auto& a = lookup.count(from) ? *candidate(from).exit : home_state;
+        const auto& a = lookup.count(from) ? *candidate(from).exit :
+            (from == start ? start_state : home_state);
         const auto& b = lookup.count(to) ? *candidate(to).entry : home_state;
         const double estimate = to == goal && !options_.return_home_after_last_cut ? 0.0 :
             options_.transit_weight * transitEstimate(a, b, 4.0 * options_.boundary_tol);
@@ -571,7 +575,7 @@ std::optional<ExecutablePlan> CutGraphPlanner::plan(
                 break;
             }
             const auto from = lookup.count(edge.from) ? lastState(processes.at(edge.from).retract) :
-                std::optional<moveit::core::RobotState>(home_state);
+                std::optional<moveit::core::RobotState>(edge.from == start ? start_state : home_state);
             const auto to = lookup.count(edge.to) ? firstState(processes.at(edge.to).approach) :
                 std::optional<moveit::core::RobotState>(home_state);
             std::optional<Plan> transit;

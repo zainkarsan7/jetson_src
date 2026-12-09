@@ -24,9 +24,9 @@ SectionModel observe(const ProfileModel& profile, float spacing, float angle=.06
 
 TEST(ProfileSearch, FullScoresAreComparableAndLeadingPairIsRefined) {
     const auto profiles=ProfileLibrary::select({"IPN","IPE","HEA","HEB"},
-        {"IPN_160","IPE_160","IPE_200","HEA_160","HEA_200","HEB_160","HEB_200"});
+        {"IPN_160","IPE_160","IPE_200","IPE_600","HEA_160","HEA_200","HEB_160","HEB_200"});
     ProfileMatcher matcher;
-    for (const auto& name:{"IPN_160","IPE_160","HEA_200"}) for (float angle:{.061f,1.621f}) {
+    for (const auto& name:{"IPN_160","IPE_160","IPE_600","HEA_200"}) for (float angle:{.061f,1.621f}) {
         SCOPED_TRACE(std::string(name)+" angle="+std::to_string(angle));
         const auto model=ProfileLibrary::find(name).value();
         const auto full=observe(model,.002f,angle), coarse=observe(model,.008f,angle);
@@ -72,8 +72,8 @@ TEST(ProfileSearch, RetentionIsOptionalBoundedAndDoesNotManufactureOneCandidate)
     for (const auto& profile:ProfileLibrary::flangedProfiles()) {
         ProfileMatch match;match.profile=profile;ranked.push_back(match);
     }
-    EXPECT_EQ(retainProfileNames(ranked,1.0,2).size(),28u);
-    for (std::size_t expected:{14,7,4,2,2}) {
+    EXPECT_EQ(retainProfileNames(ranked,1.0,2).size(),29u);
+    for (std::size_t expected:{15,8,4,2,2}) {
         const auto names=retainProfileNames(ranked,.5,2);
         EXPECT_EQ(names.size(),expected);
         ranked.resize(names.size());

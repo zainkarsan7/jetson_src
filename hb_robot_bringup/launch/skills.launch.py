@@ -62,6 +62,8 @@ def generate_launch_description():
     )
     .to_moveit_configs()
     )
+    home_parameters = {"inspection_home_state": ParameterValue(
+        LaunchConfiguration("inspection_home_state"), value_type=str)}
     # inspect_scene_server= Node(
     #     package= "hb_robot_skills",
     #     executable = "inspect_scene_server",
@@ -80,12 +82,16 @@ def generate_launch_description():
         executable = "inspect_profile_server",
         name = "inspect_profile_server",
         output="screen",
+        additional_env={"FASTRTPS_DEFAULT_PROFILES_FILE": str(
+            Path(get_package_share_directory("hb_robot_skills")) / "config" / "profile_udp.xml")},
         # prefix = ["gdb -ex run --args"],
         parameters = [moveit_config.robot_description,
         moveit_config.robot_description_semantic,
         moveit_config.robot_description_kinematics,
-        profile_defaults,
+        profile_defaults, home_parameters,
         {"skip_inspection_motion": False,
+        "workpiece_collision_extension_m": ParameterValue(
+            LaunchConfiguration("workpiece_collision_extension_m"), value_type=float),
         "get_env_collision_objects": ParameterValue(LaunchConfiguration("get_env_collision_objects"), value_type=bool),
         "platform_imu_topic": LaunchConfiguration("platform_imu_topic"),
         "platform_imu_2_topic": ParameterValue(LaunchConfiguration("platform_imu_2_topic"), value_type=str),
@@ -107,13 +113,14 @@ def generate_launch_description():
         # parameters = [moveit_config.robot_description,
         # moveit_config.robot_description_semantic,
         # moveit_config.robot_description_kinematics,
-        parameters = [moveit_config.to_dict(),
+        parameters = [moveit_config.to_dict(), home_parameters,
         PathJoinSubstitution([FindPackageShare("hb_robot_skills"), "config", "cut_relocalization.yaml"]),{
         "relocalize_cut": ParameterValue(LaunchConfiguration("relocalize_cut"), value_type=bool),
         "relocalization.correction_mode": ParameterValue(
             LaunchConfiguration("relocalization_correction_mode"), value_type=int),
         "relocalization.registration_strategy": ParameterValue(
             LaunchConfiguration("relocalization_registration_strategy"), value_type=str),
+        "cut_speed_m_s": ParameterValue(LaunchConfiguration("cut_speed_m_s"), value_type=float),
         "skip_cutting_motion": False,
         "enable_cutting_process": True,
         "kerf_process_recording": ParameterValue(LaunchConfiguration("kerf_identification"), value_type=bool),
@@ -167,7 +174,7 @@ def generate_launch_description():
                          LaunchConfiguration("inspect_cut_measurement_strategy").perform(context).strip()
                          else "measurement YAML"]),
             Node(package="hb_robot_skills", executable="inspect_cut_server", name="inspect_cut_server", output="screen",
-             parameters=[moveit_config.to_dict(), str(relocalization_config), measurement, {
+             parameters=[moveit_config.to_dict(), str(relocalization_config), measurement, home_parameters, {
                  "preview_only": ParameterValue(LaunchConfiguration("inspect_cut_preview_only"), value_type=bool),
                  "require_plan_approval": True,
                  "skip_inspection_motion": False,
@@ -181,9 +188,16 @@ def generate_launch_description():
         ]
 
     return LaunchDescription([
+        DeclareLaunchArgument("cut_speed_m_s", default_value="0.008",
+            description="Cut TCP speed in metres/second (0.008 = 8 mm/s). Startup setting; new cuts and retained residual cuts inherit it."),
+        DeclareLaunchArgument("inspection_home_state", default_value="inspection_haulotte",
+            description="SRDF named joint state for global inspection home, NBV home bounds and home transits. Restart skills after changing."),
         DeclareLaunchArgument("get_env_collision_objects",
             default_value=str(profile_defaults.get("get_env_collision_objects", False)).lower(),
             description="Capture robot-filtered LiDAR collision objects before InspectProfile; no workpiece exclusion. Default off."),
+        DeclareLaunchArgument("workpiece_collision_extension_m",
+            default_value=str(profile_defaults.get("workpiece_collision_extension_m", 0.02)),
+            description="Collision extrusion beyond EACH observed beam end, in metres along member Z. Leaves measured cloud and cut endpoints unchanged; applies after a new profile inspection."),
         DeclareLaunchArgument("inspection_environment_voxel_size_m", default_value="0.02",
             description="Pre-profile LiDAR voxel edge in metres; also the full collision cube size."),
         DeclareLaunchArgument("relocalization_correction_mode", default_value=correction_mode_default,
@@ -192,7 +206,7 @@ def generate_launch_description():
         DeclareLaunchArgument("relocalization_registration_strategy", default_value=registration_strategy_default,
             choices=["reference_projected", "model_surfaces"],
             description="Registration source/objective, independent of correction_mode; model_surfaces uses ideal geometry and visible adjoining faces."),
-        DeclareLaunchArgument("relocalize_cut", default_value="false",
+        DeclareLaunchArgument("relocalize_cut", default_value="true",
             description="Measure and adapt each independent cut at its shared inspection station; set the same argument on hb_robot_bt.launch.xml."),
         DeclareLaunchArgument(
             "cut_planning_mode",
@@ -201,7 +215,7 @@ def generate_launch_description():
         DeclareLaunchArgument("return_home_between_cuts", default_value="false",
             description="Force home between cuts; false compares direct and home routes by planned travel cost."),
         DeclareLaunchArgument("return_home_after_last_cut", default_value="true",
-            description="Return to the initial robot state after the final retract."),
+            description="Return to inspection_home_state after the final retract."),
         DeclareLaunchArgument("inspect_cut_preview_only", default_value="false",
             description="Preview inspection views; false permits post-cut camera motion."),
         DeclareLaunchArgument("inspect_cut_measurement_strategy", default_value="", choices=["", "rgbd", "laser_line"],
@@ -274,7 +288,7 @@ def generate_launch_description():
         Node(package="hb_robot_skills", executable="revalidate_workpiece_server", output="screen"),
         OpaqueFunction(function=inspect_cut_server),
         Node(package="hb_robot_skills", executable="return_to_inspection_home_server",
-             output="screen", parameters=[moveit_config.to_dict()]),
+             output="screen", parameters=[moveit_config.to_dict(), home_parameters]),
         cut_profile_server,
         inspect_profile_server
     ])

@@ -118,6 +118,13 @@ CroppedRGBDAcquisition::CroppedRGBDAcquisition(
             {
                 window_executor_->spin();
             });
+        // A goal may be canceled immediately after receiver construction.
+        // Executor::spin() sets its running flag on entry, so a cancel issued
+        // before that point can be overwritten. Finish startup before handing
+        // ownership to a caller that may immediately destroy the receiver.
+        while (!window_executor_->is_spinning() &&
+               rclcpp::ok(node_->get_node_base_interface()->get_context()))
+            std::this_thread::sleep_for(1ms);
     }
 
     RCLCPP_INFO(

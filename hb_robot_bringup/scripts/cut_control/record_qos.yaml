@@ -1,0 +1,580 @@
+/tf:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/joint_states:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/io_and_status_controller/io_states:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/cut_profile/torch_status:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/platform_supervision:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/baumer/measurement:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/baumer/live_monitor:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/baumer/sensor_pose:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/mpu6050/imu:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/mpu6050_2/imu:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/inspect_cut_server/ray_samples:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/inspect_cut_server/laser_samples:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/torch_height/status:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/torch_height/status_full:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/torch_height/diagnostics:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/torch_height/motion_event:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/torch_height/arc_established:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/torch_height/voltage_in_band:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/torch_height/serial_online:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/torch_height/at_home:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/inspect_cut_server/depth_profile:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/inspect_cut_server/timing:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/bt_executor/task_state_timing:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/task_state_server/timing:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/k4a_ros2_node/diagnostics:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/inspect_cut_server/observations:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: volatile
+/cut_profile/cut_plan:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/inspection_seeds:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/debug_collision:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/debug_robot:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/execution_version:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/batch_preview:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/local_context:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/relocalized_plan:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/relocalized_preview:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/kerf_process_history:
+  history: keep_last
+  depth: 16
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/axis_trajectory:
+  history: keep_last
+  depth: 16
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/relocalization/reference_cloud:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/relocalization/observed_cloud:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/relocalization/fit_cloud:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/relocalization/prior_cloud:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/relocalization/aligned_cloud:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/relocalization/model_side_cloud:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/relocalization/matched_side_cloud:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/relocalization/status:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/kerf_cloud:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/viewpoints:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/camera_link_viewpoints:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/display_planned_path:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/laser_profile:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/laser_planning_markers:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/diagnostics/bin_cloud:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/diagnostics/class_cloud:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/diagnostics/ray_cloud:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/diagnostics/bins:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/diagnostics/geometric_bins:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/diagnostics/report:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/diagnostics/evidence:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/diagnostics/pixel_overlay/compressed:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/diagnostics/geometric_pixel_overlay/compressed:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/diagnostics/rgb/compressed:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut_server/diagnostics/depth_residual/compressed:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/kerf_identification/result:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/kerf_identification/pixel_overlay/compressed:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/kerf_identification/strip/compressed:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/kerf_identification/camera_info:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/display_planned_path:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: volatile
+/task_state:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/task_session/status:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/workpiece_reference/accepted:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/profile_inspection/accepted_estimate:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/robot_description:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/robot_description_semantic:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/baumer/device_info:
+  history: keep_last
+  depth: 4
+  reliability: best_effort
+  durability: transient_local
+/tf_static:
+  history: keep_last
+  depth: 100
+  reliability: reliable
+  durability: transient_local
+/cut_profile/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/cut_profile/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/plan_cut/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/plan_cut/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/execute_cut/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/execute_cut/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/inspect_cut/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/inspect_cut/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/relocalize_cut/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/relocalize_cut/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/recover_cut/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/recover_cut/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/escape/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/escape/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/return_to_inspection_home/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/return_to_inspection_home/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/revalidate_workpiece/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/revalidate_workpiece/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/move_action/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/move_action/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/execute_trajectory/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/execute_trajectory/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/trajectory_until_node/execute/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/trajectory_until_node/execute/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/scaled_joint_trajectory_controller/follow_joint_trajectory/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/scaled_joint_trajectory_controller/follow_joint_trajectory/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/joint_trajectory_controller/follow_joint_trajectory/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/joint_trajectory_controller/follow_joint_trajectory/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/passthrough_trajectory_controller/follow_joint_trajectory/_action/status:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: transient_local
+/passthrough_trajectory_controller/follow_joint_trajectory/_action/feedback:
+  history: keep_last
+  depth: 100
+  reliability: best_effort
+  durability: volatile
+/profile_inspection/estimate:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/profile_inspection/selection:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/profile_inspection/fit_surfaces:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/revalidate_workpiece/acquisition_cloud:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/revalidate_workpiece/target_cloud:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/revalidate_workpiece/reference_cloud:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/revalidate_workpiece/aligned_reference_cloud:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local
+/rosout:
+  history: keep_last
+  depth: 200
+  reliability: best_effort
+  durability: volatile
+/parameter_events:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/camera_flap/closed:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/profile_inspection/scene_cloud:
+  history: keep_last
+  depth: 2
+  reliability: best_effort
+  durability: transient_local

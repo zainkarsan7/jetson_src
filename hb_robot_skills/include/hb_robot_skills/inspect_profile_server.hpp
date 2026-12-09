@@ -23,7 +23,9 @@
 #include <moveit/robot_state/robot_state.h>
 #include <moveit/planning_scene/planning_scene.h>
 #include <moveit/planning_scene_monitor/planning_scene_monitor.h>
-#include <moveit/planning_scene_interface/planning_scene_interface.h>
+#include "hb_robot_skills/profile_scene_update.hpp"
+#include "hb_robot_skills/profile_planning_client.hpp"
+#include "hb_robot_skills/profile_approval.hpp"
 
 #include <moveit_msgs/msg/display_trajectory.hpp>
 #include <moveit_msgs/msg/collision_object.hpp>
@@ -33,6 +35,7 @@
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/string.hpp>
 #include "hb_robot_perception/profile_multisection.hpp"
+#include "hb_robot_perception/profile_clustering.hpp"
 
 #include <hb_robot_interfaces/action/inspect_profile.hpp>
 #include <hb_robot_interfaces/srv/approve_motion.hpp>
@@ -130,6 +133,7 @@ private:
     planToState(
         const moveit::core::RobotState& start,
         const moveit::core::RobotState& target,
+        const std::shared_ptr<GoalHandle>& handle,
         const bool return_home = false,
         const motion::ProfileInspectionRequest* view_policy = nullptr
     );
@@ -166,7 +170,8 @@ private:
         std::optional<double> gain = std::nullopt);
 
     bool updateWorkpieceCollision(
-        const hb_perception::WorkpieceModel&);
+        const hb_perception::WorkpieceModel&,
+        const std::function<bool()>& canceled, std::string& error);
 
     std::optional<moveit_msgs::msg::CollisionObject>
     buildCuttingCollision(
@@ -203,8 +208,10 @@ private:
     planning_scene_monitor::PlanningSceneMonitorPtr
         planning_scene_monitor_;
 
-    moveit::planning_interface::PlanningSceneInterface
-        planning_scene_interface_;
+    std::unique_ptr<ProfileSceneUpdate> scene_update_;
+    ProfileSceneUpdate::Policy scene_update_policy_;
+    std::unique_ptr<ProfilePlanningClient> planning_client_;
+    ProfilePlanningClient::Policy planning_reply_policy_;
 
     std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
     std::unique_ptr<tf2_ros::TransformListener>
@@ -247,6 +254,7 @@ private:
 
 
     std::string planning_group_;
+    std::string inspection_home_state_;
     std::string camera_link_;
     std::string rgb_topic_;
     std::string depth_topic_;
@@ -258,6 +266,7 @@ private:
     double stability_timeout_ = 5.0;
     double acquisition_timeout_ = 5.0;
     double commit_timeout_ = 10.0;
+    double workpiece_collision_extension_m_ = 0.02;
     bool get_env_collision_objects_ = false;
     double environment_capture_timeout_ = 120.0;
 
@@ -279,6 +288,9 @@ private:
     rclcpp::Publisher<hb_robot_interfaces::msg::ProfileCandidateEvaluations>::SharedPtr
         candidate_evaluations_pub_;
     hb_perception::MultiSectionConfig fit_config_;
+    hb_perception::ProfileClusteringConfig clustering_config_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr original_cluster_pub_, selected_cluster_pub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cluster_comparison_pub_;
     hb_perception::SceneIntegrationConfig integration_config_;
     bool registration_debug_clouds_=true;
     int registration_debug_max_points_=12000;
@@ -298,8 +310,8 @@ private:
 
     std::mutex approval_mutex_;
     std::condition_variable approval_cv_;
-    bool motion_approved_ = false;
-    bool motion_rejected_ = false;
+    ProfileApproval approval_;
+    std::atomic<bool> motion_active_{false};
 
     std::mutex execution_mutex_;
     std::atomic<bool> busy_{false};

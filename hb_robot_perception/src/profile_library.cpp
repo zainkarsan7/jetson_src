@@ -134,6 +134,7 @@ namespace hb_perception{
             {"IPE_200", 200.0f, 100.0f, 5.6f, 8.5f, 0.0f},
             {"IPE_240", 240.0f, 120.0f, 6.2f, 9.8f, 0.0f},
             {"IPE_300", 300.0f, 150.0f, 7.1f, 10.7f, 0.0f},
+            {"IPE_600", 600.0f, 220.0f, 12.0f, 19.0f, 0.0f},
             {"HEA_120", 114.0f, 120.0f, 5.0f, 8.0f, 0.0f},
             {"HEA_140", 133.0f, 140.0f, 5.5f, 8.5f, 0.0f},
             {"HEA_160", 152.0f, 160.0f, 6.0f, 9.0f, 0.0f},
@@ -148,6 +149,10 @@ namespace hb_perception{
             {"HEB_200", 200.0f, 200.0f, 9.0f, 15.0f, 0.0f},
             {"HEB_240", 240.0f, 240.0f, 10.0f, 17.0f, 0.0f},
             {"HEB_300", 300.0f, 300.0f, 11.0f, 19.0f, 0.0f},
+            // Measured specimen, not a standard designation. Parallel flanges;
+            // web thickness nominally assumed equal to the 15 mm flanges.
+            {"WF_325x300x15", 325.0f, 300.0f, 15.0f, 15.0f, 0.0f},
+            {"WF_405x360x15", 405.0f, 360.0f, 15.0f, 15.0f, 0.0f},
         };
         std::vector<ProfileModel> profiles;
         for (const auto& d : dimensions)
@@ -159,12 +164,12 @@ namespace hb_perception{
     std::vector<ProfileModel> ProfileLibrary::select(
         const std::vector<std::string>& families, const std::vector<std::string>& names,
         const std::string& expected) {
-        const std::set<std::string> supported{"IPN", "IPE", "HEA", "HEB"};
+        const std::set<std::string> supported{"IPN", "IPE", "HEA", "HEB", "WF"};
         const std::set<std::string> allowed(families.begin(), families.end());
         if (allowed.empty()) throw std::invalid_argument("profile_families must not be empty");
         for (const auto& family : allowed)
             if (!supported.count(family))
-                throw std::invalid_argument("Unknown profile family '"+family+"'; supported: IPN, IPE, HEA, HEB");
+                throw std::invalid_argument("Unknown profile family '"+family+"'; supported: IPN, IPE, HEA, HEB, WF");
         auto profiles = flangedProfiles();
         const auto familyOf = [](const std::string& name) { return name.substr(0, name.find('_')); };
         const auto validate = [&](const std::string& name) {

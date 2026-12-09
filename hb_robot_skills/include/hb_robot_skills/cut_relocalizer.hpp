@@ -66,7 +66,7 @@ private:
   void publishStatus(const std::string& text);
   rclcpp::Node::SharedPtr node_;
   Group& group_;
-  std::string group_name_, camera_, frame_, attitude_frame_;
+  std::string group_name_, camera_, frame_, attitude_frame_, inspection_home_state_;
   double velocity_, acceleration_, standoff_, station_radius_, adapt_radius_;
   double max_translation_, max_rotation_, max_rms_, correspondence_, capture_timeout_;
   double transit_budget_s_;

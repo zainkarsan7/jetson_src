@@ -102,6 +102,7 @@ namespace hb_robot_skills{
         std::unique_ptr<motion::ExplorationPlanner> exploration_planner_;
         
         std::string planning_group_;
+        std::string inspection_home_state_;
         std::string camera_link_;
         double planning_time_;
         double stability_timeout_;

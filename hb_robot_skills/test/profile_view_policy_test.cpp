@@ -53,3 +53,41 @@ TEST(ProfileViewPolicy, HomeBoundStopsAccumulatedDriftAndWristWrap) {
     EXPECT_FALSE(withinJointEnvelope(wrapped,home,1.2,3.0));
     EXPECT_FALSE(withinJointEnvelope(home,{},1.2,3.0));
 }
+
+TEST(ProfileViewPolicy, DistantColumnCanSampleAtHomeRadiusAndHeight) {
+    ProfileInspectionRequest r;
+    r.cam_dist=.4;
+    r.max_home_distance_m=.45;
+    r.reference_camera_pose.translation()=Eigen::Vector3d(1.0,0.0,.3);
+    r.current_camera_pose=r.reference_camera_pose;
+    r.visited_camera_poses={r.reference_camera_pose};
+    // The original 400 mm ring is outside the home envelope before IK.
+    EXPECT_TRUE(sampleProfileCameraPoses(r).poses.empty());
+    r.sample_home_distance=true;
+    const auto samples=sampleProfileCameraPoses(r);
+    ASSERT_GE(samples.poses.size(),2u);
+    bool left=false,right=false;
+    for (const auto& p:samples.poses) {
+        EXPECT_TRUE(withinProfileViewEnvelope(r,p));
+        EXPECT_GE(nearestViewSeparation(r,p)+1e-8,r.min_view_separation_rad);
+        EXPECT_NEAR(p.translation().head<2>().norm(),1.0,1e-8);
+        EXPECT_NEAR(p.translation().z(),.3,1e-8);
+        EXPECT_NEAR(p.linear().col(0).dot((r.target_world-p.translation()).normalized()),1.0,1e-8);
+        EXPECT_NEAR(p.linear().determinant(),1.0,1e-8);
+        left|=p.translation().y()>0;right|=p.translation().y()<0;
+    }
+    EXPECT_TRUE(left && right);
+}
+
+TEST(ProfileViewPolicy, HomeRingDoesNotDuplicateRequestedRingOrRecenterOnLatestView) {
+    ProfileInspectionRequest r;
+    r.reference_camera_pose=camera(0);
+    r.current_camera_pose=camera(.4);
+    const auto original=sampleProfileCameraPoses(r);
+    r.sample_home_distance=true;
+    const auto enabled=sampleProfileCameraPoses(r);
+    EXPECT_EQ(original.tested,enabled.tested);
+    ASSERT_EQ(original.poses.size(),enabled.poses.size());
+    for (std::size_t i=0;i<original.poses.size();++i)
+        EXPECT_TRUE(original.poses[i].matrix().isApprox(enabled.poses[i].matrix()));
+}

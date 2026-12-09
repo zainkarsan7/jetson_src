@@ -1,8 +1,44 @@
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <array>
+#include <limits>
 #include <tf2_eigen/tf2_eigen.hpp>
 #include "hb_robot_perception/profile_matcher.hpp"
 #include "hb_robot_perception/profile_library.hpp"
 #include "hb_robot_perception/profile_mesh_builder.hpp"
+
+TEST(ProfilePose, ExtrusionRespectsRequestedAxialLimits)
+{
+    hb_perception::ProfileMeshBuilder builder;
+    // Exercise the cutting profile and the large column, with intervals on
+    // either side of the section origin and with caller-supplied padding.
+    for (const auto* name : {"IPN_160", "IPE_600"}) {
+        const auto profile = hb_perception::ProfileLibrary::find(name);
+        ASSERT_TRUE(profile.has_value());
+        for (const auto limits : {std::array<double, 2>{-0.3, 0.3},
+                                  std::array<double, 2>{0.1, 0.7},
+                                  std::array<double, 2>{-0.8, -0.2},
+                                  std::array<double, 2>{-0.32, 0.32}}) {
+            SCOPED_TRACE(::testing::Message() << name << " [" << limits[0] << ", " << limits[1] << "]");
+            const auto mesh = builder.extrude(*profile, limits[0], limits[1]);
+            ASSERT_TRUE(mesh.has_value());
+            ASSERT_FALSE(mesh->vertices.empty());
+            ASSERT_FALSE(mesh->triangles.empty());
+            double low = std::numeric_limits<double>::infinity();
+            double high = -low;
+            for (const auto& vertex : mesh->vertices) {
+                low = std::min(low, vertex.z);
+                high = std::max(high, vertex.z);
+                EXPECT_GE(vertex.z, limits[0] - 1e-9);
+                EXPECT_LE(vertex.z, limits[1] + 1e-9);
+            }
+            EXPECT_NEAR(low, limits[0], 1e-9);
+            EXPECT_NEAR(high, limits[1], 1e-9);
+            EXPECT_NEAR(high - low, limits[1] - limits[0], 1e-9);
+            EXPECT_NEAR((high + low) / 2, (limits[1] + limits[0]) / 2, 1e-9);
+        }
+    }
+}
 
 // Compare the actual marker path with the serialized collision-mesh path.
 // Include reflections: tiny changes in observations can change the winning

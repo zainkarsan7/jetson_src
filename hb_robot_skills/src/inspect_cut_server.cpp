@@ -1,3 +1,4 @@
+#include "hb_robot_skills/inspection_home.hpp"
 #include "hb_robot_skills/kerf_depth_profile.hpp"
 #include "hb_robot_skills/kerf_diagnostics.hpp"
 #include "hb_robot_skills/local_cut_scene.hpp"
@@ -80,6 +81,7 @@ class InspectCutServer : public rclcpp::Node {
 public:
   InspectCutServer() : Node("inspect_cut_server") {
     group_ = declare_parameter<std::string>("planning_group", "manipulator");
+    inspection_home_state_ = inspectionHomeParameter(*this);
     // IK link in the robot model. The calibrated optical frame comes from RGB-D.
     camera_ = declare_parameter<std::string>("camera_link", "camera_visor");
     frame_ = declare_parameter<std::string>("scene_base_frame", "world");
@@ -197,6 +199,7 @@ public:
   }
   void initialize() {
     move_ = std::make_unique<MoveGroup>(shared_from_this(), group_);
+    validateInspectionHome(move_->getRobotModel(), group_, inspection_home_state_);
     move_->setPlanningTime(planning_time_);
     move_->setPoseReferenceFrame(frame_);
     move_->setMaxVelocityScalingFactor(transit_options_.velocity_scaling);
@@ -235,8 +238,8 @@ public:
         rgbd_topic_);
     RCLCPP_INFO(get_logger(),
                 "[KERF RGBD] persistent receiver topic=%s; embedded CameraInfo; "
-                "roll_reference=inspection_home_optical",
-                rgbd_topic_.c_str());
+                "roll_reference=%s optical",
+                rgbd_topic_.c_str(), inspection_home_state_.c_str());
     supervision_receiver_ = std::make_unique<IsolatedCallbackNode>(*this, "_supervision");
     auto& supervision_node = supervision_receiver_->node();
     supervision_callbacks_ = supervision_node.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -1162,12 +1165,12 @@ private:
       if (!jmg)
         throw std::runtime_error("Inspection joint group is absent");
       const auto &home_names = jmg->getDefaultStateNames();
-      if (std::find(home_names.begin(), home_names.end(), "inspection_home") == home_names.end()) {
-        finish(Action::Result::PLANNING_FAILED, "SRDF inspection_home is missing");
+      if (std::find(home_names.begin(), home_names.end(), inspection_home_state_) == home_names.end()) {
+        finish(Action::Result::PLANNING_FAILED, "SRDF home state is missing: " + inspection_home_state_);
         return;
       }
       auto home = std::make_shared<moveit::core::RobotState>(*start);
-      home->setToDefaultValues(jmg, "inspection_home");
+      home->setToDefaultValues(jmg, inspection_home_state_);
       home->update();
       // Use a deterministic calibrated optical roll reference from inspection_home.
       const Eigen::Isometry3d reference_optical =
@@ -1197,9 +1200,9 @@ private:
       publishCameraPoses(poses, link_from_optical);
       const Eigen::Quaterniond reference_rotation(reference_optical.linear());
       RCLCPP_INFO(get_logger(),
-                  "[KERF STATIONS] count=%zu reference=inspection_home_optical frame=%s q_xyzw=[%.6f %.6f "
+                  "[KERF STATIONS] count=%zu reference=%s optical frame=%s q_xyzw=[%.6f %.6f "
                   "%.6f %.6f] preview=%d",
-                  stations.size(), optical_frame.c_str(), reference_rotation.x(),
+                  stations.size(), inspection_home_state_.c_str(), optical_frame.c_str(), reference_rotation.x(),
                   reference_rotation.y(), reference_rotation.z(), reference_rotation.w(),
                   int(preview_));
       if (stations.empty()) {
@@ -1543,7 +1546,7 @@ private:
               states[edge.from]->copyJointGroupPositions(jmg,point.positions);
               hold.trajectory_.joint_trajectory.points.push_back(point);plan=hold;
               RCLCPP_INFO(get_logger(),"[KERF ROUTE REUSE] already_at_target=1 target=%s; no transit planning or motion",
-                  edge.to==home_id?"inspection_home":"inspection_station");
+                  edge.to==home_id?inspection_home_state_.c_str():"inspection_station");
             } else if(reuse_station && edge.from==root && start->distance(*home,jmg)<0.005) {
               // RecoverCut returned home. The checked station->home route also
               // provides a home->station route; do not rediscover its IK branch.
@@ -2136,7 +2139,7 @@ private:
       }
       auto final_state = move_->getCurrentState(2.0);
       if (!final_state || final_state->distance(*final_endpoint, jmg) > 0.05) {
-        finish(Action::Result::MOTION_FAILED, held_for_recut?"Saved inspection station not confirmed":"Return to inspection_home not confirmed");
+        finish(Action::Result::MOTION_FAILED, held_for_recut?"Saved inspection station not confirmed":"Return to home state not confirmed: " + inspection_home_state_);
         return;
       }
       if (result->viewpoints_captured != result->viewpoints_requested) {
@@ -2205,7 +2208,7 @@ private:
   rclcpp::Service<hb_robot_interfaces::srv::GetCutDefinition>::SharedPtr definition_service_;
   rclcpp::Service<hb_robot_interfaces::srv::ReplayKerf>::SharedPtr replay_service_;
   rclcpp::TimerBase::SharedPtr platform_timer_;
-  std::string group_, camera_, frame_, rgbd_topic_;
+  std::string group_, camera_, frame_, rgbd_topic_, inspection_home_state_;
   double spacing_, standoff_, band_, margin_, range_, timeout_, stability_timeout_,
       planning_timeout_;
   std::size_t max_view_solutions_;

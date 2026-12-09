@@ -1,6 +1,8 @@
 <?xml version = "1.0"?>
 <launch>
-    <arg name="relocalize_cut" default="false"/>
+    <arg name="bt_log_path" default="$(eval &quot;'/ssd/data/cut_control_events/bt_' + str(__import__('time').time_ns()) + '.fbl'&quot;)"
+         description="BehaviorTree transition log; unique per launch. Parent directory must exist."/>
+    <arg name="relocalize_cut" default="true"/>
     <arg name="task_state_timeout_ms" default="1500"/>
     <arg name="goal_admission_wait_s" default="5.0"/>
     <arg name="inspect_profile_max_views" default="3"/>
@@ -13,6 +15,7 @@
     output="screen">
     <!-- <param name="color_format" value="jpeg"/> -->
     <param name="tree_file" value="$(find-pkg-share hb_robot_task_planner)/behavior_trees/independent_recovery.xml"/>
+    <param name="bt_log_path" value="$(var bt_log_path)" type="str"/>
     <param name="standoff" value = "0.01"/>
     <param name="ang_tol" value = "0.5"/>
     <param name="relocalize_cut" value="$(var relocalize_cut)" type="bool"/>

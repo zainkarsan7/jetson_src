@@ -418,3 +418,29 @@ TEST_F(CutGraphPlannerTest, TiltedAxisKeepsSurfaceLineWithoutRelaxingPositionTol
     EXPECT_EQ(planner.plan(cuts,{{c}},a,"tilted","test").has_value(),variant==1);
   }
 }
+
+TEST_F(CutGraphPlannerTest, MeasuredStartIsDistinctFromConfiguredHome) {
+    CutGraphPlanner::Options options;
+    options.return_home_between_cuts = true;
+    options.return_home_after_last_cut = true;
+    CutGraphPlanner planner(model, "arm",
+        [&](const auto& from, const auto& to) -> std::optional<CutGraphPlanner::Plan> {
+            return trajectory({from.getVariablePosition("joint"), to.getVariablePosition("joint")});
+        },
+        [&](const CutSegment&, const ProcessCandidate& c) -> std::optional<SegmentMotionPlan> {
+            const double q = c.entry->getVariablePosition("joint");
+            auto p = trajectory({q,q}); return SegmentMotionPlan{p,p,p};
+        }, options);
+    CutPlan cuts; cuts.segments.resize(2);
+    const auto actual = state(-0.5), home = state(0.25);
+    const auto result = planner.plan(cuts, {{candidate(1,0)}, {candidate(2,0)}},
+                                     home, "plan", "estimate", &actual);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->cuts.size(), 2u);
+    const auto& first = result->cuts[0]; const auto& second = result->cuts[1];
+    EXPECT_DOUBLE_EQ(first.transit_in.trajectory_.joint_trajectory.points.front().positions[0], -0.5);
+    ASSERT_TRUE(first.transit_out); ASSERT_TRUE(second.transit_out);
+    EXPECT_DOUBLE_EQ(first.transit_out->trajectory_.joint_trajectory.points.back().positions[0], 0.25);
+    EXPECT_DOUBLE_EQ(second.transit_in.trajectory_.joint_trajectory.points.front().positions[0], 0.25);
+    EXPECT_DOUBLE_EQ(second.transit_out->trajectory_.joint_trajectory.points.back().positions[0], 0.25);
+}

@@ -251,6 +251,7 @@ bool latchObservedMotionStop(const char* reason);
         ~CutProfileServer() override;
         private:
         std::string planning_group_;
+        std::string inspection_home_state_;
         std::string plasma_link_;
         double planning_time_;
         std::shared_ptr<moveit::planning_interface::MoveGroupInterface> move_group_;

@@ -31,6 +31,16 @@
         <joint name="ur10e_wrist_3_joint" value="-0.383"/>
     </group_state>
 
+    <!-- Haulotte inspection pose; pendant angles converted from degrees to radians. -->
+    <group_state name="inspection_haulotte" group="manipulator">
+        <joint name="ur10e_shoulder_pan_joint" value="-2.488839513344"/>
+        <joint name="ur10e_shoulder_lift_joint" value="-3.000570050029"/>
+        <joint name="ur10e_elbow_joint" value="2.119527843622"/>
+        <joint name="ur10e_wrist_1_joint" value="0.145909525467"/>
+        <joint name="ur10e_wrist_2_joint" value="1.880068670248"/>
+        <joint name="ur10e_wrist_3_joint" value="-0.700226095900"/>
+    </group_state>
+
     <group_state name="cut_forward_tilt" group="manipulator">
         <joint name="ur10e_elbow_joint" value="1.8"/>
         <joint name="ur10e_shoulder_lift_joint" value="-3"/>

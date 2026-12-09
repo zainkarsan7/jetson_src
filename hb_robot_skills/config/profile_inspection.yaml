@@ -4,6 +4,9 @@ inspect_profile_server:
     # there is no accepted workpiece to exclude at this stage.
     get_env_collision_objects: false
     environment_capture_timeout_s: 120.0
+    # Collision-only extension beyond EACH observed beam end along member Z.
+    # Does not extend measured cloud, fitted profile, or cut endpoints.
+    workpiece_collision_extension_m: 0.5
     # Leave empty for identification. Set IPN_160 only when the stock size is known.
     expected_profile: "IPN_160"
     # Early-stop targets only; the last usable fit is returned at the view limit.

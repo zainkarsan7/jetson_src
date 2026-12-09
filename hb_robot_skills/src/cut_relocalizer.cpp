@@ -1,3 +1,4 @@
+#include "hb_robot_skills/inspection_home.hpp"
 #include "hb_robot_skills/cut_relocalizer.hpp"
 #include "hb_robot_skills/local_cut_registration.hpp"
 #include "hb_robot_skills/local_model_registration.hpp"
@@ -52,6 +53,8 @@ CutRelocalizer::Plan joinStationPlans(const CutRelocalizer::Plan& a,const CutRel
 CutRelocalizer::CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group,
     double velocity, double acceleration):node_(node),group_(group),group_name_(group.getName()),
     velocity_(velocity),acceleration_(acceleration) {
+  inspection_home_state_ = inspectionHomeParameter(*node_);
+  validateInspectionHome(group_.getRobotModel(), group_name_, inspection_home_state_);
   const auto positive=[&](const char* name,double value) {
     const double result=parameter<double>(node_,std::string("relocalization.")+name,value);
     if (!std::isfinite(result) || result<=0) throw std::invalid_argument(name);
@@ -283,7 +286,7 @@ CutRelocalizer::Plan CutRelocalizer::transit(const State& a,const State& b,
   options.guide_link=group_.getEndEffectorLink();options.scene=scene;
   options.guided_check_step_rad=0.01; // Same collision resolution as recovery admission.
   const auto* jmg=a.getJointModelGroup(group_name_);
-  auto home=a;home.setToDefaultValues(jmg,"inspection_home");
+  auto home=a;home.setToDefaultValues(jmg,inspection_home_state_);
   home.copyJointGroupPositions(jmg,options.home_joints);
   options.guided_joint_limits_rad.assign(jmg->getVariableCount(),1.25);
   options.request_plan=[&](auto& group,auto& output) {
@@ -339,11 +342,11 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
   std::vector<double> entry_q,exit_q;
   entry.copyJointGroupPositions(jmg,entry_q);exit.copyJointGroupPositions(jmg,exit_q);
   const auto& names=jmg->getDefaultStateNames();
-  if(std::find(names.begin(),names.end(),"inspection_home")==names.end())
-    throw std::runtime_error("inspection_home is missing from the SRDF");
-  auto expected_home=home;expected_home.setToDefaultValues(jmg,"inspection_home");expected_home.update();
+  if(std::find(names.begin(),names.end(),inspection_home_state_)==names.end())
+    throw std::runtime_error("Home state missing from the SRDF: " + inspection_home_state_);
+  auto expected_home=home;expected_home.setToDefaultValues(jmg,inspection_home_state_);expected_home.update();
   if(jointMax(home,expected_home,jmg)>1e-5)
-    throw std::runtime_error("Shared station planning requires the independent inspection_home baseline");
+    throw std::runtime_error("Shared station planning requires the independent home baseline: " + inspection_home_state_);
   auto feature=geometry;
   feature.cut_features.erase(std::remove_if(feature.cut_features.begin(),feature.cut_features.end(),
       [&](const auto& f){return f.name!=cut.name;}),feature.cut_features.end());

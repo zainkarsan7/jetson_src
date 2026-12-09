@@ -118,7 +118,8 @@ class CutGraphPlanner{
             const std::vector<std::vector<ProcessCandidate>>& candidates_by_segment,
             const moveit::core::RobotState& home_state,
             const std::string& plan_id,
-            const std::string& estimate_id
+            const std::string& estimate_id,
+            const moveit::core::RobotState* initial_state = nullptr
         );
 
         const Statistics& statistics()const noexcept{

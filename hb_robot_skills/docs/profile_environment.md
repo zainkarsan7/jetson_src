@@ -3,8 +3,9 @@
 ## Minimal profile experiment
 
 `hb_robot_bringup/launch/inspect_profile.launch.py` starts only
-`inspect_profile_server`, `task_state_server` and `capture_cut_environment_node`.
-It starts no BT, cutting/kerf/recovery servers, sensors, MoveGroup or recording.
+`inspect_profile_server`, `task_state_server`, `capture_cut_environment_node`
+and `return_to_inspection_home_server`.
+It starts no BT, cutting/kerf/cut-recovery servers, sensors, MoveGroup or recording.
 It waits for an explicit `/inspect_profile` goal; launching it alone does not
 capture or move the robot.
 
@@ -40,12 +41,25 @@ Review each planned motion and approve it through the existing RViz panel or:
 ros2 service call /approve_profile_motion hb_robot_interfaces/srv/ApproveMotion '{approve: true}'
 ```
 
+When InspectProfile is idle, request a standalone return using the existing
+action server:
+
+```bash
+ros2 action send_goal /return_to_inspection_home \
+  hb_robot_interfaces/action/ReturnToInspectionHome '{}' --feedback
+```
+
+This action plans, checks and executes a path to the SRDF `inspection_home`
+state. It uses the same MoveIt configuration and experiment clock; launching
+the server does not issue a return goal. The standalone action executes its
+validated plan directly, without the profile inspection approval service.
+
 InspectProfile performs the stationary environment capture itself before RGB-D
 acquisition, runs its usual bounded NBV routine, returns to `inspection_home`,
 and commits the best usable profile through TaskState. The robot and camera
 masks remain enabled; the pre-profile capture does not exclude the workpiece.
 
-The experiment reads all three nodes' parameters from
+The experiment reads the profile, TaskState and capture parameters from
 `hb_robot_bringup/config/experiment.yaml`. Edit the **source** file and rebuild
 `hb_robot_bringup` (or pass its absolute path with `experiment_config:=...`).
 No separate `profile_experiment.yaml` or hidden profile YAML overrides are used.
@@ -72,8 +86,13 @@ pass those allowlists. Invalid names, unknown families and an empty family list
 fail explicitly. Parameters are read at startup: restart the experiment after
 changing them. `[PROFILE LIBRARY]` logs the exact active candidates once.
 
-The catalog contains 28 examples: IPN, IPE, HEA and HEB at nominal sizes 120,
-140, 160, 180, 200, 240 and 300. HEA/HEB are the H-section families; HEA's actual
+The catalog contains 29 examples: IPN, IPE, HEA and HEB at nominal sizes 120,
+140, 160, 180, 200, 240 and 300, plus IPE_600 (600 mm depth, 220 mm flange width,
+12 mm web and 19 mm parallel flanges). IPE_600 uses the same line-only geometry
+and is included when IPE is enabled and `profile_names` is empty. A measured
+210 mm width is not an exact match to this nominal 220 mm section; confirm the
+dimensions before treating the profile identity as known.
+HEA/HEB are the H-section families; HEA's actual
 height differs from its nominal name (HEA_200 is 190 mm high). Dimensions are from
 [ArcelorMittal's section tables](https://sections.arcelormittal.com/repository2/Sections/Sections_MB_ArcelorMittal_FR_EN_DE_V2026-1.pdf).
 The existing 12-line 2D primitive representation is reused, including the legacy
@@ -88,6 +107,34 @@ Acquisition budgets (`max_views`, `samples_per_view`, `depth_range`,
 `camera_standoff`) remain action-goal fields as shown above; this launch does not
 send an action automatically. Larger columns may require a different standoff or
 view budget; the existing home and joint travel bounds still apply.
+
+For a column viewed from about one metre, use a corresponding goal rather than
+the small-beam 0.4 m standoff / 0.75 m depth range, for example:
+
+```bash
+ros2 action send_goal /inspect_profile hb_robot_interfaces/action/InspectProfile \
+  '{max_views: 3, samples_per_view: 3, depth_range: 1.5, camera_standoff: 1.0}' --feedback
+```
+
+The experiment enables `nbv.sample_home_distance`: in addition to the requested
+standoff ring, candidates orbit at the inspection-home camera's measured radius
+and axial height. This avoids forcing a distant column view onto a close ring or
+changing its height before IK. The experiment camera bound is 0.45 m from home
+and position tolerance is 0.05 m; orbit, minimum view separation, joint travel,
+collision checks and motion approval are retained. The normal skills default
+for the additional ring is false. `[NBV SAMPLING]`, `[NBV IK]` and `[NBV SEARCH]`
+separate envelope/diversity, pose sampling, IK, collision, joint bounds and gain
+rejections. A failed IK search is not proof that the view is unreachable.
+
+Experiment LiDAR capture retains its four-second window, three-metre range and
+20 mm collision cubes, but requires eight scans spanning at least 1.5 seconds
+and two independent scan votes per voxel. `estimated_hz: 11.0` and
+`scan_lenience: 36` set the count requirement (`max(5, min_voxel_scans,
+floor(duration*estimated_hz)-scan_lenience)`). `scan_span_lenience_s: 2.5` sets
+the independent span requirement (`max(0.33, duration-scan_span_lenience_s)`).
+Its normal default remains 0.20 seconds. `[ENV COVERAGE]` reports both actual
+and required values. These allowances do not change state/TF freshness or
+platform stability checks; fewer votes can miss intermittently observed objects.
 
 ## Profile fitting cost and candidate history
 
@@ -135,7 +182,75 @@ visibility terms. Eliminated candidates have `evaluated=false`, NaN current
 scores and `last_evaluated_view`; old scores are never presented as new evidence.
 The topic is best-effort/transient-local with ten samples of history.
 
+## Profile-aware clustering
+
+The isolated experiment exposes:
+
+```yaml
+profile_clustering:
+  enabled: true
+  connection_scale: 0.5
+```
+
+The original 40 mm connected components and nearest-component ranking are
+retained. Each active profile proposes a connection radius of
+`max(0.04, connection_scale * hypot(height, width))` metres: approximately
+88 mm for IPN_160 and 320 mm for IPE_600 at the default scale. Setting
+`enabled: false` restores the original selection. This is a gap threshold,
+not an extension of the fitted extrusion or a change to profile dimensions.
+
+Nearby component pairs and unions are anchored to the original component;
+connections cannot chain indefinitely through fixtures. Duplicate unions are
+tested once. Coarse fitting uses profiles whose radius can span the proposed
+gap. Promising unions receive the existing full-section candidate search.
+The first full-valid finalist in coarse-score order wins; this is a selection
+heuristic, not a guarantee of globally optimal segmentation.
+
+The original and proposed fits are scored against the same bounded sample of
+the candidate 3D clouds, with point-count weights, profile visibility, surface
+normals and an axial-normal penalty for end faces. A union must improve this
+common-data cost, either explain each added component at the existing
+`inlier_fraction_target` or improve both its inlier support and fitting cost
+over the original, and keep the original component's RMS within the
+larger of its baseline RMS and `rms_target`. These decide cluster selection;
+failure retains the original best-available result and does not fail acquisition.
+An incomplete but improved added surface is not rejected merely for falling
+short of the final inspection target. The usual final fit targets still apply.
+Clouds remain measured points: no synthetic bridge points are inserted.
+
+`[PROFILE CLUSTER]` reports each proposal, connecting gap, candidate profile,
+original/proposed cost, per-component support and the exact selection reason.
+`/profile_inspection/clustering/comparison` retains that report with view and
+timestamp. `/profile_inspection/clustering/original` and
+`/profile_inspection/clustering/selected` show bounded diagnostic clouds in the
+scene frame when `registration.publish_debug_clouds` is enabled. All three use
+best-effort/transient-local QoS. Candidate scores and poses continue to describe
+the selected cloud; the full active library participates in its final search.
+
 ## Full skills workflow
+
+### Scene-update retries during inspection
+
+InspectProfile sends its temporary `inspection_workpiece` object through a
+dedicated ROS context/executor, separate from its diagnostic cloud publishers.
+`scene_update_attempts` defaults to **3** and `scene_update_reply_timeout_s` to
+**3.0**. These are stationary RPC budgets, not motion-watchdog settings.
+After a missing or rejected ApplyPlanningScene reply, it reads MoveIt's scene
+within the same per-RPC budget and compares the complete sphere geometry and
+positions. A matching object confirms the update even if its original reply
+was lost. Otherwise the exact same ADD replacement is retried; no observation
+is reacquired or refitted. Three attempts allow at most six RPC waits.
+Successful confirmation is copied into the local planning scene before NBV.
+
+Fit metrics and diagnostic poses are published before this transaction.
+`[PROFILE POSTFIT]` brackets diagnostic publication; `[PROFILE SCENE]` and
+`[PROFILE SCENE RPC]` identify dispatch, reply, verification, retry and local
+synchronization. QoS, collision geometry, fit targets and motion watchdogs
+are unchanged. If every attempt fails, the action returns the best available
+pose and fit metrics with `success=false`, `PLANNING_FAILED`, and an explicit
+`best_available_uncommitted` selection report. It remains stationary and does
+not claim a committed workpiece. This preserves experimental measurements
+without allowing downstream motion against an unconfirmed scene.
 
 Enable on the skills launch (no BT change is needed):
 

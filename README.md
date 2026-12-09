@@ -370,3 +370,30 @@ ros2 action send_goal \
   dummy commit -- changing architecture to cut per feature 
 
   ros2 launch hb_robot_bringup hb_robot_bt.launch.xml   relocalize_cut:=true   inspect_profile_max_views:=3   inspect_profile_samples_per_view:=3   inspect_profile_depth_range:=0.75   inspect_profile_camera_standoff:=0.4
+
+
+
+  #### Inspect Profile NBV Experiments 
+
+
+  ros2 action send_goal /inspect_profile hb_robot_interfaces/action/InspectProfile "{max_views: 8, samples_per_view: 3, depth_range: 1.75, camera_standoff: 0.8}" --feedback
+
+  #### bag:
+  
+
+  ros2 bag record -s mcap --include-hidden-topics \
+  -o "/ssd/data/profile_experiment_$(date +%Y%m%d_%H%M%S)" \
+  /profile_inspection/candidate_evaluations \
+  /profile_inspection/estimate /profile_inspection/accepted_estimate \
+  /profile_inspection/selection /profile_inspection/scene_cloud \
+  /profile_inspection/matches /profile_inspection/coverage \
+  /profile_inspection/camera_poses /profile_inspection/fit_surfaces \
+  /profile_inspection/metrics/rms_mm \
+  /profile_inspection/metrics/inlier_fraction \
+  /profile_inspection/metrics/coverage \
+  /inspect_profile/_action/feedback /inspect_profile/_action/status \
+  /task_state /platform_supervision /joint_states /tf /tf_static /rosout
+
+  ### Kerf Recut Experiments 
+
+  bash /ssd/data/cut_control_events/record_cut_control.sh weld_recut

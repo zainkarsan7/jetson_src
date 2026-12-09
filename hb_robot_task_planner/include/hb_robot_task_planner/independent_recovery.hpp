@@ -276,6 +276,20 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
   condition("FeatureReadyForInspection",[=] {return featureReadyForInspection(context);});
   // Compatibility with older installed trees; use the same stricter semantics.
   condition("FeatureAlreadyExecuted",[=] {return featureReadyForInspection(context);});
+  // Reinspect after every successful recut before choosing another interval.
+  // This control repeats SUCCESS only; action failures retain their checkpoint
+  // for the existing containment/recovery path. No approval is carried forward.
+  factory.registerBuilder<hb_robot_task_planner::ForEachPending>("ForEachResidual",
+    [=](const auto& name,const auto& config) {
+      return std::make_unique<hb_robot_task_planner::ForEachPending>(name,config,[=] {
+        if(!recovery::accepted(verdict().status)) return true;
+        const auto* f=active();
+        RCLCPP_INFO(node->get_logger(),
+            "[RECUT LOOP] feature=%s complete=1 recut_attempts=%u remaining={none}",
+            context->recovery_feature.c_str(),f?f->recut_attempts:0u);
+        return false;
+      });
+  });
   factory.registerBuilder<hb_robot_task_planner::ForEachPending>("ForEachRecoveryFeature",
     [=](const auto& name,const auto& config) {
       return std::make_unique<hb_robot_task_planner::ForEachPending>(name,config,[=] {
@@ -363,6 +377,10 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     if(!it) {context->last_error="No residual interval in current evidence";return false;}
     const auto previous=std::count_if(f->attempted.begin(),f->attempted.end(),
         [&](const auto& used){return recovery::overlaps(*it,used);});
+    RCLCPP_INFO(node->get_logger(),
+        "[RECUT LOOP] feature=%s next_attempt=%u remaining={%s} selected=[%.6f,%.6f] approval=required_after_planning",
+        context->recovery_feature.c_str(),f->recut_attempts+1,
+        recoveryIntervalSummary(recovery::repairIntervals(v.residuals)).c_str(),it->s0,it->s1);
     RCLCPP_INFO(node->get_logger(),
         "[RECUT PERMISSION] feature=%s s0=%.6f s1=%.6f overlapping_attempts=%zu allowed=1 policy=fresh_plan_and_approval history={%s}",
         it->segment_id.c_str(),it->s0,it->s1,static_cast<std::size_t>(previous),

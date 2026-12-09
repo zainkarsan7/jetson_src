@@ -92,10 +92,16 @@ class ProfileEnvironmentTest(unittest.TestCase):
         # Robot, camera, future workpiece, distant obstacle. Only the latter two
         # survive the robot-only capture; accepted-cut mode removes the workpiece.
         points = [(.505, .005, .005), (-.8, .01, .01), (.81, .03, .03), (1.51, .03, .03)]
+        cloud_until, cloud_period, last_cloud = float('inf'), 0., 0.
 
         def publish():
+            nonlocal last_cloud
             state.header.stamp = peer.get_clock().now().to_msg()
             state_pub.publish(state)
+            steady = time.monotonic()
+            if steady > cloud_until or steady-last_cloud < cloud_period:
+                return
+            last_cloud = steady
             msg = PointCloud2(height=1, width=len(points), point_step=12, row_step=12*len(points))
             msg.header.frame_id, msg.header.stamp = 'lidar', state.header.stamp
             msg.fields = [PointField(name=n, offset=i*4, datatype=PointField.FLOAT32, count=1)
@@ -184,6 +190,29 @@ class ProfileEnvironmentTest(unittest.TestCase):
             cleared = call(clear_client, Trigger.Request())
             self.assertTrue(cleared.success, cleared.message)
             self.assertEqual(set(objects), {'wk_workpiece_collision'})
+
+            # Bursty LiDAR while supervision remains fresh: the same useful
+            # 1.2 s burst must fail the normal 1.8 s span and pass an explicitly
+            # relaxed 0.8 s span. Count, robot filtering and scene checks stay on.
+            state.imu_stable = True
+            cloud_period = .09
+            for allowance, expected in ((.2, False), (1.2, True)):
+                process.terminate(); process.wait(timeout=8)
+                time.sleep(.5)
+                cloud_until = float('inf')
+                process = subprocess.Popen([sys.argv[1], '--ros-args',
+                    '-p', 'capture_duration_s:=2.0', '-p', 'estimated_hz:=10.0',
+                    '-p', 'scan_lenience:=12', '-p', f'scan_span_lenience_s:={allowance}',
+                    '-p', 'min_voxel_scans:=2'], stdout=log, stderr=log)
+                self.assertTrue(profile_client.wait_for_service(timeout_sec=10))
+                time.sleep(.8)
+                cloud_until = time.monotonic()+1.4
+                burst = call(profile_client)
+                self.assertEqual(burst.success, expected, burst.message)
+                if expected:
+                    self.assertEqual(burst.occupied_voxels, 2)
+                else:
+                    self.assertIn('failed=scan_span', burst.message)
         finally:
             process.terminate()
             process.wait(timeout=8)

@@ -1,3 +1,4 @@
+#include "hb_robot_skills/inspection_home.hpp"
 #include "hb_robot_skills/inspect_scene_server.hpp"
 #include <chrono>
 #include <thread>
@@ -13,6 +14,7 @@ InspectSceneServer::InspectSceneServer(const rclcpp::NodeOptions & options):Node
 {
     // pass stuff to the private variables using some parameters
     planning_group_ = declare_parameter<std::string>("planning_group", "manipulator");
+    inspection_home_state_ = inspectionHomeParameter(*this);
     camera_link_ = declare_parameter<std::string>("camera_link","camera_visor");
     planning_time_ = declare_parameter<double>("planning_time",5.0);
     stability_timeout_ = declare_parameter<double>("stability_timeout",5.0);
@@ -28,6 +30,7 @@ InspectSceneServer::InspectSceneServer(const rclcpp::NodeOptions & options):Node
 void InspectSceneServer::initialize(){
     
     move_group_ = std::make_unique<moveit::planning_interface::MoveGroupInterface>(shared_from_this(),planning_group_);
+    validateInspectionHome(move_group_->getRobotModel(), planning_group_, inspection_home_state_);
     move_group_->setPlanningTime(planning_time_);
 
     RCLCPP_INFO(
@@ -185,7 +188,7 @@ motion::ExplorationRequest InspectSceneServer::makeExplorationRequest(
 //         return false;
 //     }
 //     move_group_->setStartState(*current_state);
-//     if(!move_group_->setNamedTarget("inspection_home")){
+//     if(!move_group_->setNamedTarget(inspection_home_state_)){
 //         RCLCPP_ERROR(get_logger(), "target home not defined");
 //     }
 //     moveit::planning_interface::MoveGroupInterface::Plan home_plan;
@@ -268,7 +271,7 @@ void InspectSceneServer::execute(const std::shared_ptr<GoalHandleInspectScene> g
     // ADD RETURN HOME ROUTINE
     moveit::core::RobotState home_state(move_group_->getRobotModel());
     home_state = planning_state;
-    if(!home_state.setToDefaultValues(planning_group_,"inspection_home")){
+    if(!home_state.setToDefaultValues(planning_group_,inspection_home_state_)){
         RCLCPP_ERROR(get_logger(),"couldnt find inspection home");
         
 

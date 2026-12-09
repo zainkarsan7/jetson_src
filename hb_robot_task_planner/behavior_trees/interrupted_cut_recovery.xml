@@ -26,8 +26,8 @@
           <FeatureReadyForInspection/>
           <InspectKerf/>
           <ValidateKerf/>
-          <Fallback>
-            <KerfAccepted/>
+          <!-- The same residual loop is used after physical recovery. -->
+          <ForEachResidual>
             <SequenceStar>
               <ResidualDetected/>
               <PlanRecut/>
@@ -36,9 +36,8 @@
               <ExecuteRecut/>
               <InspectKerf/>
               <ValidateKerf/>
-              <KerfAccepted/>
             </SequenceStar>
-          </Fallback>
+          </ForEachResidual>
         </SequenceStar>
       </ForEachRecoveryFeature>
       <AllActiveFeaturesAccepted/>

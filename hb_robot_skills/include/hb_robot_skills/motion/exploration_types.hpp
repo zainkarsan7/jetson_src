@@ -59,6 +59,7 @@ namespace hb_robot_skills::motion{
         double novelty_angle_rad = 0.5235987756;
         double roll_tol = 0.35;
         double cam_dist = 0.5;
+        bool sample_home_distance = false; // Also orbit at the home radius/axial height.
         
 
         double min_information_gain = 0.01;

@@ -520,62 +520,13 @@ NBVPlanner::debugCandidates(
     )const{
 
         std::vector<ProfileViewCandidate> result;
-        const Eigen::Vector3d camera_axis = request.reference_camera_pose.linear().col(2).normalized();
-        const Eigen::Vector3d member_axis = request.world_from_member.linear().col(2).normalized();
-
-        const Eigen::Vector3d x = request.world_from_member.linear().col(0).normalized();
-        const Eigen::Vector3d y = request.world_from_member.linear().col(1).normalized();
-
-        /// based on camera position
-
-        Eigen::Vector3d radial = request.reference_camera_pose.translation()-request.target_world ;
-        radial -= radial.dot(member_axis) * member_axis;
-
-        if (radial.norm()<1e-6){
-            return {};
-        }
-        radial.normalize();
-
-        const Eigen::Vector3d tangent = member_axis.cross(radial).normalized();
-
-        const std::array<double,9> angles{
-            0.0, -request.max_orbit_rad, request.max_orbit_rad,
-            -request.max_orbit_rad*.75, request.max_orbit_rad*.75,
-            -request.max_orbit_rad*.5, request.max_orbit_rad*.5,
-            -request.max_orbit_rad*.25, request.max_orbit_rad*.25
-        };
-
-        for (double theta: angles){
-            const Eigen::Vector3d direction = std::cos(theta)*radial + std::sin(theta)*tangent;
-            const Eigen::Vector3d camera_position = request.target_world + request.cam_dist*direction;
-            //x axis here
-            const Eigen::Vector3d forward = (request.target_world - camera_position).normalized();
-            Eigen::Vector3d desired_up = camera_axis - camera_axis.dot(forward)*forward;
-            if(desired_up.norm()<1e-6) continue;
-            desired_up.normalize();
-            Eigen::Vector3d left = desired_up.cross(forward);
-            // Eigen::Vector3d right = axis.cross(forward);
-            if(left.norm() < 1e-6){
-                continue;
-            }
-            left.normalize();
-            const Eigen::Vector3d up = forward.cross(left).normalized();
-            Eigen::Matrix3d R;
-            R.col(0) = forward;
-            R.col(1) = left;
-            R.col(2) = up;
-
+        for (const auto& pose:sampleProfileCameraPoses(request).poses) {
             ProfileViewCandidate candidate;
-            candidate.nominal_cam_pose.linear() = R;
-            candidate.nominal_cam_pose.translation() = camera_position;
-            if (!withinProfileViewEnvelope(request,candidate.nominal_cam_pose) ||
-                nearestViewSeparation(request,candidate.nominal_cam_pose)<request.min_view_separation_rad)
-                continue;
-            candidate.view_constraints = makePoseConstraints(request,candidate);
+            candidate.nominal_cam_pose=pose;
+            candidate.view_constraints=makePoseConstraints(request,candidate);
             result.push_back(candidate);
-            if(static_cast<std::size_t>(result.size())>= request.num_candidates) break;
-
-        }   
+            if (result.size()>=request.num_candidates) break;
+        }
         return result;
 
     }
@@ -695,6 +646,15 @@ std::optional<ProfileViewSolution> NBVPlanner::plan(
             request,
             observed_profile.match());
 
+    const auto sampling=sampleProfileCameraPoses(request);
+    RCLCPP_INFO(rclcpp::get_logger("NBVPlanner"),
+        "[NBV SAMPLING] tested=%zu candidates=%zu envelope_rejected=%zu diversity_rejected=%zu orientation_rejected=%zu "
+        "requested_radius_m=%.3f home_distance_m=%.3f sample_home_distance=%d home_bound_m=%.3f depth_range_m=%.3f",
+        sampling.tested,candidates.size(),sampling.envelope_rejected,sampling.diversity_rejected,sampling.orientation_rejected,
+        request.cam_dist,(request.reference_camera_pose.translation()-request.target_world).norm(),
+        static_cast<int>(request.sample_home_distance),request.max_home_distance_m,request.depth_range);
+    std::size_t ik_rejected=0, travel_rejected=0, gain_rejected=0, scored=0;
+
     std::optional<ProfileViewSolution> best;
 
     double best_score =
@@ -722,8 +682,7 @@ std::optional<ProfileViewSolution> NBVPlanner::plan(
                 request,
                 p_scene);
 
-        if (!solution)
-            continue;
+        if (!solution) {++ik_rejected;continue;}
 
         std::vector<double> q_target;
 
@@ -731,8 +690,7 @@ std::optional<ProfileViewSolution> NBVPlanner::plan(
             joint_model_group_,
             q_target);
 
-        if (q_target.size() != q_start.size())
-            continue;
+        if (q_target.size() != q_start.size()) {++travel_rejected;continue;}
 
         double total_travel = 0.0;
         double maximum_joint_travel = 0.0;
@@ -766,6 +724,7 @@ std::optional<ProfileViewSolution> NBVPlanner::plan(
             total_travel >
                 max_total_joint_delta_rad)
         {
+            ++travel_rejected;
             RCLCPP_DEBUG(
                 rclcpp::get_logger("NBVPlanner"),
                 "Reject NBV: joint travel "
@@ -782,9 +741,9 @@ std::optional<ProfileViewSolution> NBVPlanner::plan(
                 *solution,
                 observed_profile);
 
-        if (!std::isfinite(gain))
-            continue;
+        if (!std::isfinite(gain)) {++gain_rejected;continue;}
         if(gain<request.min_information_gain) {
+            ++gain_rejected;
             RCLCPP_INFO(rclcpp::get_logger("NBVPlanner"),
                 "[NBV GAIN REJECT] visible_novel_gain=%.4f minimum=%.4f",gain,request.min_information_gain);
             continue;
@@ -814,6 +773,7 @@ std::optional<ProfileViewSolution> NBVPlanner::plan(
         const double score = gain_weight*gain + request.diversity_weight*separation -
             motion_weight*(motion_cost+0.5*home_cost);
 
+        ++scored;
         solution->candidate.predicted_gain = gain;
         solution->candidate.motion_cost = motion_cost;
         solution->candidate.total_score = score;
@@ -836,6 +796,9 @@ std::optional<ProfileViewSolution> NBVPlanner::plan(
         }
     }
 
+    RCLCPP_INFO(rclcpp::get_logger("NBVPlanner"),
+        "[NBV SEARCH] candidates=%zu sample_search_failed=%zu travel_rejected=%zu gain_rejected=%zu scored=%zu selected=%d",
+        candidates.size(),ik_rejected,travel_rejected,gain_rejected,scored,static_cast<int>(best.has_value()));
     if (!best)
     {
         RCLCPP_WARN(
@@ -924,7 +887,7 @@ bool NBVPlanner::sampleConstraint(const moveit_msgs::msg::Constraints& constrain
             )const{
 
                 if(!p_scene){
-                    std::cerr<<"no planning scene"<<std::endl;
+                    RCLCPP_WARN(rclcpp::get_logger("NBVPlanner"),"[NBV IK] failed=planning_scene_unavailable");
                     return false;
                 }
                 moveit::core::RobotState clean_reference(reference_state);
@@ -937,14 +900,17 @@ bool NBVPlanner::sampleConstraint(const moveit_msgs::msg::Constraints& constrain
                 );
 
 
-                if (!sampler || !sampler->isValid())return false;
+                if (!sampler || !sampler->isValid()) {
+                    RCLCPP_WARN(rclcpp::get_logger("NBVPlanner"),"[NBV IK] failed=constraint_sampler_unavailable");
+                    return false;
+                }
 
         
 
 
                 auto ik_sampler = std::dynamic_pointer_cast<constraint_samplers::IKConstraintSampler>(sampler);
                 if(!ik_sampler){
-                    std::cerr<<"ik sampler fucked"<<std::endl;
+                    RCLCPP_WARN(rclcpp::get_logger("NBVPlanner"),"[NBV IK] failed=non_ik_sampler");
                     return false;
                 }
 
@@ -954,6 +920,8 @@ bool NBVPlanner::sampleConstraint(const moveit_msgs::msg::Constraints& constrain
                 bool found = false;
                 kinematic_constraints::KinematicConstraintSet constraint_set(robot_model_);
 
+                std::size_t pose_failed=0,ik_failed=0,bounds_failed=0,collision_failed=0,
+                    constraints_failed=0,home_failed=0,step_failed=0,view_failed=0,diversity_failed=0,accepted=0;
                 for (unsigned int i=0; i<request.num_samples; i++){
                    
                     Eigen::Vector3d cand_position;
@@ -963,7 +931,7 @@ bool NBVPlanner::sampleConstraint(const moveit_msgs::msg::Constraints& constrain
 
                     if(!ik_sampler->samplePose(cand_position, cand_orn, clean_reference,1)){
                         
-                        std::cerr<<"sampler couldnt find pose"<<std::endl;
+                        ++pose_failed;
                         continue;
                     } 
                     Eigen::Isometry3d cand_pose = Eigen::Isometry3d::Identity();
@@ -973,24 +941,25 @@ bool NBVPlanner::sampleConstraint(const moveit_msgs::msg::Constraints& constrain
                     std::vector<double> consistency_limits(joint_model_group_->getVariableCount(),
                     request.max_step_joint_delta);
                     if(!ik_candidate.setFromIK(joint_model_group_,cand_pose,camera_link_,consistency_limits,request.ik_timeout)){
-                        // std::cerr<<"ik failed for sample "<<i<<std::endl;
+                        ++ik_failed;
                         continue;
                     }
                     ik_candidate.update();
 
-                    if(!ik_candidate.satisfiesBounds(joint_model_group_)) continue;
-                    if(p_scene->isStateColliding(ik_candidate,planning_group_)) continue;
-                    if(!p_scene->isStateConstrained(ik_candidate,constraints)) continue;
+                    if(!ik_candidate.satisfiesBounds(joint_model_group_)) {++bounds_failed;continue;}
+                    if(p_scene->isStateColliding(ik_candidate,planning_group_)) {++collision_failed;continue;}
+                    if(!p_scene->isStateConstrained(ik_candidate,constraints)) {++constraints_failed;continue;}
 
 
                     std::vector<double> q, previous;
                     ik_candidate.copyJointGroupPositions(joint_model_group_,q);
                     clean_reference.copyJointGroupPositions(joint_model_group_,previous);
-                    if (!withinJointEnvelope(q,request.home_joints,request.max_home_joint_delta,request.max_home_joint_total) ||
-                        !withinJointEnvelope(q,previous,request.max_step_joint_delta,request.max_step_joint_total)) continue;
+                    if (!withinJointEnvelope(q,request.home_joints,request.max_home_joint_delta,request.max_home_joint_total)) {++home_failed;continue;}
+                    if (!withinJointEnvelope(q,previous,request.max_step_joint_delta,request.max_step_joint_total)) {++step_failed;continue;}
                     const auto& actual=ik_candidate.getGlobalLinkTransform(camera_link_);
-                    if (!withinProfileViewEnvelope(request,actual) ||
-                        nearestViewSeparation(request,actual)<request.min_view_separation_rad) continue;
+                    if (!withinProfileViewEnvelope(request,actual)) {++view_failed;continue;}
+                    if (nearestViewSeparation(request,actual)<request.min_view_separation_rad) {++diversity_failed;continue;}
+                    ++accepted;
                     double cost = dq_cost(clean_reference, ik_candidate, joint_model_group_);
                     if (cost<best_cost){
                         best_cost = cost;
@@ -1000,10 +969,12 @@ bool NBVPlanner::sampleConstraint(const moveit_msgs::msg::Constraints& constrain
                     if (cost>highest_cost) highest_cost = cost;
 
                 }
-                if(!found){
-                    return false;
-                }
-            std::cout<<"sampling candidates max cost:  "<<highest_cost<<"best cost: "<<best_cost<<std::endl;
+                RCLCPP_INFO(rclcpp::get_logger("NBVPlanner"),
+                    "[NBV IK] samples=%zu accepted=%zu pose_sample=%zu ik_no_solution=%zu joint_bounds=%zu collision=%zu "
+                    "pose_constraints=%zu home_joint_limit=%zu step_joint_limit=%zu camera_envelope=%zu view_separation=%zu; search failure is not proof of unreachability",
+                    request.num_samples,accepted,pose_failed,ik_failed,bounds_failed,collision_failed,constraints_failed,
+                    home_failed,step_failed,view_failed,diversity_failed);
+                if(!found) return false;
 
             state = best;
             return true;
@@ -1025,7 +996,7 @@ bool NBVPlanner::sampleConstraint(const moveit_msgs::msg::Constraints& constrain
                     seed_state,
                     p_scene,
                     request)){
-                    std::cout<<"sampling failed"<<std::endl;
+
                     return std::nullopt;
                 }
             state.update();

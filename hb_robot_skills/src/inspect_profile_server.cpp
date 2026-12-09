@@ -1,3 +1,5 @@
+#include "hb_robot_skills/scoped_rgbd_reception.hpp"
+#include "hb_robot_skills/inspection_home.hpp"
 #include "hb_robot_skills/motion/profile_view_policy.hpp"
 #include "hb_robot_perception/profile_selection.hpp"
 #include <sstream>
@@ -69,6 +71,7 @@ InspectProfileServer::InspectProfileServer(
     planning_group_ =
         declare_parameter<std::string>(
             "planning_group", "manipulator");
+    inspection_home_state_ = inspectionHomeParameter(*this);
 
     camera_link_ =
         declare_parameter<std::string>(
@@ -77,6 +80,21 @@ InspectProfileServer::InspectProfileServer(
     planning_time_ =
         declare_parameter<double>(
             "planning_time", 5.0);
+
+    scene_update_policy_.attempts=declare_parameter<int>("scene_update_attempts",3);
+    const double scene_reply_s=declare_parameter<double>("scene_update_reply_timeout_s",3.0);
+    if(scene_update_policy_.attempts<1 || !std::isfinite(scene_reply_s) || scene_reply_s<0.05)
+        throw std::invalid_argument("Invalid scene update retry budget");
+    scene_update_policy_.reply_timeout=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::duration<double>(scene_reply_s));
+    planning_reply_policy_.attempts=declare_parameter<int>("planning_request_attempts",3);
+    planning_reply_policy_.result_queries=declare_parameter<int>("planning_result_queries",3);
+    const double planning_reply_s=declare_parameter<double>("planning_reply_timeout_s",3.0);
+    if(planning_reply_policy_.attempts<1 || planning_reply_policy_.result_queries<1 ||
+        !std::isfinite(planning_reply_s) || planning_reply_s<0.05)
+        throw std::invalid_argument("Invalid planning request retry budget");
+    planning_reply_policy_.reply_timeout=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::duration<double>(planning_reply_s));
 
     stability_timeout_ =
         declare_parameter<double>(
@@ -126,6 +144,15 @@ InspectProfileServer::InspectProfileServer(
     commit_timeout_ =
         declare_parameter<double>(
             "workpiece_commit_timeout", 10.0);
+
+    workpiece_collision_extension_m_ =
+        declare_parameter<double>("workpiece_collision_extension_m", 0.02);
+    if (!std::isfinite(workpiece_collision_extension_m_) ||
+        workpiece_collision_extension_m_ < 0.0)
+        throw std::invalid_argument("workpiece_collision_extension_m must be finite and nonnegative");
+    RCLCPP_INFO(get_logger(),
+        "[WORKPIECE COLLISION CONFIG] extension_each_end_m=%.3f axis=member_Z; collision mesh only, measured cloud and cut endpoints unchanged",
+        workpiece_collision_extension_m_);
 
     rms_target_ =
         declare_parameter<double>(
@@ -189,6 +216,13 @@ InspectProfileServer::InspectProfileServer(
     fit_parameters.section_voxel_m=fit_config_.voxel_m;
     fit_parameters.normal_weight_m=declare_parameter<double>("profile_fit.normal_weight_m",0.02);
     fit_parameters.visibility_aware=declare_parameter<bool>("profile_fit.visibility_aware",true);
+    clustering_config_.enabled=declare_parameter<bool>("profile_clustering.enabled",true);
+    clustering_config_.connection_scale=declare_parameter<double>("profile_clustering.connection_scale",0.5);
+    clustering_config_.minimum_added_support=inlier_fraction_target_;
+    clustering_config_.seed_rms_allowance_m=rms_target_;
+    clustering_config_.normal_weight_m=fit_parameters.normal_weight_m;
+    if (!std::isfinite(clustering_config_.connection_scale) || clustering_config_.connection_scale<0)
+        throw std::invalid_argument("profile_clustering.connection_scale must be finite and nonnegative");
     for (double value:{double(integration_config_.fusion_voxel_m),double(integration_config_.registration_voxel_m),
         registration.max_correspondence_m,registration.max_translation_m,registration.max_rotation_rad,
         registration.max_fitness_m2,fit_config_.thickness_m,fit_config_.voxel_m,
@@ -204,6 +238,9 @@ InspectProfileServer::InspectProfileServer(
     matcher_=hb_perception::ProfileMatcher(fit_parameters);
     scene_model_=std::make_shared<hb_perception::SceneModel>(integration_config_);
     const auto debug_qos=rclcpp::QoS(1).best_effort().transient_local();
+    original_cluster_pub_=create_publisher<sensor_msgs::msg::PointCloud2>("/profile_inspection/clustering/original",debug_qos);
+    selected_cluster_pub_=create_publisher<sensor_msgs::msg::PointCloud2>("/profile_inspection/clustering/selected",debug_qos);
+    cluster_comparison_pub_=create_publisher<std_msgs::msg::String>("/profile_inspection/clustering/comparison",debug_qos);
     raw_projection_pub_=create_publisher<sensor_msgs::msg::PointCloud2>("/profile_inspection/registration/raw_projection",debug_qos);
     icp_input_pub_=create_publisher<sensor_msgs::msg::PointCloud2>("/profile_inspection/registration/icp_input",debug_qos);
     registered_cloud_pub_=create_publisher<sensor_msgs::msg::PointCloud2>("/profile_inspection/registration/registered",debug_qos);
@@ -226,6 +263,7 @@ InspectProfileServer::InspectProfileServer(
     nbv_policy_.max_orbit_rad = declare_parameter<double>("nbv.max_orbit_rad", 0.5235987756);
     nbv_policy_.min_view_separation_rad = declare_parameter<double>("nbv.min_view_separation_rad", 0.2617993878);
     nbv_policy_.max_home_distance_m = declare_parameter<double>("nbv.max_home_distance_m", 0.35);
+    nbv_policy_.sample_home_distance = declare_parameter<bool>("nbv.sample_home_distance", false);
     nbv_policy_.max_home_joint_delta = declare_parameter<double>("nbv.max_home_joint_delta_rad", 1.2);
     nbv_policy_.max_home_joint_total = declare_parameter<double>("nbv.max_home_joint_total_rad", 3.0);
     nbv_policy_.max_step_joint_delta = declare_parameter<double>("nbv.max_step_joint_delta_rad", 1.0);
@@ -265,7 +303,7 @@ InspectProfileServer::InspectProfileServer(
 
 InspectProfileServer::~InspectProfileServer()
 {
-    if (move_group_)
+    if (move_group_ && motion_active_.load())
         move_group_->stop();
 
     approval_cv_.notify_all();
@@ -276,12 +314,18 @@ InspectProfileServer::~InspectProfileServer()
 
 void InspectProfileServer::initialize()
 {
+    scene_update_=std::make_unique<ProfileSceneUpdate>(*this);
+    planning_client_=std::make_unique<ProfilePlanningClient>(*this);
+    RCLCPP_INFO(get_logger(), "[PROFILE PLAN CONFIG] isolated_context=1 attempts=%d result_queries=%d reply_timeout_ms=%lld plan_only=1",
+        planning_reply_policy_.attempts, planning_reply_policy_.result_queries,
+        static_cast<long long>(planning_reply_policy_.reply_timeout.count()));
     move_group_ =
         std::make_unique<
             moveit::planning_interface::MoveGroupInterface>(
             shared_from_this(),
             planning_group_);
 
+    validateInspectionHome(move_group_->getRobotModel(), planning_group_, inspection_home_state_);
     move_group_->setPlanningTime(planning_time_);
 
     nbv_planner_ =
@@ -314,28 +358,8 @@ void InspectProfileServer::initialize()
         std::make_unique<tf2_ros::TransformListener>(
             *tf_buffer_);
 
-    rgbd_acquisition_ =
-    std::make_unique<
-        hb_perception::CroppedRGBDAcquisition>(
-        this,
-        tf_buffer_.get(),
-        scene_frame_,
-        hb_perception::CroppedRGBDAcquisition::
-            Mode::CaptureWindow,
-        "/k4a/rgbd");
-
-
-
-        // std::make_unique<
-        //     hb_perception::RGBDAcquisition>(
-        //     this,
-        //     tf_buffer_.get(),
-        //     scene_frame_,
-        //     hb_perception::RGBDAcquisition::
-        //         Mode::CaptureWindow,
-        //     rgb_topic_,
-        //     depth_topic_,
-        //     camera_info_topic_);
+    // Image subscription is created by execute() only while a goal is active.
+    RCLCPP_INFO(get_logger(), "[PROFILE RGBD] reception=idle topic=%s; no image subscription until an inspection goal", rgbd_topic_.c_str());
 
     platform_supervision_ =
         std::make_unique<PlatformSupervisionClient>(
@@ -465,7 +489,13 @@ rclcpp_action::CancelResponse
 InspectProfileServer::handleCancel(
     const std::shared_ptr<GoalHandle>)
 {
-    if (move_group_)
+    {
+        std::lock_guard<std::mutex> lock(approval_mutex_);
+        approval_.clear();
+    }
+    RCLCPP_INFO(get_logger(), "[PROFILE CANCEL] accepted motion_active=%d; planning reply waits observe cancellation",
+        motion_active_.load());
+    if (move_group_ && motion_active_.load())
         move_group_->stop();
 
     approval_cv_.notify_all();
@@ -523,8 +553,12 @@ void InspectProfileServer::handleApproval(
         std::lock_guard<std::mutex> lock(
             approval_mutex_);
 
-        motion_approved_ = request->approve;
-        motion_rejected_ = !request->approve;
+        if (!approval_.request(request->approve)) {
+            response->accepted = false;
+            response->message = "No inspection motion is awaiting approval; wait for the planned trajectory";
+            RCLCPP_WARN(get_logger(), "[PROFILE APPROVAL] rejected predicate=no_pending_plan; request not queued");
+            return;
+        }
     }
 
     response->accepted = true;
@@ -578,8 +612,7 @@ InspectProfileServer::executeApprovedPlan(
             std::lock_guard<std::mutex> lock(
                 approval_mutex_);
 
-            motion_approved_ = false;
-            motion_rejected_ = false;
+            approval_.present();
         }
 
         RCLCPP_INFO(
@@ -590,31 +623,30 @@ InspectProfileServer::executeApprovedPlan(
         std::unique_lock<std::mutex> lock(
             approval_mutex_);
 
-        approval_cv_.wait(
-            lock,
-            [&]()
-            {
-                return motion_approved_ ||
-                       motion_rejected_ ||
-                       handle->is_canceling() ||
-                       !rclcpp::ok();
-            });
+        // rclcpp_action sets CANCELING after handleCancel returns. A timed wake
+        // avoids losing its earlier notification before that state transition.
+        while (!approval_.decision.has_value() && !handle->is_canceling() && rclcpp::ok())
+            approval_cv_.wait_for(lock, 50ms);
 
+        const bool rejected = approval_.decision.has_value() && !*approval_.decision;
+        approval_.clear();
         if (handle->is_canceling())
             return MotionOutcome::CANCELED;
 
         if (!rclcpp::ok())
             return MotionOutcome::FAILED;
 
-        if (motion_rejected_)
+        if (rejected)
             return MotionOutcome::REJECTED;
     }
 
     if (handle->is_canceling())
         return MotionOutcome::CANCELED;
 
-    const auto outcome =
-        move_group_->execute(plan);
+    motion_active_.store(true);
+    struct ResetMotion { std::atomic<bool>& active; ~ResetMotion(){active.store(false);} } reset_motion{motion_active_};
+    if (handle->is_canceling()) return MotionOutcome::CANCELED;
+    const auto outcome = move_group_->execute(plan);
 
     if (handle->is_canceling())
         return MotionOutcome::CANCELED;
@@ -629,6 +661,7 @@ std::optional<
 InspectProfileServer::planToState(
     const moveit::core::RobotState& start,
     const moveit::core::RobotState& target,
+    const std::shared_ptr<GoalHandle>& handle,
     const bool home_return,
     const motion::ProfileInspectionRequest* view_policy)
 {
@@ -757,7 +790,24 @@ InspectProfileServer::planToState(
         start,
         target,
         validator,
-        false);
+        false,
+        [this, &handle](motion::MoveGroup& group, motion::MoveGroup::Plan& plan) {
+            moveit_msgs::msg::MotionPlanRequest request;
+            group.constructMotionPlanRequest(request);
+            const auto result=planning_client_->plan(request, planning_reply_policy_,
+                [&]{return handle->is_canceling();});
+            if (result.canceled) return moveit::core::MoveItErrorCode(moveit_msgs::msg::MoveItErrorCodes::PREEMPTED);
+            if (!result.response) return moveit::core::MoveItErrorCode(moveit_msgs::msg::MoveItErrorCodes::TIMED_OUT);
+            const auto& response=result.response->result;
+            if (result.response->status!=action_msgs::msg::GoalStatus::STATUS_SUCCEEDED)
+                return moveit::core::MoveItErrorCode(moveit_msgs::msg::MoveItErrorCodes::PLANNING_FAILED);
+            if (response.error_code.val==moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
+                plan.start_state_=response.trajectory_start;
+                plan.trajectory_=response.planned_trajectory;
+                plan.planning_time_=response.planning_time;
+            }
+            return moveit::core::MoveItErrorCode(response.error_code.val);
+        });
 }
 
 
@@ -1061,8 +1111,6 @@ InspectProfileServer::estimateProfile(uint32_t view_index)
     if (!cloud || cloud->empty())
         return std::nullopt;
 
-    auto workpiece=extractor_.extract(cloud,integration_config_.fusion_voxel_m);
-    if (!workpiece) return std::nullopt;
     std::vector<Eigen::Vector3f> cameras;
     for (const auto& observation:scene_model_->observations()) {
         const auto& t=observation.camera_pose.transform.translation;
@@ -1079,8 +1127,27 @@ InspectProfileServer::estimateProfile(uint32_t view_index)
             view_index,stage,index,total,match.profile.name.c_str(),1000*match.fit_cost,1000*match.rms_dist,
             match.score,coarse?candidate.coarse_ms:candidate.refine_ms);
     };
-    auto fit=hb_perception::fitProfileSections(*workpiece,cameras,active_profiles_,matcher_,fit_config_,progress);
-    if (!fit || fit->matches.empty()) return std::nullopt;
+    auto clustered=hb_perception::fitProfileClusters(cloud,integration_config_.fusion_voxel_m,cameras,
+        active_profiles_,matcher_,fit_config_,clustering_config_,progress,[&](const std::string& line){
+            RCLCPP_INFO(get_logger(),"[PROFILE CLUSTER] view=%u %s",view_index,line.c_str());
+        });
+    if (!clustered || clustered->fit.matches.empty()) return std::nullopt;
+    auto* fit=&clustered->fit;
+    std_msgs::msg::String cluster_report;
+    cluster_report.data="view="+std::to_string(view_index)+" stamp_ns="+std::to_string(now().nanoseconds())+"\n"+clustered->comparison;
+    cluster_comparison_pub_->publish(cluster_report);
+    const auto cluster_stamp=now();
+    const auto publish_cluster=[&](const hb_perception::PointCloud::ConstPtr& points,const auto& publisher){
+        hb_perception::PointCloud sampled;
+        const auto count=std::min(points->size(),std::size_t(registration_debug_max_points_));
+        for (std::size_t i=0;i<count;++i) sampled.push_back(points->points[i*points->size()/count]);
+        sensor_msgs::msg::PointCloud2 msg;pcl::toROSMsg(sampled,msg);
+        msg.header.frame_id=scene_frame_;msg.header.stamp=cluster_stamp;publisher->publish(msg);
+    };
+    if (registration_debug_clouds_) {
+        publish_cluster(clustered->original_cloud,original_cluster_pub_);
+        publish_cluster(fit->workpiece.cloud,selected_cluster_pub_);
+    }
     auto section=std::make_optional(fit->section);
     const auto& matches=fit->matches;
     const auto& best=matches.front();
@@ -1155,6 +1222,7 @@ InspectProfileServer::estimateProfile(uint32_t view_index)
     publishCandidateEvaluations(*fit,retained,view_index,
         std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
     policy << " retained_next=" << retained.size();
+    policy << " cluster_components=" << clustered->selected_components;
     estimate.selection_reason=policy.str();
     active_profiles_.erase(std::remove_if(active_profiles_.begin(),active_profiles_.end(),[&](const auto& profile) {
         return std::find(retained.begin(),retained.end(),profile.name)==retained.end();
@@ -1270,7 +1338,7 @@ InspectProfileServer::makeProfileInspectionRequest(
     request.cam_dist = goal.camera_standoff;
     request.pos_tol = inspection_pos_tol_;
     request.ang_tol = inspection_ang_tol_;
-    request.num_candidates = 9;
+    request.num_candidates = request.sample_home_distance ? 18 : 9;
     request.depth_range = goal.depth_range;
     request.exploration_weight = exploration_weight_;
     request.motion_weight = motion_weight_;
@@ -1279,8 +1347,10 @@ InspectProfileServer::makeProfileInspectionRequest(
 }
 
 bool InspectProfileServer::updateWorkpieceCollision(
-    const hb_perception::WorkpieceModel& workpiece)
+    const hb_perception::WorkpieceModel& workpiece,
+    const std::function<bool()>& canceled, std::string& error)
 {
+    error="empty inspection cloud";
     if (!workpiece.cloud ||
         workpiece.cloud->empty())
     {
@@ -1300,7 +1370,17 @@ bool InspectProfileServer::updateWorkpieceCollision(
 
     CollisionObject object;
 
-    object.header.frame_id = scene_frame_;
+    // Normalize once into MoveIt's planning frame. Readback may express the
+    // object origin differently; verification compares composed sphere centres.
+    Eigen::Isometry3d planning_from_scene;
+    {
+        planning_scene_monitor::LockedPlanningSceneRO locked(planning_scene_monitor_);
+        if(!locked || !locked->knowsFrameTransform(scene_frame_)) {
+            error="missing planning-frame transform for "+scene_frame_; return false;
+        }
+        planning_from_scene=locked->getFrameTransform(scene_frame_);
+        object.header.frame_id=locked->getPlanningFrame();
+    }
     object.header.stamp = now();
 
     object.id = "inspection_workpiece";
@@ -1328,9 +1408,10 @@ bool InspectProfileServer::updateWorkpieceCollision(
         geometry_msgs::msg::Pose pose;
 
         pose.orientation.w = 1.0;
-        pose.position.x = p.x;
-        pose.position.y = p.y;
-        pose.position.z = p.z;
+        const Eigen::Vector3d world=planning_from_scene*Eigen::Vector3d(p.x,p.y,p.z);
+        pose.position.x = world.x();
+        pose.position.y = world.y();
+        pose.position.z = world.z();
 
         object.primitives.push_back(sphere);
         object.primitive_poses.push_back(pose);
@@ -1339,8 +1420,20 @@ bool InspectProfileServer::updateWorkpieceCollision(
     if (object.primitives.empty())
         return false;
 
-    return planning_scene_interface_
-        .applyCollisionObject(object);
+    const auto reply=scene_update_->apply(object,scene_update_policy_,canceled);
+    error=reply.reason;
+    if(!reply.confirmed) return false;
+    // Do not depend on a later monitored-scene DDS sample to make the local
+    // planner see the geometry that MoveIt has just confirmed.
+    moveit_msgs::msg::PlanningScene diff;
+    diff.is_diff=true; diff.robot_state.is_diff=true;
+    diff.world.collision_objects={object};
+    RCLCPP_INFO(get_logger(),"[PROFILE SCENE] stage=local_sync_begin");
+    if(!planning_scene_monitor_->newPlanningSceneMessage(diff)) {
+        error="confirmed remotely but local scene synchronization failed"; return false;
+    }
+    RCLCPP_INFO(get_logger(),"[PROFILE SCENE] stage=local_sync_complete attempts=%d",reply.attempts);
+    return true;
 }
 
 std::optional<CollisionObject>
@@ -1391,13 +1484,18 @@ InspectProfileServer::buildCuttingCollision(
         return std::nullopt;
     }
 
-    constexpr double padding = 0.02;
+    // The scan bounds need not be physical beam ends. Extend only the collision
+    // solid along the member axis, preserving the measured reference and cut plane.
+    const double collision_z_min = z_min - workpiece_collision_extension_m_;
+    const double collision_z_max = z_max + workpiece_collision_extension_m_;
+    if (!std::isfinite(collision_z_min) || !std::isfinite(collision_z_max))
+        return std::nullopt;
 
     auto mesh =
         mesh_builder_.extrude(
             estimate.match.profile,
-            z_min - padding,
-            z_max + padding);
+            collision_z_min,
+            collision_z_max);
 
     if (!mesh ||
         mesh->vertices.empty() ||
@@ -1433,6 +1531,11 @@ InspectProfileServer::buildCuttingCollision(
     }
 
     object.mesh_poses.push_back(serialized);
+
+    RCLCPP_INFO(get_logger(),
+        "[WORKPIECE COLLISION EXTENT] profile=%s axis=member_Z observed_m=[%.4f,%.4f] collision_m=[%.4f,%.4f] extension_each_end_m=%.3f; reference_cloud_unchanged=1 cut_endpoints_unchanged=1",
+        estimate.match.profile.name.c_str(), z_min, z_max,
+        collision_z_min, collision_z_max, workpiece_collision_extension_m_);
 
     return object;
 }
@@ -1609,6 +1712,10 @@ void InspectProfileServer::execute(
     std::lock_guard<std::mutex> execution_lock(
         execution_mutex_);
 
+    hb_robot_skills::ScopedRGBDReception reception(
+        rgbd_acquisition_, this, tf_buffer_.get(), scene_frame_, rgbd_topic_);
+    RCLCPP_INFO(get_logger(), "[PROFILE RGBD] reception=active topic=%s scope=inspection_goal; retained across views/retries", rgbd_topic_.c_str());
+
     const auto goal = handle->get_goal();
 
     auto result =
@@ -1650,7 +1757,7 @@ void InspectProfileServer::execute(
         if (!handle->is_canceling())
             return false;
 
-        move_group_->stop();
+        if (motion_active_.load()) move_group_->stop();
 
         result->success = false;
         result->result_code =
@@ -1729,8 +1836,8 @@ void InspectProfileServer::execute(
     initial->update();
 
     moveit::core::RobotState reference_home(*initial);
-    if (!reference_home.setToDefaultValues(planning_group_,"inspection_home")) {
-        fail(InspectProfile::Result::PLANNING_FAILED,"Missing inspection_home for bounded NBV"); return;
+    if (!reference_home.setToDefaultValues(planning_group_,inspection_home_state_)) {
+        fail(InspectProfile::Result::PLANNING_FAILED,"Missing home state for bounded NBV: " + inspection_home_state_); return;
     }
     reference_home.update();
     const Eigen::Isometry3d reference_camera = reference_home.getGlobalLinkTransform(camera_link_);
@@ -1799,19 +1906,11 @@ void InspectProfileServer::execute(
 
         if (estimate)
         {
+            const auto publish_started=std::chrono::steady_clock::now();
+            RCLCPP_INFO(get_logger(),"[PROFILE POSTFIT] view=%u stage=diagnostics_begin",view+1);
             publishProfile(*estimate);
             publishCoverage(estimate->section);
-
-            if (!updateWorkpieceCollision(
-                    estimate->workpiece))
-            {
-                fail(
-                    InspectProfile::Result::
-                        PLANNING_FAILED,
-                    "Temporary inspection collision "
-                    "update failed");
-                return;
-            }
+            RCLCPP_INFO(get_logger(),"[PROFILE POSTFIT] view=%u stage=metrics_begin",view+1);
 
             std_msgs::msg::Float64 rms;
             rms.data =
@@ -1829,6 +1928,8 @@ void InspectProfileServer::execute(
             coverage.data = estimate->coverage;
 
             coverage_pub_->publish(coverage);
+            RCLCPP_INFO(get_logger(),"[PROFILE POSTFIT] view=%u stage=diagnostics_complete elapsed_ms=%.1f",
+                view+1,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-publish_started).count());
 
             RCLCPP_INFO(
                 get_logger(),
@@ -1851,6 +1952,30 @@ void InspectProfileServer::execute(
                 " early_stop_target_views="+std::to_string(min_distinct_views_);
             selection_pub_->publish(status);
             RCLCPP_INFO(get_logger(),"[PROFILE SELECTION] %s",status.data.c_str());
+            std::string scene_error;
+            if (!updateWorkpieceCollision(estimate->workpiece,
+                    [&] { return handle->is_canceling(); },scene_error)) {
+                if(canceled() || !rclcpp::ok()) return;
+                // Return the measurements even after the bounded retry budget
+                // is exhausted. Do not advertise an unconfirmed scene as an
+                // accepted workpiece or start a home/next-view motion.
+                result->profile_name=estimate->match.profile.name;
+                result->rms_error=estimate->match.rms_dist;
+                result->coverage=estimate->coverage;
+                result->inlier_fraction=estimate->match.inlier_fraction;
+                result->profile_pose.header.frame_id=scene_frame_;
+                result->profile_pose.header.stamp=now();
+                result->profile_pose.pose=tf2::toMsg(estimate->world_from_member);
+                status.data="mode=best_available_uncommitted stop_reason='scene retry budget exhausted: "+
+                    scene_error+"' "+estimate->selection_reason;
+                selection_pub_->publish(status);
+                RCLCPP_ERROR(get_logger(),"[PROFILE BEST AVAILABLE] %s; captured_views=%u retained=1 stationary=1",
+                    status.data.c_str(),result->viewpoints_captured);
+                fail(InspectProfile::Result::PLANNING_FAILED,
+                    "Scene synchronization retries exhausted; best estimate retained in result and diagnostics; "
+                    "stationary, workpiece not committed: "+scene_error);
+                return;
+            }
             if (latest_fit_usable && estimate->sufficient && distinct_views>=static_cast<std::size_t>(min_distinct_views_)) {
                 view_limit_reason="Fit and view-diversity targets reached";
                 break;
@@ -1949,7 +2074,7 @@ void InspectProfileServer::execute(
 
         if (!next_view)
         {
-            view_limit_reason="No distinct reachable viewpoint inside inspection_home joint/camera bounds";
+            view_limit_reason="No distinct reachable viewpoint inside " + inspection_home_state_ + " joint/camera bounds";
             RCLCPP_WARN(get_logger(),"%s; returning home before selection result",view_limit_reason.c_str());
             break;
         }
@@ -1963,7 +2088,9 @@ void InspectProfileServer::execute(
         auto plan =
             planToState(
                 *start,
-                next_view->robot_state, false, &request);
+                next_view->robot_state, handle, false, &request);
+
+        if (canceled()) return;
 
         if (!plan)
         {
@@ -2027,16 +2154,18 @@ void InspectProfileServer::execute(
 
     if (!home.setToDefaultValues(
             planning_group_,
-            "inspection_home"))
+            inspection_home_state_))
     {
         fail(
             InspectProfile::Result::PLANNING_FAILED,
-            "Missing inspection_home state");
+            "Missing home state: " + inspection_home_state_);
         return;
     }
 
     const auto home_plan =
-        planToState(*home_start, home, true);
+        planToState(*home_start, home, handle, true);
+
+    if (canceled()) return;
 
     if (!home_plan)
     {
