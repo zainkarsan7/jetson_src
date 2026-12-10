@@ -9,6 +9,7 @@ namespace hb_robot_skills {
 struct LaserLineConfig {
   std::string topic="/baumer/measurement", sensor_frame="baumer_link";
   double standoff=.22, speed=.005, step=.002, joint_step=.15, station_delta=1.;
+  double transit_velocity=.05, transit_acceleration=.01;
   double in_plane_offset=.01, ik_timeout=.03;
   double standoff_search_radius=0.; // Opt in; preserve nominal clearance by default.
   double cross_track=.005, standoff_tolerance=.005, axis_angle=.08726646259971647;
@@ -18,7 +19,8 @@ struct LaserLineConfig {
     const auto within=[](double x,double lo,double hi){return std::isfinite(x)&&x>=lo&&x<=hi;};
     if(topic.empty()||sensor_frame.empty()||!within(standoff,.15,.25)||
        !within(speed,.0001,.02)||!within(step,.0005,.005)||!within(joint_step,.001,.35)||
-       !within(station_delta,.01,1.5)||!within(in_plane_offset,0.,.02)||!within(ik_timeout,.005,.1)||
+       !within(transit_velocity,.0001,1.)||!within(transit_acceleration,.0001,1.)||
+       !within(station_delta,.01,2.0)||!within(in_plane_offset,0.,.02)||!within(ik_timeout,.005,.1)||
        !within(standoff_search_radius,0.,.025)||!within(cross_track,.0001,.02)||
        !within(standoff_tolerance,.0001,.02)||!within(axis_angle,.001,.2618)||
        !within(latency,0.,.5)||!within(uncertainty,.00001,.01)||!within(max_duration,1.,60.)||

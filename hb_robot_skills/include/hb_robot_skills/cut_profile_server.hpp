@@ -89,7 +89,7 @@ namespace hb_robot_skills{
             );
 
             MotionOutcome executeCut(
-                const motion::ExecutableCut& cut,
+                motion::ExecutableCut& cut,
                 const std::shared_ptr<GoalHandleCutProfile> goal_handle,
                 const std::string& source_plan_id
                 );
@@ -106,7 +106,7 @@ namespace hb_robot_skills{
             void handleAccepted(const std::shared_ptr<GoalHandleCutProfile> goal_handle);
             void execute(const std::shared_ptr<GoalHandleCutProfile> goal_handle);
 
-            CutProfileServer::MotionOutcome executeCuttingPlan(const motion::ExecutablePlan& executable_plan_,
+            CutProfileServer::MotionOutcome executeCuttingPlan(motion::ExecutablePlan& executable_plan_,
                 const std::shared_ptr<GoalHandleCutProfile>goal_handle);
 
             void abortGoal(const std::shared_ptr<GoalHandleCutProfile>& goal_handle,
@@ -199,6 +199,11 @@ bool latchObservedMotionStop(const char* reason);
             bool superseded=false;
             bool retained_residual=false;
         };
+        void prepareFlangeLeadIns(StoredPlan&);
+        void stopFlangeBacktrack();
+        bool prepareFlangeReentry(motion::ExecutableCut&, const std::string&,
+            const std::shared_ptr<GoalHandleCutProfile>&, bool tail_return=false);
+        std::atomic<bool> flange_entry_interrupted_{false}, flange_tail_active_{false};
         void planRetainedResidual(const CutProfile::Goal& goal, CutProfile::Result& result,
             const TaskState& versions, const moveit::core::RobotState& actual,
             const planning_scene::PlanningSceneConstPtr& scene,
@@ -333,9 +338,11 @@ bool latchObservedMotionStop(const char* reason);
 
         void handleRecoveryAccepted(
             const std::shared_ptr<GoalHandleRecoverCut> goal);
+        void startRecoveryWorker(const std::shared_ptr<GoalHandleRecoverCut> goal,bool saved_home_only);
 
         void recoverCut(
-            const std::shared_ptr<GoalHandleRecoverCut> goal);
+            const std::shared_ptr<GoalHandleRecoverCut> goal,bool saved_home_only=false);
+        rclcpp_action::Server<RecoverCut>::SharedPtr saved_home_server_;
             
         void initializeRobotStationaryMonitor();
         bool waitForRobotStationary(std::chrono::milliseconds timeout,
@@ -394,7 +401,7 @@ struct HeightStatus {
     bool calibration = true, configured = false, tracking = false;
     HeightClock::time_point received{};
 };
-enum class HeightPhase { IDLE, PREP, IGNITION, SEARCH, CUT, RETURN };
+enum class HeightPhase { IDLE, PREP, IGNITION, SEARCH, CUT, RETURN, ENTRY_STOP };
 mutable std::mutex height_mutex_;
 std::condition_variable height_cv_;
 HeightStatus height_status_;
@@ -465,6 +472,7 @@ void superviseHeight();
 
         planning_scene_monitor::PlanningSceneMonitorPtr planning_scene_monitor_;
         motion::CutProcessParams cut_process_params_;
+        double web_cut_speed_m_s_ = 0.015;
 
     };
 

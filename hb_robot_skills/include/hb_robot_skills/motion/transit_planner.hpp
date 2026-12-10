@@ -20,6 +20,14 @@ struct TransitPlannerOptions {
     double velocity_scaling = 0.10;
     double acceleration_scaling = 0.10;
     bool compare_all_fallbacks = false;
+    double direct_ptp_time_s = 2.0;
+    bool ompl_simplify = true;
+    double ompl_simplify_time_s = 0.25;
+    // Empty explicitly means PTP/guided PTP only. Legacy callers retain the
+    // full portfolio; each application can omit unproductive alternatives.
+    std::vector<std::string> fallback_planners = {
+        "RRTConnectkConfigDefault", "BiTRRTkConfigDefault", "APSConfigDefault",
+        "LBKPIECEkConfigDefault", "LazyPRMkConfigDefault", "RRTstarkConfigDefault"};
 
     // Guided PTP.
     bool guided_ptp_enabled = true;
@@ -37,6 +45,7 @@ struct TransitPlannerOptions {
     // Structured lifted-midpoint sampling.
     double guided_lift_m = 0.20;
     double guided_lateral_m = 0.08;
+    bool guided_interleave_lateral_samples = false;
 
     // Loose IK pose sampling.
     double guided_position_tolerance_m = 0.025;
@@ -49,6 +58,8 @@ struct TransitPlannerOptions {
     unsigned guided_max_ik_calls = 100;
     unsigned guided_max_ptp_calls = 30;
     double guided_ptp_time_s = 1.0;
+    double guided_bridge_rrtconnect_time_s = 2.0;
+    double guided_bridge_bitrrt_time_s = 3.0;
 
     // Full planning-scene snapshot for validation.
     planning_scene::PlanningSceneConstPtr scene;
@@ -91,7 +102,8 @@ std::optional<MoveGroup::Plan> planTransit(
     MoveGroup& group, const rclcpp::Logger& logger,
     const moveit::core::RobotState& start_state, const moveit::core::RobotState& target_state,
     const TransitValidator& validate, bool compare_all_fallbacks,
-    const std::function<moveit::core::MoveItErrorCode(MoveGroup&, MoveGroup::Plan&)>& request_plan);
+    const std::function<moveit::core::MoveItErrorCode(MoveGroup&, MoveGroup::Plan&)>& request_plan,
+    const planning_scene::PlanningSceneConstPtr& simplification_scene = {});
 
 
 std::optional<

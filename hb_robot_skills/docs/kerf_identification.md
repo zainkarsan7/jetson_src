@@ -116,3 +116,41 @@ from its action callback, `CONSUMED` on its tick thread, then `[KERF VERDICT]` a
 `[KERF RESIDUAL]`. A server completion log alone does not prove BT receipt.
 An accepted action still waiting for a result logs once per minute; action
 deadlines, watchdogs, QoS, P/G thresholds and recut approvals are unchanged.
+# Unassessed endpoint disposition
+
+`endpoint_unknown_max_m` (default 0.004, zero disables) permits a short,
+contiguous UNKNOWN prefix/suffix to be omitted from automatic recut candidates
+only when it is unlocated in RGB-D and immediately adjoins a located KERF bin.
+The process history, laser sweep and minimum image count must be complete.
+Measured NO_SUPPORT and interior UNKNOWN intervals still require recutting;
+an entirely unobserved or unsuccessful cut cannot disappear through this rule.
+
+Excluded bins retain UNKNOWN, original P/G values and grey visualization. Their
+reason is `endpoint_unassessed_excluded`, and logs separately report
+`unassessed_endpoints_s`. A fully supported assessed region is labelled
+`KERF_ENDPOINTS_UNASSESSED`; this is an experimental workflow disposition, not
+evidence of an observed material edge, absence of an edge bridge or separation.
+InspectCut and the BT use the same evaluator, so both must be rebuilt for a
+policy update. The ROS message layout is unchanged.
+
+# Flange entry and lead-out
+
+Launch defaults: `flange_lead_in_m=0.008`, `flange_back_cut_m=0.008`,
+`flange_retry_extra_inboard_m=0.001`, `flange_lead_out_m=0.003`.
+The lead-out can be disabled with zero. Web paths have neither this extension
+nor the flange entry sequence.
+
+After the forward flange traverse, a checked Cartesian continuation keeps its
+endpoint orientation and extends in the selected cutting direction. It is
+shown with its torch-OFF return in the approval preview. After torch shutdown
+and height HOME, the arm returns to the exact saved endpoint before following
+the unchanged retract/transit. Retained residuals ending inside the original
+feature do not receive a tail; boundary residuals do, in their travel direction.
+
+Fresh corroborated arc loss is handled locally only during the explicitly
+armed back-cut or terminal tail. Tail loss stops motion/output and allows the
+checked return after the existing shutdown/reset/HOME sequence. It never
+reignites, and does not certify edge clearance. Forward-cut faults, stale IO,
+session changes, cancellation and other faults keep their ordinary stop path.
+The existing loss grace, watchdogs, approval and collision checks remain.
+

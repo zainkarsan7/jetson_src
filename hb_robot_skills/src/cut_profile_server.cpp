@@ -1,8 +1,11 @@
 #include "hb_robot_skills/inspection_home.hpp"
+#include "hb_robot_skills/cut_transit_parameters.hpp"
 #include "hb_robot_skills/motion/checked_joint_path.hpp"
 #include "hb_robot_skills/service_reply_timing.hpp"
 #include "hb_robot_skills/flap_command_wait.hpp"
 #include "hb_robot_skills/motion/trajectory_splice.hpp"
+#include "hb_robot_skills/motion/saved_home_route.hpp"
+#include "hb_robot_skills/motion/feature_process_params.hpp"
 #include "hb_robot_skills/motion/named_cut_posture.hpp"
 #include "hb_robot_skills/motion/transit_planner.hpp"
 #include <set>
@@ -62,6 +65,8 @@ private:
 void checkPlanningCancellation() {
     if (planning_canceled && planning_canceled()) throw PlanningCanceled();
 }
+
+
 } // namespace
 
 
@@ -74,12 +79,34 @@ void checkPlanningCancellation() {
         if (!has_parameter("cut_speed_m_s"))
             declare_parameter<double>("cut_speed_m_s", cut_process_params_.cut_speed_m_s);
         cut_process_params_.cut_speed_m_s = get_parameter("cut_speed_m_s").as_double();
+        if (!has_parameter("web_cut_speed_m_s"))
+            declare_parameter<double>("web_cut_speed_m_s", web_cut_speed_m_s_);
+        web_cut_speed_m_s_ = get_parameter("web_cut_speed_m_s").as_double();
+        for(const auto& item:std::vector<std::pair<std::string,double*>>{
+            {"flange_lead_out_m",&cut_process_params_.flange_lead_out_m},
+            {"flange_lead_in_m",&cut_process_params_.flange_lead_in_m},
+            {"flange_back_cut_m",&cut_process_params_.flange_back_cut_m},
+            {"flange_retry_extra_inboard_m",&cut_process_params_.flange_retry_extra_inboard_m}}) {
+          if(!has_parameter(item.first)) declare_parameter<double>(item.first,*item.second);
+          *item.second=get_parameter(item.first).as_double();
+          if(!std::isfinite(*item.second) || *item.second<0 || *item.second>0.02)
+            throw std::invalid_argument(item.first+" must be in [0, 0.02] metres");
+        }
+        if(!has_parameter("flange_back_cut_enabled")) declare_parameter<bool>("flange_back_cut_enabled",true);
+        cut_process_params_.flange_back_cut_enabled=get_parameter("flange_back_cut_enabled").as_bool();
+        RCLCPP_INFO(get_logger(),"[FLANGE ENTRY CONFIG] inboard_mm=%.3f back_cut_enabled=%d back_cut_mm=%.3f reentry_extra_mm=%.3f max_retries=1; retry=forward_only, no_intermediate_inspection",
+            1000*cut_process_params_.flange_lead_in_m,int(cut_process_params_.flange_back_cut_enabled),
+            1000*cut_process_params_.flange_back_cut_m,1000*cut_process_params_.flange_retry_extra_inboard_m);
+        RCLCPP_INFO(get_logger(),"[FLANGE TAIL CONFIG] extension_mm=%.3f return=torch_OFF_height_HOME; terminal arc loss ends tail, not proof of edge clearance",1000*cut_process_params_.flange_lead_out_m);
         // makeLinPlan uses Pilz's configured 1 m/s maximum to convert to scaling.
-        if (!std::isfinite(cut_process_params_.cut_speed_m_s) ||
-            cut_process_params_.cut_speed_m_s <= 0.0 || cut_process_params_.cut_speed_m_s > 1.0)
-            throw std::invalid_argument("cut_speed_m_s must be finite and in (0, 1] m/s");
-        RCLCPP_INFO(get_logger(), "[CUT PROCESS CONFIG] cut_speed_m_s=%.6f (%.3f mm/s); startup setting for new plans",
-                    cut_process_params_.cut_speed_m_s, 1000.0 * cut_process_params_.cut_speed_m_s);
+        for (const auto& setting : std::vector<std::pair<std::string, double>>{
+            {"cut_speed_m_s", cut_process_params_.cut_speed_m_s},
+            {"web_cut_speed_m_s", web_cut_speed_m_s_}})
+            if (!std::isfinite(setting.second) || setting.second <= 0.0 || setting.second > 1.0)
+                throw std::invalid_argument(setting.first + " must be finite and in (0, 1] m/s");
+        RCLCPP_INFO(get_logger(), "[CUT PROCESS CONFIG] cut_speed_m_s=%.6f (%.3f mm/s) web_cut_speed_m_s=%.6f (%.3f mm/s); startup settings retained by new plans and recuts",
+                    cut_process_params_.cut_speed_m_s, 1000.0 * cut_process_params_.cut_speed_m_s,
+                    web_cut_speed_m_s_, 1000.0 * web_cut_speed_m_s_);
         
         if(!has_parameter("plasma_link")){
             plasma_link_ = declare_parameter<std::string>("plasma_link","ur10e_torch_link");
@@ -119,6 +146,18 @@ void checkPlanningCancellation() {
                 "transit.acceleration_scaling", 0.01);
             }
         get_parameter("transit.acceleration_scaling",transit_acceleration_scaling_);
+
+        const auto transit_search=cutTransitSearchParameters(*this);
+        std::ostringstream fallback_names;
+        for(const auto& name:transit_search.fallback_planners) fallback_names << name << ' ';
+        RCLCPP_INFO(get_logger(),
+            "[CUT TRANSIT CONFIG] fallbacks=[%s] ptp_s=%.2f guided_ptp_s=%.2f bridge_rrt_s=%.2f bridge_bitrrt_s=%.2f "
+            "IK=%u PTP=%u waypoints=%u ik_s=%.3f lift_m=%.3f lateral_m=%.3f position_tolerance_m=%.3f lateral_samples=early; joint/collision bounds unchanged",
+            fallback_names.str().c_str(),transit_search.direct_ptp_time_s,transit_search.guided_ptp_time_s,
+            transit_search.guided_bridge_rrtconnect_time_s,transit_search.guided_bridge_bitrrt_time_s,
+            transit_search.guided_max_ik_calls,transit_search.guided_max_ptp_calls,transit_search.guided_max_waypoints,
+            transit_search.guided_ik_timeout_s,transit_search.guided_lift_m,transit_search.guided_lateral_m,
+            transit_search.guided_position_tolerance_m);
 
         // A restarted cutting server must not reuse an earlier evidence epoch.
         execution_version_=static_cast<uint64_t>(now().nanoseconds());
@@ -347,6 +386,12 @@ void checkPlanningCancellation() {
                     this,
                     std::placeholders::_1));
 
+        // Same recovery authorization/approval path; this endpoint is explicitly
+        // limited to saved returns and never invokes a sampling planner.
+        saved_home_server_=rclcpp_action::create_server<RecoverCut>(this,"recover_cut_to_home",
+            [this](const auto& id,auto goal){return handleRecoveryGoal(id,goal);},
+            [this](auto goal){return handleRecoveryCancel(goal);},
+            [this](auto goal){startRecoveryWorker(goal,true);});
 
         using Escape=hb_robot_interfaces::action::Escape;
         escape_server_=rclcpp_action::create_server<Escape>(this,"escape",
@@ -384,6 +429,7 @@ void checkPlanningCancellation() {
 
 
         torch_controller_ = std::make_unique<TorchController>(*this,torch_config_);
+        torch_controller_->setEntryLossCallback([this]{stopFlangeBacktrack();});
 
         torch_controller_->setFaultCallback([this](const std::string& reason){
             RCLCPP_ERROR(get_logger(), "TORCH PROCESS FAULT %s", reason.c_str());
@@ -620,7 +666,8 @@ void checkPlanningCancellation() {
             const motion::ProcessCandidate& candidate
         )->std::optional<motion::SegmentMotionPlan>{
             
-            (void)segment;
+            const auto parameters = motion::processParamsForFeature(
+                cut_process_params_, segment.type, web_cut_speed_m_s_);
 
             if(candidate.approach.empty() ||
             candidate.cut.empty()||
@@ -638,19 +685,19 @@ void checkPlanningCancellation() {
             motion::SegmentMotionPlan result;
 
             auto approach_ = makeLinPlan(*candidate.approach.front(),
-            *candidate.approach.back(),cut_process_params_.approach_vel_m_s);
+            *candidate.approach.back(),parameters.approach_vel_m_s);
             if(!approach_){
                 RCLCPP_ERROR(get_logger(),"failed on approach linear");
                 return std::nullopt;
             }
             result.approach = *approach_;
-            auto cut_ = makeLinPlan(getFinalState(result.approach),*candidate.cut.back(),cut_process_params_.cut_speed_m_s);
+            auto cut_ = makeLinPlan(getFinalState(result.approach),*candidate.cut.back(),parameters.cut_speed_m_s);
             if(!cut_){
                 RCLCPP_ERROR(get_logger(),"failed on start linear");
                 return std::nullopt;
             }            
             result.cut = *cut_;
-            auto retract_ = makeLinPlan(getFinalState(result.cut),*candidate.retract.back(),cut_process_params_.retract_vel_m_s);
+            auto retract_ = makeLinPlan(getFinalState(result.cut),*candidate.retract.back(),parameters.retract_vel_m_s);
             if(!retract_){
                 RCLCPP_ERROR(get_logger(),"failed on retract linear");
                 return std::nullopt;
@@ -1245,7 +1292,7 @@ void checkPlanningCancellation() {
         const moveit::core::RobotState& target_state)
     {
         checkPlanningCancellation();
-        motion::TransitPlannerOptions options;
+        auto options=cutTransitSearchParameters(*this);
         options.velocity_scaling = transit_velocity_scaling_;
         options.acceleration_scaling = transit_acceleration_scaling_;
         // Enable the new guided PTP planner.
@@ -1335,18 +1382,10 @@ void checkPlanningCancellation() {
             options.scene = snapshot;
         }
 
-        // Initial sampling settings.
-        options.guided_lift_m = 0.20;
-        options.guided_lateral_m = 0.08;
-
-        options.guided_position_tolerance_m = 0.025;
+        // Search budgets and spatial offsets come from transit.* parameters.
+        // Preserve the original orientation and seed-relative joint bounds.
         options.guided_orientation_tolerance_rad = 0.35;
-
         options.guided_joint_consistency_rad = 1.0;
-
-        options.guided_max_waypoints = 5;
-        options.guided_max_ik_calls = 50;
-        options.guided_max_ptp_calls = 12;
         auto planned = motion::planTransit(
             *move_group_,
             get_logger(),
@@ -2543,6 +2582,25 @@ void CutProfileServer::superviseHeight()
     if (!bad)
         return;
 
+    // STOP may report STOPPED if the torch monitor detects loss before firmware;
+    // newer firmware otherwise preserves its initiating ARC_UNSTABLE fault.
+    // Accept only that expected stopped state while completing entry shutdown;
+    // freshness, reference and session checks still run at their usual limits.
+    if(phase==HeightPhase::ENTRY_STOP && flange_entry_interrupted_ && !stale &&
+        !unreferenced && !session_changed && heightCommunicationValid(h,checked_at) &&
+        h.state=="FAULT" && (h.fault==9 || (h.fault==1 && height_stop_sent_)) &&
+        torch_controller_ && torch_controller_->hasFreshIO() && !torch_controller_->hasFault()) return;
+
+    // Firmware ARC_UNSTABLE (9) can arrive before the torch monitor's transfer
+    // grace expires. Recognize it only during the armed initial back-cut, with
+    // fresh corroborating transfer-low and an unchanged height session. Stop
+    // motion/output immediately; never absorb stale IO, session changes or any
+    // other height fault into the canned entry sequence.
+    if(phase==HeightPhase::CUT && !stale && !session_changed && h.referenced &&
+        heightCommunicationValid(h,checked_at) && h.state=="FAULT" && h.fault==9 &&
+        torch_controller_ && ((flange_entry_interrupted_ && torch_controller_->hasFreshIO() &&
+        !torch_controller_->hasFault()) || torch_controller_->interruptEntryArcLoss())) return;
+
     // Atomic with respect to explicit stop requests/recovery arming.
     const bool first =
         latchObservedMotionStop("height_fault_or_stale");
@@ -2591,7 +2649,7 @@ void CutProfileServer::superviseHeight()
 }
 
 CutProfileServer::MotionOutcome CutProfileServer::executeCut(
-    const motion::ExecutableCut& cut,
+    motion::ExecutableCut& cut,
     const std::shared_ptr<GoalHandleCutProfile> goal_handle,
     const std::string& source_plan_id)
 {
@@ -2671,6 +2729,12 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
     height_tracking_expected_.store(false);
     MotionOutcome outcome = MotionOutcome::FAILED;
     bool normal = false;
+    bool idle=false,homed=false;
+    flange_entry_interrupted_.store(false);flange_tail_active_.store(false);
+    torch.armEntryArcLoss(false);
+    for(unsigned attempt=0;attempt<2;++attempt) {
+    outcome=MotionOutcome::FAILED;
+    normal=false;bool tail_started=false,forward_completed=false;
     torch.setActiveSegment(cut.name);
     try {
         do {
@@ -2728,15 +2792,78 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
             }
 
             if(kerf_process_recording_) process_record.markDispatched();
-            outcome = executeMotion(cut.process.cut, goal_handle, cut.name + ": cut");
+            if(attempt==0 && cut.flange_backtrack) {
+                const bool retry_available=cut.flange_reentry_forward && !cut.flange_retry_used;
+                torch.armEntryArcLoss(retry_available);
+                RCLCPP_INFO(get_logger(),"[FLANGE ENTRY PHASE] feature=%s phase=back_cut retry_armed=%d",cut.name.c_str(),int(retry_available));
+                outcome=executeMotion(*cut.flange_backtrack,goal_handle,cut.name+": initial back-cut");
+                // Do not start the forward leg while transfer is already low
+                // at the reversal. The existing loss-grace monitor owns the
+                // event; this bounded wait does not extend that grace period.
+                if(outcome==MotionOutcome::SUCCESS && !flange_entry_interrupted_) {
+                    const auto until=HeightClock::now()+std::chrono::duration<double>(torch.transferLossGraceSeconds())+100ms;
+                    bool established=false;
+                    while(!canceled() && !torch.hasFault() && !flange_entry_interrupted_ && HeightClock::now()<until) {
+                        if(torch.completeEntryBacktrack()) {established=true;break;}
+                        std::this_thread::sleep_for(10ms);
+                    }
+                    if(!established) outcome=MotionOutcome::FAILED;
+                }
+                torch.armEntryArcLoss(false);
+                if(outcome==MotionOutcome::SUCCESS && !flange_entry_interrupted_ && !canceled() && !torch.hasFault()) {
+                    RCLCPP_INFO(get_logger(),"[FLANGE ENTRY PHASE] feature=%s phase=forward_traverse retry_armed=0",cut.name.c_str());
+                    outcome=executeMotion(*cut.flange_forward,goal_handle,cut.name+": forward traverse");
+                    forward_completed=outcome==MotionOutcome::SUCCESS;
+                } else {
+                    // Back-cut controller SUCCESS is not completion of the cut.
+                    // Arc loss can arrive with that result; preserve the entry
+                    // interruption for shutdown/re-entry, never enter the tail.
+                    outcome=MotionOutcome::FAILED;
+                    RCLCPP_INFO(get_logger(),"[FLANGE ENTRY PHASE] feature=%s phase=entry_shutdown entry_interrupted=%d forward_completed=0 tail_started=0; reentry evaluated after confirmed shutdown",cut.name.c_str(),int(flange_entry_interrupted_.load()));
+                }
+            } else {
+                const auto& path=attempt ? *cut.flange_reentry_forward : cut.process.cut;
+                if(attempt) {
+                    hb_robot_interfaces::msg::CutAxisTrajectory axis;
+                    axis.header.frame_id=move_group_->getRobotModel()->getModelFrame();axis.header.stamp=now();
+                    axis.cut_id=history.cut_id;axis.plan_id=source_plan_id;axis.feature_id=cut.name;
+                    axis.execution_version=execution_version_;axis.geometry_version=execution_state_.geometry_version;
+                    axis.pose_version=execution_state_.pose_version;axis.tcp_link=plasma_link_;
+                    axis.start_state=path.start_state_;axis.trajectory=path.trajectory_;
+                    if(cut.flange_tail) axis.trajectory=motion::spliceStoppedTrajectories(axis.trajectory,cut.flange_tail->trajectory_);
+                    axis.trajectory.joint_trajectory.header=axis.header;axis_trajectory_pub_->publish(axis);
+                    RCLCPP_INFO(get_logger(),"[FLANGE ENTRY PHASE] feature=%s phase=reentry_forward_only retry=1/1 retry_armed=0",cut.name.c_str());
+                }
+                outcome=executeMotion(path,goal_handle,cut.name+(attempt ? ": re-entry forward-only" : ": cut"));
+                forward_completed=outcome==MotionOutcome::SUCCESS;
+            }
+            if(forward_completed && outcome==MotionOutcome::SUCCESS && !flange_entry_interrupted_ &&
+                cut.flange_tail && !canceled() && !torch.hasFault()) {
+                tail_started=true;flange_tail_active_.store(true);
+                torch.armEntryArcLoss(true);
+                RCLCPP_INFO(get_logger(),"[FLANGE TAIL PHASE] feature=%s phase=cut_tail forward_completed=1 extension_mm=%.3f return=saved_endpoint; no restart on tail arc loss",cut.name.c_str(),1000*cut.parameters.flange_lead_out_m);
+                outcome=executeMotion(*cut.flange_tail,goal_handle,cut.name+": flange lead-out tail");
+                if(outcome==MotionOutcome::SUCCESS && !flange_entry_interrupted_) {
+                    const auto until=HeightClock::now()+std::chrono::duration<double>(torch.transferLossGraceSeconds())+100ms;
+                    bool established=false;
+                    while(!canceled() && !torch.hasFault() && !flange_entry_interrupted_ && HeightClock::now()<until) {
+                        if(torch.completeEntryBacktrack()) {established=true;break;}
+                        std::this_thread::sleep_for(10ms);
+                    }
+                    if(!established) outcome=MotionOutcome::FAILED;
+                }
+                torch.armEntryArcLoss(false);
+            }
             // Retain delayed joint samples during the existing shutdown wait.
             // Their source timestamps can still belong to the last cut segment.
-            normal = outcome == MotionOutcome::SUCCESS && !canceled() && !torch.hasFault();
+            normal = forward_completed && outcome == MotionOutcome::SUCCESS &&
+                !flange_entry_interrupted_ && !canceled() && !torch.hasFault();
         } while (false);
     } catch (const std::exception& e) {
         RCLCPP_ERROR(get_logger(), "Cut exception: %s", e.what());
     }
 
+    torch.armEntryArcLoss(false);
     // Recorder remains passive through shutdown; never join before output OFF.
     bool tracking_off = false;
     if (normal) {
@@ -2750,9 +2877,27 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
         stopHeightAsync();
     }
     const bool off = torch.requestShutdown(1500ms) == TorchCommandResult::CONFIRMED;
-    const bool idle = off && torch.finishCut();
-    process_record.requestStop(); // Stop before HOME/retract motion contributes poses.
-    bool homed = false;
+    idle = off && torch.finishCut();
+    if(!tail_started && !normal && attempt==0 && flange_entry_interrupted_ && cut.flange_reentry_forward &&
+        !cut.flange_retry_used && off && idle && !canceled() && !torch.hasFault()) {
+        // Consume before any reset/movement. Never transfer this retry to the
+        // BT's InspectKerf/PlanRecut cycle or automatically clear safety latches.
+        cut.flange_retry_used=true;
+        RCLCPP_WARN(get_logger(),"[FLANGE ENTRY RETRY] feature=%s retry=1/1 decision=forward_only_after_entry_arc_loss back_cut_success_required=0 forward_completed=%d tail_started=0 inspection_between_attempts=0",cut.name.c_str(),int(forward_completed));
+        if(prepareFlangeReentry(cut,source_plan_id,goal_handle)) {
+            flange_entry_interrupted_.store(false);
+            continue;
+        }
+    }
+    if(tail_started && (normal || flange_entry_interrupted_) && off && idle && !canceled() && !torch.hasFault()) {
+        if(prepareFlangeReentry(cut,source_plan_id,goal_handle,true)) {
+            outcome=MotionOutcome::SUCCESS;normal=true;tracking_off=true;
+            flange_entry_interrupted_.store(false);
+        } else {outcome=MotionOutcome::FAILED;normal=false;}
+    }
+    flange_tail_active_.store(false);
+    process_record.requestStop(); // Keep one evidence history across both entry attempts.
+    homed = false;
     if (normal && tracking_off && idle && !canceled()) {
         height_phase_.store(HeightPhase::RETURN);
         homed = returnHeightHomeAndWait(canceled);
@@ -2761,6 +2906,9 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
         torch.requestOutputOff();
         stopHeightAsync();
     }
+    break;
+    } // At most one conditional retry; inspection runs after this action ends.
+
     if(kerf_process_recording_) {
         try {kerf_process_pub_->publish(process_record.finish(true,outcome==MotionOutcome::SUCCESS));}
         catch(const std::exception& e) {RCLCPP_WARN(get_logger(),"[KERF PROCESS RECORD] %s",e.what());}
@@ -2775,10 +2923,10 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
 }
 
 
-    CutProfileServer::MotionOutcome CutProfileServer::executeCuttingPlan(const motion::ExecutablePlan& executable_plan_,
+    CutProfileServer::MotionOutcome CutProfileServer::executeCuttingPlan(motion::ExecutablePlan& executable_plan_,
                 const std::shared_ptr<GoalHandleCutProfile>goal_handle){
 
-        for (const auto& cut: executable_plan_.cuts){
+        for (auto& cut: executable_plan_.cuts){
             // Publish the stored executable (including relocalization/recut),
             // never reconstruct orientation from a nominal surface normal.
             hb_robot_interfaces::msg::CutAxisTrajectory axis_path;
@@ -2788,6 +2936,7 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
             axis_path.geometry_version=execution_state_.geometry_version;axis_path.pose_version=execution_state_.pose_version;
             axis_path.start_state=cut.process.cut.start_state_;
             axis_path.trajectory=cut.process.cut.trajectory_;
+            if(cut.flange_tail) axis_path.trajectory=motion::spliceStoppedTrajectories(axis_path.trajectory,cut.flange_tail->trajectory_);
             axis_path.header.frame_id=move_group_->getRobotModel()->getModelFrame();
             axis_path.header.stamp=now();
             if(!axis_path.trajectory.joint_trajectory.points.empty()) {
@@ -2833,6 +2982,12 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
                 return outcome;
             }
 
+            if(!process_enabled_ && cut.flange_tail) {
+                outcome=run(*cut.flange_tail,"tail (torch disabled)");
+                if(outcome!=MotionOutcome::SUCCESS) return outcome;
+                outcome=run(*cut.flange_tail_return,"tail return (torch disabled)");
+                if(outcome!=MotionOutcome::SUCCESS) return outcome;
+            }
             outcome = run(cut.process.retract,"retract");
             if(outcome != MotionOutcome::SUCCESS){
                 return outcome;
@@ -3873,7 +4028,18 @@ CutProfileServer::MotionOutcome CutProfileServer::executeCut(
 
             // Retain the requested process speed for local adaptation and residual reuse,
             // including plans created with relocalization disabled.
-            for(auto& cut:stored.executable.cuts) cut.parameters=cut_process_params_;
+            for (auto& cut : stored.executable.cuts) {
+                const auto segment = std::find_if(plan.segments.begin(), plan.segments.end(),
+                    [&](const auto& item) { return item.name == cut.name; });
+                if (segment == plan.segments.end())
+                    throw std::runtime_error("Missing process feature type for " + cut.name);
+                cut.parameters = motion::processParamsForFeature(
+                    cut_process_params_, segment->type, web_cut_speed_m_s_);
+                RCLCPP_INFO(get_logger(), "[CUT PROCESS PLAN] plan=%s feature=%s speed_source=%s cut_speed_m_s=%.6f (%.3f mm/s); retained for relocalization and recuts",
+                    id.c_str(), cut.name.c_str(),
+                    segment->type == hb_perception::ProfileCutFeatureType::Web ? "web_cut_speed_m_s" : "cut_speed_m_s",
+                    cut.parameters.cut_speed_m_s, 1000.0 * cut.parameters.cut_speed_m_s);
+            }
             if(relocalize_cut_) {
                 try {
                     stored.station=relocalizer_->planStation(stored.executable.cuts.front(),stored.geometry,
@@ -4893,14 +5059,18 @@ CutProfileServer::handleRecoveryCancel(
 
     void CutProfileServer::handleRecoveryAccepted(
         const std::shared_ptr<GoalHandleRecoverCut> goal)
+    { startRecoveryWorker(goal,false); }
+
+    void CutProfileServer::startRecoveryWorker(
+        const std::shared_ptr<GoalHandleRecoverCut> goal,bool saved_home_only)
     {
         if (recovery_worker_.joinable())
             recovery_worker_.join();
 
         recovery_worker_ = std::thread(
-            [this, goal] {
+            [this, goal, saved_home_only] {
                 try {
-                    recoverCut(goal);
+                    recoverCut(goal,saved_home_only);
                 } catch (const std::exception& e) {
                     requestRecoveryStop();
                     auto result =
@@ -5026,11 +5196,31 @@ void CutProfileServer::requestRecoveryStop()
             // A stationary recovery leg is a checked hold, not a controller goal
             // with a degenerate time parameterization.
             if(plan.trajectory_.joint_trajectory.points.size()==1) {
+                const auto began=std::chrono::steady_clock::now();
+                // Controller SUCCESS can precede the existing 300 ms quiet
+                // confirmation. Wait within the existing 3 s recovery budget.
+                while(!robotStationaryConfirmed(std::chrono::milliseconds(300))) {
+                    if(goal->is_canceling()) return MotionOutcome::CANCELED;
+                    if(cut_stop_requested_.load() || !safe()) {
+                        RCLCPP_ERROR(get_logger(),"[RECOVERY HOLD] phase=%s predicate=authorization_or_stop",phase.c_str());
+                        return MotionOutcome::FAILED;
+                    }
+                    if(std::chrono::steady_clock::now()-began>=std::chrono::seconds(3)) {
+                        RCLCPP_ERROR(get_logger(),"[RECOVERY HOLD] phase=%s predicate=stationary_confirmation_timeout wait_limit_ms=3000 quiet_required_ms=300",phase.c_str());
+                        return MotionOutcome::FAILED;
+                    }
+                    std::unique_lock<std::mutex> lock(robot_stationary_mutex_);
+                    robot_stationary_cv_.wait_for(lock,std::chrono::milliseconds(20));
+                }
                 const auto actual=move_group_->getCurrentState(1.0);
                 const auto target=getFinalState(plan);
                 if(!actual || actual->distance(target,actual->getJointModelGroup(planning_group_))>0.005 ||
-                    !robotStationaryConfirmed(std::chrono::milliseconds(300)) || !safe() || cut_stop_requested_)
+                    !robotStationaryConfirmed(std::chrono::milliseconds(300)) || !safe() || cut_stop_requested_ || goal->is_canceling()) {
+                    RCLCPP_ERROR(get_logger(),"[RECOVERY HOLD] phase=%s predicate=measured_pose_or_final_guard",phase.c_str());
                     return MotionOutcome::FAILED;
+                }
+                RCLCPP_INFO(get_logger(),"[RECOVERY HOLD] phase=%s predicate=confirmed elapsed_ms=%.1f quiet_required_ms=300 controller_goal=none",
+                    phase.c_str(),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count());
                 return MotionOutcome::SUCCESS;
             }
 
@@ -5156,7 +5346,7 @@ void CutProfileServer::finishRecoveryMotion()
 }
                 
     void CutProfileServer::recoverCut(
-        const std::shared_ptr<GoalHandleRecoverCut> goal)
+        const std::shared_ptr<GoalHandleRecoverCut> goal,bool saved_home_only)
             {
                 using Clock = std::chrono::steady_clock;
 
@@ -5211,7 +5401,7 @@ void CutProfileServer::finishRecoveryMotion()
                 auto& stored = it->second;
 
                 if (stored.cut_id != request->cut_id ||
-                    (!stored.consumed && !stored.localization_started) ||
+                    (!saved_home_only && !stored.consumed && !stored.localization_started) ||
                     stored.executable.cuts.size() != 1) {
                     fail("Invalid interrupted feature plan");
                     return;
@@ -5313,12 +5503,19 @@ void CutProfileServer::finishRecoveryMotion()
                     jmg, inspection_home_state_);
 
                 home.update();
-                const bool recover_to_station=bool(stored.station);
-                const bool reuse_cut_exit=stored.consumed && recover_to_station && stored.local_context.localized;
+                const bool recover_to_station=bool(stored.station) && !saved_home_only;
+                const bool reuse_cut_exit=stored.consumed && recover_to_station && cutContextReady(stored.local_context);
                 // A failed acquisition/adaptation has a station even without a
                 // committed correction. Copy identity before clearing stale fits.
-                const auto destination_context=stored.local_context.localized ? stored.local_context :
+                const auto destination_context=cutContextReady(stored.local_context) ? stored.local_context :
                     (stored.station ? stored.station->context : CutLocalContext{});
+                if(saved_home_only && stored.station &&
+                    (destination_context.cut_id!=stored.cut_id || destination_context.feature_id!=cut.name ||
+                     destination_context.context_id.empty() ||
+                     !hb_robot::recovery::sameVersions(destination_context.baseline,stored.versions) ||
+                     destination_context.baseline.cut_environment_id!=stored.versions.cut_environment_id)) {
+                    fail("Saved home route context does not match the selected feature/geometry");return;
+                }
                 auto destination=home;
                 const std::string destination_name=recover_to_station ? "saved_inspection_station" : inspection_home_state_;
                 if(recover_to_station) {
@@ -5346,6 +5543,7 @@ void CutProfileServer::finishRecoveryMotion()
                 std::optional<
                     moveit::planning_interface::
                         MoveGroupInterface::Plan> to_destination;
+                std::optional<CutRelocalizer::Plan> saved_home_baseline_check;
 
                 planning_scene::PlanningScenePtr recovery_parent;
                 {
@@ -5373,7 +5571,68 @@ void CutProfileServer::finishRecoveryMotion()
 
 
                 const bool already_at_station=recover_to_station && actual->distance(destination,jmg)<0.005;
-                if(already_at_station) {
+                if(saved_home_only) {
+                    // Deferral must finish at the configured global home before
+                    // selecting another feature. No planner fallback is allowed.
+                    std::vector<std::pair<std::string,CutRelocalizer::Plan>> routes;
+                    const auto hold=[&](const auto& state) {
+                        CutRelocalizer::Plan p;moveit::core::robotStateToRobotStateMsg(state,p.start_state_);
+                        auto& jt=p.trajectory_.joint_trajectory;jt.joint_names=jmg->getVariableNames();
+                        trajectory_msgs::msg::JointTrajectoryPoint point;state.copyJointGroupPositions(jmg,point.positions);
+                        point.velocities.assign(point.positions.size(),0);point.accelerations=point.velocities;
+                        jt.points={point};return p;
+                    };
+                    routes.emplace_back("already_at_home",hold(home));
+                    const auto append=[&](const std::string& name,const auto& path) {routes.emplace_back(name,path);};
+                    if(stored.station) {
+                        CutRelocalizer::Plan home_leg;home_leg.start_state_=destination_context.home_start;
+                        home_leg.trajectory_=destination_context.home_trajectory;
+                        append("saved_station_to_home",home_leg);
+                        if(cut.transit_out && cutContextReady(stored.local_context)) {
+                            try {
+                                const auto exit=motion::joinResidualPlans(*cut.transit_out,home_leg);
+                                append("saved_retract_station_home",exit);
+                                append("saved_retract_motion_station_home",motion::joinResidualPlans(cut.process.retract,exit));
+                            } catch(const std::exception& e) {RCLCPP_WARN(get_logger(),"[DEFER HOME ROUTE] suffix_join_rejected=%s",e.what());}
+                        }
+                        try {
+                            auto back=stored.station->to_station;
+                            back.trajectory_=motion::reverseStoppedTrajectory(back.trajectory_);
+                            auto start=getFinalState(stored.station->to_station);
+                            moveit::core::robotStateToRobotStateMsg(start,back.start_state_);
+                            append("saved_station_entry_reversed",back);
+                        } catch(const std::exception& e) {RCLCPP_WARN(get_logger(),"[DEFER HOME ROUTE] reverse_rejected=%s",e.what());}
+                    } else if(cut.transit_out) append("saved_cut_return_home",*cut.transit_out);
+                    for(const auto& candidate:routes) {
+                        const auto suffix=motion::savedReturnSuffix(candidate.second,*actual,home,jmg);
+                        if(!suffix) continue;
+                        auto timed=motion::retimeResidualTrajectory(*suffix,move_group_->getRobotModel(),planning_group_,plasma_link_,
+                            cut.parameters.retract_vel_m_s,transit_velocity_scaling_,transit_acceleration_scaling_);
+                        std::string why;
+                        auto nominal_guard=timed;
+                        if(stored.station && candidate.first.find("saved_retract")==0) {
+                            CutRelocalizer::Plan home_leg;home_leg.start_state_=destination_context.home_start;
+                            home_leg.trajectory_=destination_context.home_trajectory;
+                            // As in ordinary corrected-cut recovery, validate the
+                            // corrected exit locally and nominal station/home
+                            // legs conservatively, without mixing both meshes.
+                            nominal_guard=motion::joinResidualPlans(stored.station->exit_to_station,home_leg);
+                        }
+                        if(!motion::checkedJointPath(timed.trajectory_,recovery_scene,planning_group_,why) ||
+                            (stored.station && !relocalizer_->pathValid(nominal_guard,recovery_parent,stored.local_context,true))) {
+                            RCLCPP_WARN(get_logger(),"[DEFER HOME ROUTE] source=%s predicate=%s",candidate.first.c_str(),why.c_str());continue;
+                        }
+                        to_retract=hold(*actual);to_destination=std::move(timed);
+                        saved_home_baseline_check=std::move(nominal_guard);
+                        RCLCPP_INFO(get_logger(),"[DEFER HOME ROUTE] feature=%s plan=%s source=%s home=%s points=%zu planning=none approval=required",
+                            cut.name.c_str(),request->interrupted_plan_id.c_str(),candidate.first.c_str(),inspection_home_state_.c_str(),
+                            to_destination->trajectory_.joint_trajectory.points.size());
+                        break;
+                    }
+                    if(!to_destination) {
+                        fail("No saved home route matches the stopped joints and current scene; no replanning performed, feature not advanced");return;
+                    }
+                } else if(already_at_station) {
                     // A completed return or retried recovery is already at its destination.
                     // Preserve the same approval/stop/scene gates, but submit no motion.
                     to_retract=recovery_transit(*actual,*actual);
@@ -5458,7 +5717,7 @@ void CutProfileServer::finishRecoveryMotion()
                 copy->decoupleParent();
                 scene = copy;
             }
-            if(stored.local_context.localized) scene=localCutScene(scene,stored.local_context);
+            if(cutContextReady(stored.local_context)) scene=localCutScene(scene,stored.local_context);
             if (!prepareCuttingScene(scene)) {
                     fail("Recovery scene normalization failed");
                     return;
@@ -5473,7 +5732,7 @@ void CutProfileServer::finishRecoveryMotion()
 
             if (!recoveryPathValid(*to_retract, scene, planning_group_) ||
                 !recoveryPathValid(*to_destination, scene, planning_group_) ||
-                (stored.station && !already_at_station && !relocalizer_->pathValid(reuse_cut_exit ? stored.station->exit_to_station : *to_destination,recovery_parent,stored.local_context,true))) {
+                (stored.station && !already_at_station && !relocalizer_->pathValid(saved_home_baseline_check ? *saved_home_baseline_check : reuse_cut_exit ? stored.station->exit_to_station : *to_destination,recovery_parent,stored.local_context,true))) {
                 fail("Recovery trajectory collision/bounds validation failed");
                 return;
             }
@@ -5565,7 +5824,7 @@ void CutProfileServer::finishRecoveryMotion()
                 get_logger(),
                 "[CUT RECOVERY] Awaiting operator approval: "
                 "plan=%s route=%s",
-                request->interrupted_plan_id.c_str(),already_at_station ? "saved_station_hold (no motion)" :
+                request->interrupted_plan_id.c_str(),saved_home_only ? "saved_route_to_global_home (no replanning)" : already_at_station ? "saved_station_hold (no motion)" :
                 reuse_cut_exit ? "actual->corrected_retract->nominal_retract->saved_station" :
                 recover_to_station ? "actual->saved_station" : ("actual->retract->" + inspection_home_state_).c_str());
             const uint64_t stop_generation_before_approval = recovery_stop_generation;
@@ -5620,13 +5879,13 @@ void CutProfileServer::finishRecoveryMotion()
                 scene->decoupleParent();
             }
             const auto recovery_home_parent=scene;
-            if(stored.local_context.localized) scene=localCutScene(scene,stored.local_context);
+            if(cutContextReady(stored.local_context)) scene=localCutScene(scene,stored.local_context);
             if (!prepareCuttingScene(scene) ||
                 !scene->getWorld()->hasObject("wk_workpiece_collision") ||
                 scene->getWorld()->hasObject("inspection_workpiece") ||
                 !recoveryPathValid(*to_retract, scene, planning_group_) ||
                 !recoveryPathValid(*to_destination, scene, planning_group_) ||
-                (stored.station && !already_at_station && !relocalizer_->pathValid(reuse_cut_exit ? stored.station->exit_to_station : *to_destination,recovery_home_parent,stored.local_context,true))) {
+                (stored.station && !already_at_station && !relocalizer_->pathValid(saved_home_baseline_check ? *saved_home_baseline_check : reuse_cut_exit ? stored.station->exit_to_station : *to_destination,recovery_home_parent,stored.local_context,true))) {
                 fail("Recovery paths invalid after approval");
                 return;
             }

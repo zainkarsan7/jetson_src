@@ -20,3 +20,6 @@ float64 overlap
 # Exact original station-to-home leg, checked again before use.
 moveit_msgs/RobotState home_start
 moveit_msgs/RobotTrajectory home_trajectory
+# Explicit operator choice after a fit-quality rejection. localized stays false;
+# correction is identity and estimate/station/routes remain the nominal ones.
+bool nominal_fallback_approved

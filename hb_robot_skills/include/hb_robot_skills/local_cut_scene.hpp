@@ -9,6 +9,10 @@
 namespace hb_robot_skills {
 using CutLocalContext = hb_robot_interfaces::msg::CutLocalContext;
 
+inline bool cutContextReady(const CutLocalContext& c) {
+  return c.localized || c.nominal_fallback_approved;
+}
+
 inline bool localBaselineMatches(const CutLocalContext& c,
                                 const hb_robot::recovery::State& s) {
   return hb_robot::recovery::sameVersions(c.baseline, s) &&
@@ -35,6 +39,11 @@ inline planning_scene::PlanningScenePtr localCutScene(
   auto scene = baseline->diff();
   scene->decoupleParent();
   scene->getWorldNonConst()->removeObject("inspection_workpiece");
+  if(context.nominal_fallback_approved && (context.localized ||
+      context.context_id.empty() || context.feature_id.empty() ||
+      context.header.frame_id!=scene->getPlanningFrame() ||
+      !localCorrection(context).matrix().isApprox(Eigen::Matrix4d::Identity(),1e-10)))
+    throw std::invalid_argument("Invalid approved nominal fallback context");
   if (!scene->getWorld()->hasObject("wk_workpiece_collision"))
     throw std::runtime_error("Parent workpiece collision object missing");
   if (context.localized) {

@@ -21,6 +21,7 @@ find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(moveit_core REQUIRED)
+find_package(ompl REQUIRED)
 find_package(ur_msgs REQUIRED)
 find_package(shape_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
@@ -36,6 +37,7 @@ find_package(azure_kinect_ros2_driver_codex REQUIRED)
 include_directories(include)
 
 add_library(hb_motion
+  src/motion/ompl_simplification.cpp
   src/motion/transit_planner.cpp
   src/motion/cut_graph_planner.cpp
   src/motion/cut_candidate_graph.cpp
@@ -47,6 +49,7 @@ add_library(hb_motion
 
 target_include_directories(hb_motion
 PUBLIC 
+  ${OMPL_INCLUDE_DIRS}
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
 )
@@ -64,6 +67,7 @@ ament_target_dependencies(hb_motion
 target_link_libraries(hb_motion
 
 hb_robot_perception::hb_perception
+${OMPL_LIBRARIES}
 )
 
 add_executable(cut_debug_node src/cut_debug_node.cpp)
@@ -199,7 +203,7 @@ target_link_libraries(revalidate_workpiece_server hb_robot_perception::hb_percep
 
 add_executable(cut_profile_server
 src/cut_profile_server.cpp src/cut_recovery.cpp)
-target_sources(cut_profile_server PRIVATE src/cut_relocalizer.cpp src/relocalize_cut_action.cpp src/recut_reuse.cpp)
+target_sources(cut_profile_server PRIVATE src/cut_relocalizer.cpp src/cut_laser_station.cpp src/relocalize_cut_action.cpp src/recut_reuse.cpp src/flange_lead_in.cpp)
 ament_target_dependencies(cut_profile_server moveit_ros_planning)
 
 ament_target_dependencies(cut_profile_server
@@ -215,6 +219,7 @@ ament_target_dependencies(cut_profile_server
   moveit_ros_planning_interface
   visualization_msgs
   ur_msgs
+  hb_robot_baumer
 )
 
 target_link_libraries(cut_profile_server
@@ -269,6 +274,16 @@ if(BUILD_TESTING)
   set_tests_properties(profile_planning_client_test PROPERTIES ENVIRONMENT "ROS_LOCALHOST_ONLY=1;ROS_DOMAIN_ID=218" TIMEOUT 90)
   ament_target_dependencies(profile_scene_update_test rclcpp hb_robot_interfaces moveit_msgs Eigen3)
   set_tests_properties(profile_scene_update_test PROPERTIES ENVIRONMENT "ROS_LOCALHOST_ONLY=1;ROS_DOMAIN_ID=217" TIMEOUT 60)
+  ament_add_gtest(flange_lead_in_test test/flange_lead_in_test.cpp)
+  ament_add_gtest(flange_entry_io_test test/flange_entry_io_test.cpp)
+  ament_add_pytest_test(flange_phase_sequence_test test/test_flange_phase_sequence.py TIMEOUT 30)
+  ament_target_dependencies(flange_entry_io_test rclcpp ur_msgs hb_robot_interfaces)
+  set_tests_properties(flange_entry_io_test PROPERTIES ENVIRONMENT "ROS_LOCALHOST_ONLY=1;ROS_DOMAIN_ID=219" TIMEOUT 30)
+  ament_target_dependencies(flange_lead_in_test moveit_core moveit_msgs moveit_ros_planning_interface hb_robot_perception)
+  target_link_libraries(flange_lead_in_test hb_motion)
+  ament_add_gtest(ompl_simplification_test test/ompl_simplification_test.cpp)
+  ament_target_dependencies(ompl_simplification_test moveit_core moveit_msgs moveit_ros_planning_interface)
+  target_link_libraries(ompl_simplification_test hb_motion)
   ament_add_gtest(residual_trajectory_test test/residual_trajectory_test.cpp)
   ament_target_dependencies(residual_trajectory_test moveit_core moveit_msgs moveit_ros_planning_interface)
   ament_add_gtest(kerf_inprocess_test test/kerf_inprocess_test.cpp)
@@ -296,6 +311,8 @@ if(BUILD_TESTING)
   ament_target_dependencies(checked_joint_path_test moveit_core moveit_msgs moveit_ros_planning)
   ament_add_gtest(guided_transit_bridge_test test/guided_transit_bridge_test.cpp)
   ament_target_dependencies(guided_transit_bridge_test moveit_core moveit_msgs moveit_ros_planning_interface)
+  ament_add_gtest(stored_route_endpoints_test test/stored_route_endpoints_test.cpp)
+  ament_target_dependencies(stored_route_endpoints_test moveit_core moveit_msgs rclcpp)
   ament_add_gtest(kerf_axis_trajectory_test test/kerf_axis_trajectory_test.cpp)
   ament_target_dependencies(kerf_axis_trajectory_test moveit_core moveit_msgs moveit_ros_planning_interface hb_robot_interfaces tf2_eigen)
   target_link_libraries(kerf_axis_trajectory_test hb_motion hb_robot_perception::hb_perception)
@@ -329,6 +346,10 @@ if(BUILD_TESTING)
   ament_target_dependencies(laser_line_inspection_test hb_robot_interfaces hb_robot_baumer tf2_eigen
     sensor_msgs rclcpp visualization_msgs moveit_ros_planning_interface moveit_ros_planning moveit_core)
   target_link_libraries(laser_line_inspection_test hb_motion hb_robot_perception::hb_perception)
+  ament_add_gtest(inspection_laser_route_test test/inspection_laser_route_test.cpp)
+  ament_target_dependencies(inspection_laser_route_test hb_robot_interfaces hb_robot_baumer tf2_eigen
+    sensor_msgs rclcpp visualization_msgs moveit_ros_planning_interface moveit_ros_planning moveit_core)
+  target_link_libraries(inspection_laser_route_test hb_motion hb_robot_perception::hb_perception)
   ament_target_dependencies(kerf_depth_profile_test hb_robot_interfaces tf2_eigen sensor_msgs rclcpp visualization_msgs)
   target_link_libraries(kerf_depth_profile_test hb_robot_perception::hb_perception)
   find_package(ament_lint_auto REQUIRED)

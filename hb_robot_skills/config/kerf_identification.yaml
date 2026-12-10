@@ -1,6 +1,10 @@
 kerf_identification:
   ros__parameters:
     acceptance_threshold: 0.8
+    # Exclude only unlocated UNKNOWN end runs up to this distance, anchored by
+    # located KERF support after complete acquisition. Zero restores all recuts.
+    # Grey/unassessed is not a positive measurement or cut-through verification.
+    endpoint_unknown_max_m: 0.004
     bin_size_m: 0.002
     # Depth geometry locates the trace; RGB contrast is diagnostic, not a veto.
     # Set rgb to reproduce the legacy contrast-led locator.

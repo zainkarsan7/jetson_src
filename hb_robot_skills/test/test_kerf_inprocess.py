@@ -69,6 +69,23 @@ class LocalInferenceTests(unittest.TestCase):
         self.assertEqual(results[-1].bins[10].verdict,2)
         self.assertEqual(results[-1].bins[9].verdict,1)
         self.assertFalse(rclpy.ok())
+    def test_backcut_partial_process_reaches_serialized_verdict_and_overlay(self):
+        self.h.motion_finished=False;self.h.samples=self.h.samples[:6]
+        for i,sample in enumerate(self.h.samples):sample.tcp_position.x=-.04+.003-i*.0005
+        self.frames()
+        results,out,logs=self.call('laser',self.laser,enabled=TOPICS)
+        result=results[-1]
+        green=[b for b in result.bins if b.verdict==b.KERF]
+        self.assertGreater(len(green),0)
+        self.assertAlmostEqual(sum(b.s1-b.s0 for b in green)*.08,.0025)
+        self.assertAlmostEqual(min(b.s0 for b in green)*.08,.0005)
+        self.assertAlmostEqual(max(b.s1 for b in green)*.08,.003)
+        self.assertNotEqual(result.identification,'KERF')
+        self.assertTrue(all(abs(a.s1-b.s0)<1e-8 for a,b in zip(result.bins,result.bins[1:])))
+        self.assertIn('/inspect_cut_server/diagnostics/pixel_overlay/compressed',out)
+        self.assertTrue(any('KERF SPATIAL SUPPORT' in text for _,text in logs))
+        self.assertFalse(any(level=='warning' for level,_ in logs))
+        self.assertFalse(rclpy.ok())
     def test_no_image_trace_and_known_no_process_recut_full_line(self):
         self.h.arm_cut_requested=False;self.h.samples=[]
         self.ob.rgb.data=bytes([180])*(320*240*3)

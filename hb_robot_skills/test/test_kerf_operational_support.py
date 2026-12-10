@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace as O
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from kerf_operational_support import decide, process_coverage, laser_coverage, label, color, aligned_process_samples, ns
+from kerf_operational_support import decide, process_coverage, laser_coverage, label, color, aligned_process_samples, ns, refine_partial_support
 from kerf_surface_support import Config, rgb_trace
 
 def point(x=0.,y=0.,z=0.): return O(x=x,y=y,z=z)
@@ -28,6 +28,62 @@ def fixtures():
     return ob,h
 
 class OperationalTests(unittest.TestCase):
+    def test_partial_backcut_keeps_measured_portion_without_filling_the_bridge(self):
+        ob,h=fixtures();h.motion_finished=False
+        # 3 mm inboard -> 0.5 mm near the edge, then loss of transfer. At the
+        # original 2 mm bins, neither bin reaches the unchanged 80% threshold.
+        h.samples=h.samples[:6]
+        for i,s in enumerate(h.samples): s.tcp_position.x=.003-i*.0005
+        p,_=process_coverage([h],ob,40)
+        base=[dict(s0=i/40,s1=(i+1)/40) for i in range(40)]
+        g=[dict(g=1.,g_coverage=1.,_good=[(b['s0'],b['s1'])],_known=[(b['s0'],b['s1'])]) for b in base]
+        out=refine_partial_support(base,p,g)
+        good=[(b['s0']*.08,b['s1']*.08) for b in out if b['verdict']==1]
+        self.assertAlmostEqual(sum(b-a for a,b in good),.0025)
+        self.assertAlmostEqual(min(a for a,b in good),.0005)
+        self.assertAlmostEqual(max(b for a,b in good),.003)
+        self.assertNotEqual(out[0]['verdict'],1) # The unobserved edge is not invented.
+        self.assertAlmostEqual(out[0]['s1']*.08,.0005)
+        self.assertAlmostEqual(out[-1]['s1'],1.)
+        for a,b in zip(out,out[1:]): self.assertAlmostEqual(a['s1'],b['s0'])
+
+    def test_canned_entry_keeps_both_passes_but_does_not_invent_support_during_reentry(self):
+        ob,h=fixtures();template=deepcopy(h.samples[0]);h.samples=[]
+        positions=[(.003,True),(.002,True),(.001,True),(.001,False),(.002,False),(.004,False)]
+        positions += [(float(x),True) for x in np.linspace(.004,.080,77)]
+        for i,(x,on) in enumerate(positions):
+            sample=deepcopy(template);t=2+i*.1
+            sample.stamp=stamp(t);sample.joint_stamp=sample.io_stamp=stamp(t-.01)
+            sample.tcp_position.x=x
+            sample.output_on=sample.transfer=sample.cutting_state=on
+            h.samples.append(sample)
+        p,complete=process_coverage([h],ob,40)
+        self.assertTrue(complete)
+        self.assertAlmostEqual(sum(b['p'] for b in p)/40*.08,.078)
+        # A millimetre between first pierce and re-entry has only OFF evidence;
+        # successful forward cutting does not certify that bridge or the edge.
+        good=[span for b in p for span in b['_good']]
+        self.assertFalse(any(a<.004/.08 and b>.003/.08 for a,b in good))
+        self.assertFalse(any(a<.001/.08 for a,b in good))
+
+    def test_partial_process_without_local_gap_support_never_turns_green(self):
+        base=[dict(s0=0.,s1=1.)]
+        p=[dict(p=.78,p_coverage=1.,_good=[(0.,.78)],_known=[(0.,1.)])]
+        g=[dict(g=.2,g_coverage=1.,_good=[(.8,1.)],_known=[(0.,1.)])]
+        self.assertFalse(any(b['verdict']==1 for b in refine_partial_support(base,p,g)))
+        g[0]=dict(g=1.,g_coverage=1.,_good=[(0.,1.)],_known=[(0.,1.)])
+        out=refine_partial_support(base,p,g)
+        self.assertEqual([b['verdict'] for b in out],[1,2])
+        self.assertAlmostEqual(out[0]['s1'],.78)
+
+    def test_refined_prior_support_survives_only_outside_attempted_interval(self):
+        base=[dict(s0=0.,s1=1.)]
+        p=[dict(p=0.,p_coverage=0.)];g=[dict(g=0.,g_coverage=0.)]
+        prior=[dict(s0=.1,s1=.4,verdict=1)]
+        out=refine_partial_support(base,p,g,prior=prior,attempted=[(.2,.3)])
+        self.assertAlmostEqual(sum(b['s1']-b['s0'] for b in out if b['verdict']==1),.2)
+        self.assertTrue(all(b['verdict']!=1 for b in out if b['s0']>=.2 and b['s1']<=.3))
+
     def test_good_spatial_coverage_not_dwell(self):
         ob,h=fixtures();bins,complete=process_coverage([h],ob,40)
         self.assertTrue(complete);self.assertTrue(all(abs(b['p']-1)<1e-8 for b in bins))

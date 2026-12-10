@@ -55,7 +55,7 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
   std::set<std::string> scope(e.required_segments.begin(),e.required_segments.end()),seen;
   if(!e.use_kerf_support || scope.empty() || scope.size()!=e.required_segments.size() || scope.count(""))
     return fail("invalid_support_scope");
-  size_t unknown=0,negative=0,green=0,count=0;
+  size_t unknown=0,negative=0,green=0,count=0,unassessed=0;
   for(const auto& id:e.identifications) {
     if(!scope.count(id.feature_id) || !seen.insert(id.feature_id).second || id.cut_id!=e.cut_id ||
        id.geometry_version!=e.geometry_version || id.pose_version!=e.pose_version ||
@@ -63,8 +63,24 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
        id.source_plan_id.empty() || !id.source_execution_version ||
        !std::isfinite(id.acceptance_threshold) || id.acceptance_threshold<=.5 || id.acceptance_threshold>1.)
       return fail("support_identity_mismatch");
-    double end=0;
+    // UNKNOWN retains its evidence meaning. An explicit disposition can
+    // exclude a terminal run, never an interior bin or measured negative.
+    const auto excluded=[](const auto& b){return b.verdict==b.UNKNOWN && !b.trace_located &&
+        b.reason=="endpoint_unassessed_excluded";};
+    const auto anchor=[&](const auto& b){return b.verdict==b.KERF && b.trace_located &&
+        fraction(b.process_support) && fraction(b.gap_support) &&
+        b.process_support>=id.acceptance_threshold-1e-9 && b.gap_support>=id.acceptance_threshold-1e-9;};
+    std::set<size_t> endpoint_bins;
+    if(id.laser_complete && id.process_complete && id.frames>=3) {
+      size_t lo=0,hi=id.bins.size();
+      while(lo<hi && excluded(id.bins[lo])) ++lo;
+      if(lo<hi && anchor(id.bins[lo])) for(size_t i=0;i<lo;++i) endpoint_bins.insert(i);
+      while(hi>lo && excluded(id.bins[hi-1])) --hi;
+      if(hi>lo && anchor(id.bins[hi-1])) for(size_t i=hi;i<id.bins.size();++i) endpoint_bins.insert(i);
+    }
+    double end=0;size_t bin_index=0;
     for(const auto& b:id.bins) {
+      const auto index=bin_index++;
       Interval interval;interval.segment_id=id.feature_id;interval.s0=b.s0;interval.s1=b.s1;
       if(!validInterval(interval)||std::abs(b.s0-end)>1e-8 ||
          !fraction(b.process_coverage)||!fraction(b.gap_coverage) ||
@@ -81,6 +97,7 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
       // Keep the measured P/G and enum intact. Only the workflow disposition
       // changes: every bin not established as green becomes a candidate.
       if(accepted && b.verdict==b.KERF) {++green;continue;}
+      if(endpoint_bins.count(index) && !accepted && !rejected) {++unassessed;continue;}
       v.residuals.push_back(interval);
       if(rejected && b.verdict==b.NO_SUPPORT) ++negative;else ++unknown;
     }
@@ -91,8 +108,8 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
   v.status=v.residuals.empty()?State::KERF_ACCEPTED:State::RECUT_REQUIRED;
   v.reason="operational_kerf_support: bins="+std::to_string(count)+" kerf_bins="+std::to_string(green)+
       " no_support_bins="+std::to_string(negative)+" unknown_bins="+std::to_string(unknown)+
-      " recut_bins="+std::to_string(v.residuals.size())+
-      " policy=red_or_unknown through_thickness=NOT_ASSESSED";
+      " unassessed_endpoint_bins="+std::to_string(unassessed)+" recut_bins="+std::to_string(v.residuals.size())+
+      " policy=red_or_unknown_except_declared_unassessed_endpoints through_thickness=NOT_ASSESSED";
   return v;
 }
 // Pure evaluator: SUCCESS of a BT evaluator means evaluation ran, not separation.

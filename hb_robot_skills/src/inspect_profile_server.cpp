@@ -784,6 +784,9 @@ InspectProfileServer::planToState(
     //
     // false: stop exploring fallbacks once a
     // sufficiently good candidate is found.
+    planning_scene::PlanningScenePtr simplification_scene;
+    {planning_scene_monitor::LockedPlanningSceneRO locked(planning_scene_monitor_);
+      if(locked) {simplification_scene=locked->diff();simplification_scene->decoupleParent();}}
     return motion::planTransit(
         *move_group_,
         get_logger(),
@@ -807,7 +810,7 @@ InspectProfileServer::planToState(
                 plan.planning_time_=response.planning_time;
             }
             return moveit::core::MoveItErrorCode(response.error_code.val);
-        });
+        }, simplification_scene);
 }
 
 

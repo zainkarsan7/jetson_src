@@ -43,7 +43,7 @@ struct Scenario {
         "CutLocalizationReady","RelocalizeCut","ExecuteCut","FeatureReadyForInspection",
         "InspectKerf","ValidateKerf","KerfAccepted","ResidualDetected","PlanRecut",
         "AllActiveFeaturesAccepted","CutFeatureInterrupted","AwaitTorchFaultClear",
-        "RecoverCut","MarkFeatureRecoveryPendingInspection"}) {
+        "RecoverCut","ReturnDeferredFeatureHome","MarkFeatureRecoveryPendingInspection"}) {
       factory.registerSimpleAction(name,[this,name](BT::TreeNode&) {
         ++calls[name];
         if(name==fail) return Status::FAILURE;
@@ -113,6 +113,17 @@ TEST(ResidualLoop, BothEntryTreesReinspectAndRequireApprovalForEveryResidual) {
     EXPECT_EQ(s.calls["PlanCut"],recovered?0:1);
     EXPECT_EQ(s.calls["ExecuteCut"],recovered?0:1);
   }
+}
+
+TEST(DeferredReturn, DedicatedTreeCannotSelectOrInspectTheNextFeature) {
+  Scenario s(true);auto tree=s.factory.createTree("DeferredFeatureReturn");
+  EXPECT_EQ(tree.tickRoot(),Status::SUCCESS);
+  EXPECT_EQ(s.calls["AwaitTorchFaultClear"],1);EXPECT_EQ(s.calls["ReturnDeferredFeatureHome"],1);
+  EXPECT_EQ(s.calls["SelectRecoveryFeature"],0);EXPECT_EQ(s.calls["InspectKerf"],0);
+  Scenario blocked(true);blocked.fail="AwaitTorchFaultClear";
+  auto failed=blocked.factory.createTree("DeferredFeatureReturn");
+  EXPECT_EQ(failed.tickRoot(),Status::FAILURE);
+  EXPECT_EQ(blocked.calls["ReturnDeferredFeatureHome"],0);EXPECT_EQ(blocked.calls["SelectRecoveryFeature"],0);
 }
 
 TEST(ResidualLoop, InitiallyAcceptedFeatureDoesNotRequestRecut) {

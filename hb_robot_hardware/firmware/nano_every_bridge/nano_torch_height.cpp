@@ -195,6 +195,17 @@ void startMove(
   state = s;
 }
 
+// Saturation is a stationary tracking hold, not an aborted cut. Keep the
+// authorization and arc supervision live so an inward correction can resume.
+// Called only from the ISR; no pulse may be emitted beyond either bound.
+void holdTrackingAtLimit() {
+  rate = 0;
+  targetRate = 0;
+  phase = 0;
+  trackingProgressValid = false;
+  state = HOLD;
+}
+
 void superviseAxis() {
   static uint8_t onCount = 0;
   static uint8_t offCount = 0;
@@ -361,7 +372,7 @@ void superviseAxis() {
 
     if ((correction > 0 && position >= trackHigh) ||
         (correction < 0 && position <= trackLow)) {
-      fail(TRACK_LIMIT);
+      holdTrackingAtLimit();
       return;
     }
 
@@ -450,7 +461,8 @@ ISR(TCB1_INT_vect) {
         -((int32_t)cfg[RET] + (int32_t)cfg[DIVE]);
 
     if (direction < 0 && position <= lower) {
-      fail(state == TRACK ? TRACK_LIMIT : SEARCH_END);
+      if (state == TRACK) holdTrackingAtLimit();
+      else fail(SEARCH_END);
       return;
     }
 
@@ -463,7 +475,7 @@ ISR(TCB1_INT_vect) {
   if (state == TRACK &&
       ((direction > 0 && position >= trackHigh) ||
        (direction < 0 && position <= trackLow))) {
-    fail(TRACK_LIMIT);
+    holdTrackingAtLimit();
     return;
   }
 

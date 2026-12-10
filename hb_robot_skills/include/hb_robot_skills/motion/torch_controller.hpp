@@ -212,6 +212,7 @@ class TorchController{
             RCLCPP_INFO(node_.get_logger(),"[TORCH IGNITION REQUEST] %s",
                         diagnosticLocked().c_str());
             state_ = State::IGNITING;
+            entry_loss_armed_=false;entry_loss_pending_=false;
             telemetry_.command_on = true;
         }
         const auto result = setTorchEnabled(true, timeout, canceled);
@@ -287,6 +288,38 @@ class TorchController{
        std::lock_guard<std::mutex> lock(mutex_);
        fault_callback_ = std::move(callback);
        
+    }
+
+    // Only the explicitly dispatched initial flange back-cut may consume an
+    // arc-loss event locally. It still shuts down immediately; all IO/command
+    // failures retain their ordinary FAULT path and unchanged deadlines.
+    void setEntryLossCallback(std::function<void()> callback) {
+        std::lock_guard<std::mutex> lock(mutex_);entry_loss_callback_=std::move(callback);
+    }
+    double transferLossGraceSeconds() const noexcept { return config_.transfer_loss_grace_s; }
+    void armEntryArcLoss(bool enabled) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entry_loss_armed_=enabled && state_==State::CUTTING;
+        if(entry_loss_armed_) entry_loss_pending_=false;
+    }
+    bool completeEntryBacktrack() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(state_!=State::CUTTING || !freshLocked() ||
+            telemetry_.transfer_detected!=std::optional<bool>(true)) return false;
+        entry_loss_armed_=false;
+        return true;
+    }
+    bool interruptEntryArcLoss() {
+        std::function<void()> callback;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if(entry_loss_pending_ && state_==State::SHUTTING_DOWN && freshLocked()) return true;
+            if(!entry_loss_armed_ || state_!=State::CUTTING || !freshLocked() ||
+                telemetry_.transfer_detected!=std::optional<bool>(false)) return false;
+            acceptEntryLossLocked();callback=entry_loss_callback_;
+        }
+        if(callback) callback();
+        return true;
     }
     
 
@@ -396,6 +429,15 @@ class TorchController{
       
     
     private:
+
+    void acceptEntryLossLocked() {
+        entry_loss_armed_=false;entry_loss_pending_=true;
+        telemetry_.command_on=false;state_=State::SHUTTING_DOWN;
+        RCLCPP_WARN(node_.get_logger(),
+            "[FLANGE BACK-CUT ARC LOSS] process interruption; stopping for one checked forward-only re-entry; not evidence of edge severance");
+    }
+    bool entry_loss_armed_=false,entry_loss_pending_=false;
+    std::function<void()> entry_loss_callback_;
 
     void sendUnconfirmedOff(const char* source) {
         if (!io_client_->service_is_ready()) {
@@ -714,6 +756,7 @@ class TorchController{
 
     void monitor(){
         FaultCallback callback;
+        std::function<void()> entry_callback;
         std::string reason;
         {
             std::lock_guard<std::mutex>lock(mutex_);
@@ -733,7 +776,9 @@ class TorchController{
                         transfer_lost_since_ = now;
                     }
                     if(now- *transfer_lost_since_ >= std::chrono::duration<double>(config_.transfer_loss_grace_s)){
-                        latchFaultLocked("arc lost during cut");
+                        if(entry_loss_armed_) {
+                            acceptEntryLossLocked();entry_callback=entry_loss_callback_;
+                        } else latchFaultLocked("arc lost during cut");
                     }
                 }
                 else{
@@ -750,6 +795,7 @@ class TorchController{
         if(callback){
                 callback(reason);
             }
+        if(entry_callback) entry_callback();
 
     }
 

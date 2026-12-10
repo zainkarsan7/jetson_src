@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <set>
+#include <tuple>
 #include <urdf_parser/urdf_parser.h>
 #include <srdfdom/model.h>
 #include "hb_robot_skills/motion/guided_transit_bridge.hpp"
@@ -154,4 +156,38 @@ TEST_F(GuidedTransitBridgeTest, DeadlineWithoutValidatedBridgeReturnsNoRoute) {
     ++calls; throw PlanningInterrupted(PlanningInterrupted::Reason::Deadline,"bridge");
   },[&](const auto& p){return assemble(p);},selected);
   EXPECT_FALSE(result); EXPECT_EQ(calls,1); EXPECT_TRUE(selected.empty());
+}
+
+TEST(GuidedSampling, BothLateralDirectionsAreVisitedBeforeSmallIkBudgetExpires) {
+  const auto center=guidedSampleFactors(0,true);
+  const auto left=guidedSampleFactors(1,true);
+  const auto right=guidedSampleFactors(2,true);
+  EXPECT_DOUBLE_EQ(center.lateral,0.0);
+  EXPECT_DOUBLE_EQ(left.lateral,1.0);
+  EXPECT_DOUBLE_EQ(right.lateral,-1.0);
+  EXPECT_DOUBLE_EQ(center.alpha,left.alpha);
+  EXPECT_DOUBLE_EQ(center.alpha,right.alpha);
+  EXPECT_DOUBLE_EQ(center.lift,left.lift);
+}
+
+TEST(GuidedSampling, InterleavingRetainsAllOriginalPositions) {
+  using Key=std::tuple<double,double,double>;
+  std::set<Key> original,interleaved;
+  for(unsigned i=0;i<27;++i) {
+    const auto a=guidedSampleFactors(i,false),b=guidedSampleFactors(i,true);
+    original.emplace(a.alpha,a.lift,a.lateral);
+    interleaved.emplace(b.alpha,b.lift,b.lateral);
+  }
+  EXPECT_EQ(original.size(),27u);
+  EXPECT_EQ(original,interleaved);
+}
+
+TEST_F(GuidedTransitBridgeTest, ConfiguredBridgeBudgetsReachBothFallbackPlanners) {
+  std::vector<double> budgets;std::string selected;
+  const auto result=selectGuidedSamplingBridge(4,[&](const auto& choice)->std::optional<MoveGroup::Plan> {
+    budgets.push_back(choice.time_s);
+    return {};
+  },[&](const auto& p){return assemble(p);},selected,4.0,5.0);
+  EXPECT_FALSE(result);
+  EXPECT_EQ(budgets,(std::vector<double>{4.0,5.0}));
 }

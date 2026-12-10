@@ -96,6 +96,8 @@ TEST(GoalAdmission, DeferralRetainsLedgerWithoutBlockingUncutFeatures) {
   auto c=liveAdmission();c->independent_batch=true;c->recovery_feature="top";c->execution_uncertain=true;
   c->feature_plans.push_back({"top","old",Context::FeaturePlanEntry::Status::RecoveredPendingInspection,""});
   c->feature_recovery["top"].original_executed=true;c->feature_recovery["top"].last_motion_epoch=42;
+  EXPECT_FALSE(deferInspectionFeature(c));
+  c->recovery_home_reached=true;
   EXPECT_TRUE(deferInspectionFeature(c));EXPECT_FALSE(c->execution_uncertain);
   EXPECT_EQ(c->feature_recovery["top"].last_motion_epoch,42u);
   EXPECT_EQ(c->feature_plans.front().status,Context::FeaturePlanEntry::Status::Deferred);
@@ -217,6 +219,87 @@ TEST(LocalCutRecovery, UnconfirmedHomeCannotResetUncutFeature) {
   auto c=interruptedLocalFeature();c->recovery_home_reached=false;
   EXPECT_FALSE(markFeatureRecovered(c));EXPECT_TRUE(c->batch_interrupted);
   EXPECT_EQ(c->feature_plans.front().status,Context::FeaturePlanEntry::Status::Interrupted);
+}
+
+TEST(FeatureDeferral, ContainmentIsRequiredButSuccessfulRecoveryIsNot) {
+  auto c=interruptedLocalFeature();c->recovery_home_reached=false;
+  for(const auto* outcome:{"RECOVERY_REQUIRED","NEEDS_INSPECTION","PAUSED"}) {
+    EXPECT_TRUE(canDeferSelectedFeature(c,outcome,true,false,false));
+    EXPECT_FALSE(canDeferSelectedFeature(c,outcome,false,false,false));
+    EXPECT_FALSE(canDeferSelectedFeature(c,outcome,true,true,false));
+    EXPECT_FALSE(canDeferSelectedFeature(c,outcome,true,false,true));
+  }
+  EXPECT_FALSE(canDeferSelectedFeature(c,"RECOVERING",false,false,false));
+  EXPECT_FALSE(canDeferSelectedFeature(c,"CANCELED_SAFE",true,false,false));
+  c->cancellation_waiters.push_back([]{return false;});
+  EXPECT_FALSE(canDeferSelectedFeature(c,"RECOVERY_REQUIRED",true,false,false));
+  EXPECT_FALSE(deferInspectionFeature(c));
+}
+
+TEST(FeatureDeferral, TwoFlangeDeferralsSelectWebAndKeepInterruptedHistory) {
+  using Status=Context::FeaturePlanEntry::Status;
+  auto c=liveAdmission();c->independent_batch=true;c->cut_id="cut";
+  c->required_segments={"top_flange","bottom_flange","left_web"};
+  for(const auto& name:c->required_segments) {
+    c->feature_plans.push_back({name,name+"_plan",Status::Ready,""});
+    c->feature_recovery[name].original_plan_id=name+"_plan";
+  }
+  c->recovery_feature="top_flange";c->feature_plans[0].status=Status::RecoveredPendingInspection;
+  c->feature_recovery["top_flange"].original_executed=true;
+  c->feature_recovery["top_flange"].last_motion_epoch=42;
+  EXPECT_FALSE(deferInspectionFeature(c));c->recovery_home_reached=true;
+  ASSERT_TRUE(deferInspectionFeature(c));ASSERT_TRUE(selectRecoveryFeature(c));
+  EXPECT_EQ(c->recovery_feature,"bottom_flange");EXPECT_EQ(c->plan_id,"bottom_flange_plan");
+  // Reproduce an interrupted pre-cut station transit, with failed/unavailable recovery.
+  c->batch_interrupted=true;c->execution_uncertain=true;c->plan_id.clear();
+  c->interrupted_feature_id="bottom_flange";c->interrupted_plan_id="bottom_flange_plan";
+  c->feature_plans[1].status=Status::Interrupted;
+  auto& bottom=c->feature_recovery["bottom_flange"];
+  bottom.interrupted=true;bottom.localization_interrupted=true;bottom.localization_source_plan="bottom_flange_plan";
+  ASSERT_TRUE(knownInterruptedFeature(c));EXPECT_FALSE(deferInspectionFeature(c));
+  c->recovery_home_reached=true;ASSERT_TRUE(deferInspectionFeature(c));
+  EXPECT_TRUE(bottom.interrupted);EXPECT_TRUE(bottom.localization_interrupted);
+  EXPECT_FALSE(bottom.original_executed);EXPECT_EQ(bottom.last_motion_epoch,0u);
+  EXPECT_FALSE(c->batch_interrupted);EXPECT_FALSE(c->execution_uncertain);
+  EXPECT_TRUE(c->interrupted_feature_id.empty());EXPECT_TRUE(c->plan_id.empty());
+  ASSERT_TRUE(selectRecoveryFeature(c));
+  EXPECT_EQ(c->recovery_feature,"left_web");EXPECT_EQ(c->plan_id,"left_web_plan");
+  EXPECT_EQ(c->feature_plans[0].status,Status::Deferred);
+  EXPECT_EQ(c->feature_plans[1].status,Status::Deferred);
+  EXPECT_EQ(c->feature_recovery["top_flange"].last_motion_epoch,42u);
+  EXPECT_FALSE(allFeaturesAccepted(c));
+}
+
+TEST(FeatureDeferral, InterruptedTargetWinsOverStaleSelectionAndCannotDeferTwice) {
+  auto c=interruptedLocalFeature(true);c->recovery_feature="stale_selection";
+  ASSERT_TRUE(deferInspectionFeature(c));
+  EXPECT_EQ(c->feature_plans.front().status,Context::FeaturePlanEntry::Status::Deferred);
+  EXPECT_EQ(c->feature_recovery.at("web").last_motion_epoch,42u);
+  EXPECT_TRUE(c->feature_recovery.at("web").interrupted);
+  EXPECT_FALSE(deferInspectionFeature(c));
+  EXPECT_FALSE(allFeaturesVerified(c));
+}
+
+TEST(FeatureDeferral, PendingReturnKeepsSelectedFeatureUntilConfirmedHome) {
+  auto c=interruptedLocalFeature(true);
+  c->recovery_home_reached=false;c->defer_home_pending=true;
+  c->defer_feature_id="web";c->defer_plan_id="adjusted";
+  EXPECT_FALSE(deferInspectionFeature(c));EXPECT_EQ(c->activePlanId(),"adjusted");
+  EXPECT_TRUE(c->batch_interrupted);EXPECT_TRUE(c->defer_home_pending);
+  c->recovery_home_reached=true;c->defer_feature_id="other";
+  EXPECT_FALSE(deferInspectionFeature(c));
+  c->defer_feature_id="web";ASSERT_TRUE(deferInspectionFeature(c));
+  EXPECT_FALSE(c->defer_home_pending);EXPECT_TRUE(c->defer_plan_id.empty());
+  EXPECT_EQ(c->feature_recovery.at("web").last_motion_epoch,42u);
+}
+
+TEST(FeatureDeferral, ActivePlanLogRetainsExecutedAndInterruptedPlanIdentity) {
+  auto c=interruptedLocalFeature(true);c->recovery_feature="web";
+  EXPECT_EQ(c->activePlanId(),"adjusted");
+  c->batch_interrupted=false;c->executed_inspection_geometry["web"].source_plan_id="executed_recut";
+  EXPECT_EQ(c->activePlanId(),"executed_recut");
+  c->plan_id="next_pending";EXPECT_EQ(c->activePlanId(),"next_pending");
+  c->plan_id.clear();c->executed_inspection_geometry.clear();EXPECT_EQ(c->activePlanId(),"adjusted");
 }
 
 TEST(LocalCutRecovery, LateSuccessDuringCancellationStillHasReturnHomeLineage) {
@@ -368,4 +451,16 @@ TEST(KerfOperationalVerdict, NegativeBinsSurviveUnknownNeighborsAndStaySeparateA
   auto intervals=recovery::repairIntervals(v.residuals);ASSERT_EQ(intervals.size(),2u);
   EXPECT_DOUBLE_EQ(intervals[0].s0,0.);EXPECT_DOUBLE_EQ(intervals[0].s1,.6);
   EXPECT_DOUBLE_EQ(intervals[1].s0,.8);EXPECT_DOUBLE_EQ(intervals[1].s1,1.);
+}
+
+TEST(LocalCutRecovery, ExplicitNominalFallbackIsAcceptedButUnapprovedStationIsNot) {
+  auto c=interruptedLocalFeature();c->batch_interrupted=false;c->execution_uncertain=false;
+  c->plan_id="nominal";c->recovery_feature="web";
+  Relocalize::Result result;result.success=true;result.plan_id="global_approved";
+  auto& measured=result.local_context;measured.context_id="station";
+  measured.source_plan_id="nominal";measured.cut_id=c->cut_id;measured.feature_id="web";measured.baseline=c->state;
+  measured.localized=false;measured.nominal_fallback_approved=true;
+  EXPECT_TRUE(applyLocalCutResult(c,result));
+  EXPECT_EQ(c->plan_id,"global_approved");EXPECT_FALSE(c->local_contexts.at("web").localized);
+  EXPECT_TRUE(c->local_contexts.at("web").nominal_fallback_approved);
 }

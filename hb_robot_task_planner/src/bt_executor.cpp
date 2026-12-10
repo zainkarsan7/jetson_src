@@ -128,6 +128,8 @@ struct Context {
     bool recovery_station_reached = false;
     bool recovery_admitted = false; // Set only by the contained session command.
     bool recovery_goal_sent = false;
+    bool defer_home_pending = false;
+    std::string defer_feature_id, defer_plan_id;
 
 
 
@@ -274,6 +276,17 @@ struct Context {
 void clearSelectedFeature() {
     plan_id.clear();
     preparing_candidate = false;
+}
+
+std::string activePlanId() const {
+    if(defer_home_pending) return defer_plan_id;
+    if (!plan_id.empty()) return plan_id;
+    if (batch_interrupted && !interrupted_plan_id.empty()) return interrupted_plan_id;
+    const auto executed_geometry=executed_inspection_geometry.find(recovery_feature);
+    if (executed_geometry!=executed_inspection_geometry.end()) return executed_geometry->second.source_plan_id;
+    const auto entry=std::find_if(feature_plans.begin(),feature_plans.end(),
+        [&](const auto& f){return f.feature_id==recovery_feature;});
+    return entry==feature_plans.end()?std::string{}:entry->plan_id;
 }
 
 };
@@ -777,9 +790,9 @@ public:
 private:
   BT::NodeStatus check() {
     const auto state=context_->snapshot();
-    if (!context_->recovery_admitted || !context_->independent_batch ||
-        !context_->batch_interrupted || context_->interrupted_plan_id.empty() ||
-        context_->interrupted_feature_id.empty()) {
+    const bool deferred_return=context_->defer_home_pending && !context_->defer_plan_id.empty() && !context_->defer_feature_id.empty();
+    const bool interrupted=context_->batch_interrupted && !context_->interrupted_plan_id.empty() && !context_->interrupted_feature_id.empty();
+    if (!context_->recovery_admitted || !context_->independent_batch || (!deferred_return && !interrupted)) {
       context_->last_error="No contained interrupted feature admitted for recovery";
       onHalted();
       return BT::NodeStatus::FAILURE;
@@ -1133,7 +1146,7 @@ int main(int argc, char** argv) {
   const double pos_tol =
       node->declare_parameter("pos_tol", 0.01);
   const double ang_tol =
-      node->declare_parameter("ang_tol", 0.3);
+      node->declare_parameter("ang_tol", 0.15);
 
 
   hb_robot::IsolatedCallbackNode task_state_receiver(*node, "_task_state_receiver");
@@ -1777,6 +1790,23 @@ int main(int argc, char** argv) {
         return true;
     };
 
+  registerAction<RecoverCut>(factory,"ReturnDeferredFeatureHome",node,"recover_cut_to_home",
+      [=](RecoverCut::Goal& goal) {
+        const auto state=context->snapshot();
+        if(!context->recovery_admitted || !context->defer_home_pending || context->defer_plan_id.empty() ||
+           context->defer_feature_id.empty() || !context->authorized(state) || !context->captured_scene ||
+           !recovery::sameVersions(state,*context->captured_scene) ||
+           state.cut_environment_id!=context->captured_scene->cut_environment_id) return false;
+        goal.cut_id=context->cut_id;goal.interrupted_plan_id=context->defer_plan_id;
+        goal.prefer_retract_endpoint=true;context->recovery_goal_sent=true;return true;
+      },[=](const RecoverCut::Result& result) {
+        context->recovery_home_reached=context->defer_home_pending && result.success && result.home_reached &&
+            !result.station_reached && !result.interrupted && !result.pose_revalidation_required;
+        RCLCPP_INFO(node->get_logger(),"[DEFER HOME RESULT] feature=%s plan=%s confirmed=%d: %s",
+            context->defer_feature_id.c_str(),context->defer_plan_id.c_str(),int(context->recovery_home_reached),result.message.c_str());
+        return context->recovery_home_reached;
+      },context);
+
   registerAction<Cut>(
       factory, "PlanCut", node, "cut_profile",
       [=](auto& goal) {
@@ -1879,9 +1909,10 @@ int main(int argc, char** argv) {
     RCLCPP_INFO(
       node->get_logger(),
       "ExecuteCut request: "
-      "plan_id=%s cut_id=%s "
+      "feature=%s plan_id=%s cut_id=%s "
       "authorized=%d versions_match=%d "
       "scene=%llu expected_scene=%llu",
+      context->recovery_feature.c_str(),
       context->plan_id.c_str(),
       context->cut_id.c_str(),
       context->authorized(state),
@@ -2238,10 +2269,11 @@ int main(int argc, char** argv) {
     std::shared_future<EscapeHandle::WrappedResult> containment_result;
     EscapeHandle::SharedPtr containment_handle;
     Clock::time_point containment_started{}, published_at{};
-    std::string last_published_outcome;
+    std::string last_published_outcome, last_published_reason, last_published_identity;
     const auto begin_containment = [&] {
       contained = false;
       context->recovery_admitted=false;
+      context->defer_home_pending=false;
       outcome = "CONTAINING";
       containment_started = Clock::now();
       containment_timeout_logged = false;
@@ -2295,26 +2327,33 @@ int main(int argc, char** argv) {
           } catch (const std::exception& error) { reason=error.what(); }
         } else reason="Inspection denied: contain/recover motion and restore matching geometry first";
       } else if (requested == 6) {
-        if (outcome=="NEEDS_INSPECTION" && contained && !cancel_requested &&
-            !containment_pending && context->cancellation_waiters.empty() &&
-            !context->batch_interrupted && inspection_pending() && matching_geometry()) {
+        const auto deferred=context->batch_interrupted ? context->interrupted_feature_id : context->recovery_feature;
+        const auto deferred_plan=context->activePlanId();
+        bool defer_accepted=false;
+        if (canDeferSelectedFeature(context,outcome,contained,cancel_requested,containment_pending)) {
           try {
             // Prepare the replacement flow before changing the ledger. Failed
             // XML loading must leave the operator's inspection target intact.
             load_recovery_trees();
-            auto continuation=std::make_unique<BT::Tree>(factory.createTree("RecoveredFeatureInspection"));
-            const auto deferred=context->recovery_feature;
+            auto continuation=std::make_unique<BT::Tree>(factory.createTree("DeferredFeatureReturn"));
             halt_workflows();
-            if (!deferInspectionFeature(context)) throw std::runtime_error("Feature is not eligible for deferral");
-            inspection_tree=std::move(continuation);
-            contained=allActiveFeaturesAccepted(context); // No new motion when nothing remains.
-            outcome="RUNNING";
-            reason="Deferred "+deferred+" as unverified; continuing remaining features";
+            if(deferred_plan.empty()) throw std::runtime_error("No saved plan identity for deferred return");
+            context->defer_home_pending=true;context->defer_feature_id=deferred;context->defer_plan_id=deferred_plan;
+            context->recovery_admitted=true;context->recovery_goal_sent=false;
+            context->recovery_home_reached=false;context->recovery_station_reached=false;
+            recovery_tree=std::move(continuation);
+            outcome="AWAITING_RECOVERY";
+            reason="Defer requested for "+deferred+"; return to global inspection home on saved route before advancing; recovery approval required";
             context->last_error.clear();
             context->first_action_timeout.clear();
-            RCLCPP_WARN(node->get_logger(),"[CUT DEFERRED] feature=%s; original and recut history retained",deferred.c_str());
+            defer_accepted=true;
+            RCLCPP_WARN(node->get_logger(),"[CUT DEFER HOME REQUEST] feature=%s plan=%s next_feature=blocked_until_home planning=saved_route_only approval=required",deferred.c_str(),deferred_plan.c_str());
           } catch (const std::exception& error) { reason=error.what(); }
-        } else reason="Deferral denied: requires NEEDS_INSPECTION, confirmed containment, recovered feature and matching live geometry";
+        } else reason="Deferral denied: requires a selected feature in NEEDS_INSPECTION, RECOVERY_REQUIRED or PAUSED, confirmed physical containment and no pending action cancellations";
+        RCLCPP_WARN(node->get_logger(),
+            "[TASK COMMAND] command=defer accepted=%d feature=%s plan=%s outcome=%s contained=%d pending_cancellations=%zu reason='%s'",
+            int(defer_accepted),deferred.c_str(),deferred_plan.c_str(),outcome.c_str(),int(contained),
+            context->cancellation_waiters.size(),reason.c_str());
       } else if (requested == 1) {
         if (outcome == "PAUSED" && contained && checkpointed && (!context->execution_uncertain || context->admission_paused) &&
             !context->batch_interrupted && !cancel_requested) {
@@ -2358,11 +2397,20 @@ int main(int argc, char** argv) {
           const auto status=recovery_tree->tickRoot();
           if (context->recovery_goal_sent) { outcome="RECOVERING"; contained=false; }
           if (status==BT::NodeStatus::SUCCESS) {
+            if(context->defer_home_pending) {
+              const auto feature=context->defer_feature_id,plan=context->defer_plan_id;
+              if(!deferInspectionFeature(context)) throw std::runtime_error("Deferred return did not confirm global home; next feature blocked");
+              start_inspection();contained=true;outcome="RUNNING";
+              reason="Returned to global inspection home; deferred "+feature+" as unverified; continuing remaining features";
+              context->last_error.clear();context->first_action_timeout.clear();
+              RCLCPP_WARN(node->get_logger(),"[CUT DEFERRED] feature=%s plan=%s home_confirmed=1; ledger retained, next feature may now be selected",feature.c_str(),plan.c_str());
+            } else {
             context->recovery_admitted=false;
             outcome=context->precut_recovered ? "RECOVERED_PRECUT" : "RECOVERED_PENDING_INSPECTION";
             contained=true; // OFF, height HOME, and a stationary verified recovery destination.
             reason=context->precut_recovered ? "Pre-cut recovery confirmed; original feature remains uncut" :
                 "Recovery confirmed; cut outcome still requires inspection";
+            }
           } else if (status==BT::NodeStatus::FAILURE) {
             reason=context->last_error.empty()?"Recovery failed; containing again":context->last_error;
             recovery_tree->haltTree();
@@ -2487,9 +2535,20 @@ int main(int argc, char** argv) {
           status.feature_recut_plan_ids.push_back(ledger.recut_plan_id);
         }
         status_pub->publish(status);
-        if (outcome != last_published_outcome)
-          RCLCPP_INFO(node->get_logger(), "[TASK SESSION] %s: %s", outcome.c_str(), reason.c_str());
+        const auto active_plan=context->activePlanId();
+        const auto identity=context->recovery_feature+"/"+active_plan+"/"+
+            context->interrupted_feature_id+"/"+context->interrupted_plan_id;
+        if (outcome != last_published_outcome || reason != last_published_reason || identity != last_published_identity)
+          RCLCPP_INFO(node->get_logger(),
+              "[TASK SESSION] %s: feature=%s plan=%s interrupted_feature=%s interrupted_plan=%s active_node=%s; %s",
+              outcome.c_str(),context->recovery_feature.empty()?"none":context->recovery_feature.c_str(),
+              active_plan.empty()?"none":active_plan.c_str(),
+              context->interrupted_feature_id.empty()?"none":context->interrupted_feature_id.c_str(),
+              context->interrupted_plan_id.empty()?"none":context->interrupted_plan_id.c_str(),
+              context->last_action.c_str(),reason.c_str());
         last_published_outcome = outcome;
+        last_published_reason = reason;
+        last_published_identity = identity;
         published_at = Clock::now();
       }
       std::this_thread::sleep_for(50ms);

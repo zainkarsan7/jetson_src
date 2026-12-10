@@ -1,4 +1,5 @@
 #include "hb_robot_skills/motion/transit_planner.hpp"
+#include "hb_robot_skills/motion/ompl_simplification.hpp"
 #include "hb_robot_skills/motion/checked_joint_path.hpp"
 #include "hb_robot_skills/motion/guided_transit_bridge.hpp"
 #include "hb_robot_skills/motion/planning_budget.hpp"
@@ -8,12 +9,14 @@
 #include <Eigen/Geometry>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <deque>
 #include <limits>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -71,6 +74,9 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
     unsigned ik_calls = 0;
     unsigned ptp_calls = 0;
     unsigned accepted_waypoints = 0;
+    unsigned ik_no_solution=0, ik_branch_rejected=0, ik_state_invalid=0;
+    unsigned ptp_failed=0, ptp_validation_rejected=0;
+    std::set<std::string> ik_invalid_examples;
 
     // --------------------------------------------------
     // 1. Small local helpers
@@ -257,11 +263,14 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
         if ((options.request_plan ? options.request_plan(group,plan) : group.plan(plan)) !=
             moveit::core::MoveItErrorCode::SUCCESS)
         {
+            ++ptp_failed;
             return std::nullopt;
         }
 
-        if (!validTrajectory(plan, from, to))
+        if (!validTrajectory(plan, from, to)) {
+            ++ptp_validation_rejected;
             return std::nullopt;
+        }
 
         return plan;
     };
@@ -353,6 +362,7 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
                 consistency,
                 options.guided_ik_timeout_s))
         {
+            ++ik_no_solution;
             continue;
         }
 
@@ -378,11 +388,20 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
             }
         }
 
-        if (!acceptable)
+        if (!acceptable) {
+            ++ik_branch_rejected;
             continue;
+        }
 
-        if (!validState(candidate))
+        if (!validState(candidate)) {
+            ++ik_state_invalid;
+            if(ik_invalid_examples.size()<3) {
+                std::string failure;
+                checkedStationaryState(candidate,options.scene,planning_group,failure);
+                ik_invalid_examples.insert(failure);
+            }
             continue;
+        }
 
         const double score = jointDifference(candidate, opposite);
 
@@ -445,26 +464,9 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
 
         // Try the central midpoint first, then bias
         // slightly toward either endpoint.
-        constexpr std::array<double, 3> alphas{
-            0.5, 0.3, 0.7
-        };
-
-        constexpr std::array<double, 3> lift_scales{
-            1.0, 1.5, 2.0
-        };
-
-        constexpr std::array<double, 3> lateral_scales{
-            0.0, 1.0, -1.0
-        };
-
-        const double alpha =
-            alphas[sample_index % alphas.size()];
-
-        const double lift =
-            options.guided_lift_m *
-            lift_scales[
-                (sample_index / alphas.size()) %
-                lift_scales.size()];
+        const auto factors=guidedSampleFactors(sample_index,options.guided_interleave_lateral_samples);
+        const double alpha=factors.alpha;
+        const double lift=options.guided_lift_m*factors.lift;
 
         const Eigen::Vector3d lifted_a =
             A.translation() + lift * da;
@@ -492,14 +494,8 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
         {
             lateral.normalize();
 
-            const double scale =
-                lateral_scales[
-                    (sample_index /
-                     (alphas.size() * lift_scales.size())) %
-                    lateral_scales.size()];
-
             sample +=
-                scale * options.guided_lateral_m * lateral;
+                factors.lateral * options.guided_lateral_m * lateral;
         }
 
         return sample;
@@ -704,6 +700,13 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
                 Plan bridge;
                 const auto code = options.request_plan ? options.request_plan(group, bridge) : group.plan(bridge);
                 PlanningBudgetScope::check("guided sampling bridge result");
+                if(code==moveit::core::MoveItErrorCode::SUCCESS) {
+                  auto bridge_options=options;
+                  // Whole-route allowances are applied by assemble(), not to
+                  // this middle leg in isolation.
+                  bridge_options.validate={};
+                  bridge=simplifyOmplTransit(bridge,planning_group,bridge_options,logger);
+                }
                 const bool valid = code == moveit::core::MoveItErrorCode::SUCCESS &&
                     validTrajectory(bridge, front, back);
                 RCLCPP_INFO(logger,
@@ -717,12 +720,24 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
                 if (whole) RCLCPP_INFO(logger, "[GUIDED BRIDGE ROUTE] whole_route_cost=%.3f points=%zu",
                     guidedRouteCost(*whole), whole->trajectory_.joint_trajectory.points.size());
                 return whole;
-            }, bridge_planner);
+            }, bridge_planner,options.guided_bridge_rrtconnect_time_s,options.guided_bridge_bitrrt_time_s);
     }
     if (!result) {
         RCLCPP_INFO(logger, "[GUIDED PTP] failed waypoints=%u IK=%u PTP=%u retained_front=%zu retained_back=%zu bridge_repair=%d",
             accepted_waypoints, ik_calls, ptp_calls, front_legs.size(), back_legs.size(),
             int(options.guided_sampling_bridge_enabled));
+        const char* stop_reason=ik_calls>=options.guided_max_ik_calls ? "ik_budget" :
+            ptp_calls>=options.guided_max_ptp_calls ? "ptp_budget" :
+            accepted_waypoints>=options.guided_max_waypoints ? "waypoint_budget" :
+            stagnant_samples>=12 ? "stagnation" : "route_validation";
+        RCLCPP_INFO(logger,
+            "[GUIDED SEARCH] stop=%s positions=%u ik_no_solution=%u ik_branch_rejected=%u ik_state_invalid=%u "
+            "ptp_failed=%u ptp_validation_rejected=%u limits={IK:%u PTP:%u waypoints:%u} elapsed_s=%.3f",
+            stop_reason,sample_index,ik_no_solution,ik_branch_rejected,ik_state_invalid,ptp_failed,ptp_validation_rejected,
+            options.guided_max_ik_calls,options.guided_max_ptp_calls,options.guided_max_waypoints,
+            std::chrono::duration<double>(Clock::now()-started).count());
+        for(const auto& failure:ik_invalid_examples)
+            RCLCPP_INFO(logger,"[GUIDED IK REJECTION] predicate=%s",failure.c_str());
         return {};
     }
     result->planning_time_ = std::chrono::duration<double>(Clock::now()-started).count();
@@ -747,6 +762,8 @@ std::optional<MoveGroup::Plan> planTransit(
 
     using Plan = MoveGroup::Plan;
 
+    static std::atomic<uint64_t> request_sequence{0};
+    const auto request_id=++request_sequence;
     struct Metrics {
         double total = 0.0;
         double max_joint = 0.0;
@@ -930,13 +947,14 @@ std::optional<MoveGroup::Plan> planTransit(
             if (compare_repaired_route) RCLCPP_INFO(logger,
                 "[TRANSIT COMPARE] direct=%s/%s code=%d result=planning_failed",
                 pipeline.c_str(), planner.c_str(), result.val);
-            RCLCPP_DEBUG(
+            RCLCPP_INFO(
                 logger,
-                "[TRANSIT TRY] %s/%s failed time=%.2fs",
-                pipeline.c_str(), planner.c_str(), elapsed_s);
+                "[TRANSIT TRY] request=%llu planner=%s/%s result=planning_failed code=%d elapsed_s=%.3f budget_s=%.3f",
+                static_cast<unsigned long long>(request_id),pipeline.c_str(),planner.c_str(),result.val,elapsed_s,planning_time);
             return false;
         }
 
+        if(pipeline=="ompl") candidate=simplifyOmplTransit(candidate,group.getName(),options,logger);
         auto metrics = score(candidate);
 
         if (!metrics) {
@@ -945,16 +963,16 @@ std::optional<MoveGroup::Plan> planTransit(
                 pipeline.c_str(), planner.c_str());
             RCLCPP_WARN(
                 logger,
-                "[TRANSIT TRY] %s/%s rejected by trajectory checks time=%.2fs; fallback eligible",
-                pipeline.c_str(), planner.c_str(), elapsed_s);
+                "[TRANSIT TRY] request=%llu planner=%s/%s result=validation_rejected elapsed_s=%.3f; fallback eligible",
+                static_cast<unsigned long long>(request_id),pipeline.c_str(),planner.c_str(),elapsed_s);
             return false;
         }
 
-        RCLCPP_DEBUG(
+        RCLCPP_INFO(
             logger,
-            "[TRANSIT TRY] %s/%s cost=%.2f max_joint=%.3f time=%.2fs",
-            pipeline.c_str(), planner.c_str(),
-            metrics->cost, metrics->max_joint, elapsed_s);
+            "[TRANSIT TRY] request=%llu planner=%s/%s result=valid cost=%.2f max_joint=%.3f elapsed_s=%.3f budget_s=%.3f",
+            static_cast<unsigned long long>(request_id),pipeline.c_str(),planner.c_str(),
+            metrics->cost,metrics->max_joint,elapsed_s,planning_time);
 
         ++successful;
         if (compare_repaired_route) RCLCPP_INFO(logger,
@@ -977,7 +995,7 @@ std::optional<MoveGroup::Plan> planTransit(
     };
 
     // 1. Fast, deterministic joint-space motion.
-    tryPlanner("pilz_industrial_motion_planner", "PTP", 2.0,1);
+    tryPlanner("pilz_industrial_motion_planner", "PTP", options.direct_ptp_time_s,1);
     if (!goodEnough() && options.guided_ptp_enabled)
         {
             GuidedPTPDiagnostics guided_info;
@@ -990,6 +1008,14 @@ std::optional<MoveGroup::Plan> planTransit(
 
             if (guided)
             {
+                // A repaired guided route can retain an unnecessarily high
+                // lifted waypoint even after its OMPL bridge was shortened.
+                // These are transit guides, not mandatory process waypoints:
+                // simplify the assembled route before comparing its cost.
+                if(guided_info.sampling_bridge_used) {
+                    RCLCPP_INFO(logger,"[OMPL SIMPLIFY SCOPE] assembled_guided_route; intermediate_guides=optional endpoints=fixed");
+                    *guided=simplifyOmplTransit(*guided,group.getName(),options,logger);
+                }
                 auto metrics = score(*guided);
                 compare_repaired_route = metrics && guided_info.sampling_bridge_used;
                 if(metrics)
@@ -1016,6 +1042,8 @@ std::optional<MoveGroup::Plan> planTransit(
     if (!goodEnough() || compare_repaired_route) {
         unsigned direct_choices = 0;
         for (const auto& choice : fallback) {
+            if(std::find(options.fallback_planners.begin(),options.fallback_planners.end(),choice.planner)==
+                options.fallback_planners.end()) continue;
             tryPlanner(
                 choice.pipeline,
                 choice.planner,
@@ -1073,7 +1101,8 @@ std::optional<MoveGroup::Plan> planTransit(
     MoveGroup& group, const rclcpp::Logger& logger,
     const moveit::core::RobotState& start_state, const moveit::core::RobotState& target_state,
     const TransitValidator& validate, bool compare_all_fallbacks,
-    const std::function<moveit::core::MoveItErrorCode(MoveGroup&, MoveGroup::Plan&)>& request_plan)
+    const std::function<moveit::core::MoveItErrorCode(MoveGroup&, MoveGroup::Plan&)>& request_plan,
+    const planning_scene::PlanningSceneConstPtr& simplification_scene)
 {
     using Plan = MoveGroup::Plan;
 
@@ -1233,6 +1262,13 @@ std::optional<MoveGroup::Plan> planTransit(
             return false;
         }
 
+        if(pipeline=="ompl" && simplification_scene) {
+            TransitPlannerOptions simplification;
+            simplification.scene=simplification_scene;simplification.validate=validate;
+            simplification.velocity_scaling=.05;simplification.acceleration_scaling=.01;
+            simplification.guided_check_step_rad=.01;
+            candidate=simplifyOmplTransit(candidate,group.getName(),simplification,logger);
+        }
         auto metrics = score(candidate);
 
         if (!metrics || (validate && !validate(candidate))) {

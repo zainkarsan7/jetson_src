@@ -17,6 +17,19 @@ struct GuidedBridgePlanner {
   unsigned attempts;
 };
 
+struct GuidedSampleFactors { double alpha, lift, lateral; };
+
+inline GuidedSampleFactors guidedSampleFactors(unsigned index, bool interleave_lateral) {
+  constexpr std::array<double,3> alphas{{0.5,0.3,0.7}};
+  constexpr std::array<double,3> lifts{{1.0,1.5,2.0}};
+  constexpr std::array<double,3> laterals{{0.0,1.0,-1.0}};
+  // Put both lateral signs within the first three positions. Previously a
+  // 50-call IK budget expired before position ten, the first lateral sample.
+  if (interleave_lateral)
+    return {alphas[(index/3)%3],lifts[(index/9)%3],laterals[index%3]};
+  return {alphas[index%3],lifts[(index/3)%3],laterals[(index/9)%3]};
+}
+
 // The same travel objective used by planTransit, evaluated on the WHOLE route,
 // including retained legs. A short bridge can still make a long overall detour.
 inline double guidedRouteCost(const MoveGroup::Plan& plan) {
@@ -106,11 +119,13 @@ inline std::optional<MoveGroup::Plan> assembleGuidedTransit(
 template<class Request, class Assemble>
 std::optional<MoveGroup::Plan> selectGuidedSamplingBridge(
     std::size_t retained_legs, Request request, Assemble assemble,
-    std::string& selected_planner) {
+    std::string& selected_planner, double rrtconnect_time_s = 2.0,
+    double bitrrt_time_s = 3.0) {
   selected_planner.clear();
   if (!retained_legs) return {}; // The outer portfolio already tries direct OMPL.
-  constexpr std::array<GuidedBridgePlanner, 2> planners{{
-      {"RRTConnectkConfigDefault", 2.0, 1}, {"BiTRRTkConfigDefault", 3.0, 3}}};
+  const std::array<GuidedBridgePlanner, 2> planners{{
+      {"RRTConnectkConfigDefault", rrtconnect_time_s, 1},
+      {"BiTRRTkConfigDefault", bitrrt_time_s, 3}}};
   std::optional<MoveGroup::Plan> best;
   double best_cost = std::numeric_limits<double>::infinity();
   for (const auto& choice : planners) {

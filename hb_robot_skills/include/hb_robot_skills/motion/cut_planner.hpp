@@ -131,6 +131,11 @@ struct CutProcessParams{
     double ignition_dwell_s = 0.5;
     double post_flow_s = 0.5;
     double cut_speed_m_s = 0.008;
+    double flange_lead_in_m = 0.008;
+    bool flange_back_cut_enabled = true;
+    double flange_back_cut_m = 0.008;
+    double flange_lead_out_m = 0.003;
+    double flange_retry_extra_inboard_m = 0.001;
     double approach_vel_m_s = 0.01;
     double retract_vel_m_s = 0.05;
     double speed_tol_fraction = 0.05;
@@ -155,6 +160,21 @@ struct ExecutableCut{
     // Present only for an explicit return to the initial/home state.
     std::optional<moveit::planning_interface::MoveGroupInterface::Plan> transit_out;
     CutProcessParams parameters;
+    // Keep the monotonic surface traverse for geometric residual extraction.
+    // The execution path can start inboard, reverse to the edge, then traverse.
+    std::optional<SegmentMotionPlan> canonical_process;
+    // Explicit phases distinguish loss on the initial back-cut from loss on
+    // the forward traverse. The conditional retry is previewed/checked before
+    // approval; it never backtracks and remains inside the retained feature.
+    std::optional<moveit::planning_interface::MoveGroupInterface::Plan> flange_backtrack;
+    std::optional<moveit::planning_interface::MoveGroupInterface::Plan> flange_forward;
+    std::optional<moveit::planning_interface::MoveGroupInterface::Plan> flange_reentry_forward;
+    double applied_flange_lead_in_m = 0.0;
+    double applied_flange_back_cut_m = 0.0;
+    double applied_flange_reentry_m = 0.0;
+    bool flange_retry_used = false;
+    bool flange_tail_eligible = true;
+    std::optional<moveit::planning_interface::MoveGroupInterface::Plan> flange_tail, flange_tail_return;
 };
 
 struct ExecutablePlan{

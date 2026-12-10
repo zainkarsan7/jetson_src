@@ -263,10 +263,10 @@ void CutProfileServer::executeStored(
   }
   if(stored.consumed) { finish("stored plan was already consumed"); return; }
   if(stored.superseded) { finish("stored plan was superseded by local adaptation"); return; }
-  if(stored.station && !stored.local_context.localized) {
+  if(stored.station && !cutContextReady(stored.local_context)) {
     finish("RelocalizeCut must complete before executing this feature");return;
   }
-  if(stored.local_context.localized && !localBaselineMatches(stored.local_context,taskStateFreshness().state)) {
+  if(cutContextReady(stored.local_context) && !localBaselineMatches(stored.local_context,taskStateFreshness().state)) {
     finish("Local context parent identity changed");return;
   }
 
@@ -282,6 +282,10 @@ void CutProfileServer::executeStored(
   }
   if(escape_busy_) { finish("escape_busy=1"); return; }
   cut_stop_requested_ = false;
+
+  stage = "flange_entry_preparation";
+  try { prepareFlangeLeadIns(stored); }
+  catch(const std::exception& e) {finish(e.what());return;}
 
   stage = "approval";
   if(require_plan_approval_) {
@@ -322,7 +326,7 @@ void CutProfileServer::executeStored(
   const bool post_permitted = taskPermitsExecution(&current);
   const bool post_versions = hb_robot::recovery::sameVersions(current, stored.versions);
   if(h->is_canceling() || !post_permitted || !post_versions ||
-      (stored.local_context.localized && !localBaselineMatches(stored.local_context,current))) {
+      (cutContextReady(stored.local_context) && !localBaselineMatches(stored.local_context,current))) {
     finish("canceled=" + std::to_string(h->is_canceling()) +
            " permitted=" + std::to_string(post_permitted) +
            " versions_match=" + std::to_string(post_versions) + " " +
@@ -395,7 +399,7 @@ void CutProfileServer::executeStored(
         validation_scene->decoupleParent();
     }
 
-    if(stored.local_context.localized)
+    if(cutContextReady(stored.local_context))
       validation_scene=localCutScene(validation_scene,stored.local_context);
     // Apply exactly the same normalization as the planner.
     if (!prepareCuttingScene(validation_scene)) {
@@ -533,7 +537,7 @@ void CutProfileServer::executeStored(
   const bool final_versions =
       hb_robot::recovery::sameVersions(current, immediately_before);
   if(h->is_canceling() || escape_busy_ || !final_permitted || !final_versions ||
-      (stored.local_context.localized && !localBaselineMatches(stored.local_context,immediately_before))) {
+      (cutContextReady(stored.local_context) && !localBaselineMatches(stored.local_context,immediately_before))) {
     finish("canceled=" + std::to_string(h->is_canceling()) +
            " escape=" + std::to_string(escape_busy_.load()) +
            " permitted=" + std::to_string(final_permitted) +

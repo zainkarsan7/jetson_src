@@ -46,6 +46,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/KerfDepthProfile.msg"
   "msg/SchedulingDiagnostics.msg"
   "msg/CutLocalContext.msg"
+  "msg/InspectionLaserRoute.msg"
   "srv/EvaluateKerf.srv"
   "srv/GetCutDefinition.srv"
   "srv/ReplayKerf.srv"

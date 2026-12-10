@@ -203,3 +203,18 @@ TEST(LocalCutScene, ReferenceAndEnvironmentChangesInvalidateContext) {
   state=c.baseline;state.cut_environment_id="new";EXPECT_FALSE(localBaselineMatches(c,state));
   state=c.baseline;++state.scene_version;EXPECT_FALSE(localBaselineMatches(c,state));
 }
+
+TEST(LocalCutScene, NominalFallbackRequiresExplicitFlagAndIdentityTransform) {
+  CutLocalContext c;EXPECT_FALSE(cutContextReady(c));
+  c.nominal_fallback_approved=true;EXPECT_TRUE(cutContextReady(c));EXPECT_FALSE(c.localized);
+  auto u=urdf::parseURDF("<robot name='fixture'><link name='world'/></robot>");
+  auto semantic=std::make_shared<srdf::Model>();ASSERT_TRUE(semantic->initString(*u,"<robot name='fixture'/>"));
+  auto model=std::make_shared<moveit::core::RobotModel>(u,semantic);
+  auto parent=std::make_shared<planning_scene::PlanningScene>(model);
+  parent->getWorldNonConst()->addToObject("wk_workpiece_collision",shapes::ShapeConstPtr(new shapes::Box(.1,.1,.1)),Eigen::Isometry3d::Identity());
+  c.header.frame_id="world";c.context_id="station";c.feature_id="web";c.correction.rotation.w=1;
+  const auto copy=localCutScene(parent,c);
+  EXPECT_TRUE(copy->getWorld()->getObject("wk_workpiece_collision")->global_shape_poses_[0].matrix().isApprox(Eigen::Matrix4d::Identity()));
+  c.correction.translation.x=.001;EXPECT_THROW(localCutScene(parent,c),std::invalid_argument);
+  c.correction.translation.x=0;c.localized=true;EXPECT_THROW(localCutScene(parent,c),std::invalid_argument);
+}

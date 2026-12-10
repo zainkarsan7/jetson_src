@@ -99,9 +99,11 @@ private:
     if (!target.setToDefaultValues(group_.getName(), inspection_home_state_))
       throw std::runtime_error("Named home state unavailable: " + inspection_home_state_);
     syncScene();
+    planning_scene::PlanningScenePtr snapshot;
+    {planning_scene_monitor::LockedPlanningSceneRO scene(monitor_);snapshot=scene->diff();snapshot->decoupleParent();}
     auto plan = hb_robot_skills::motion::planTransit(
         group_, node_->get_logger(), *start, target,
-        [this](const MoveGroup::Plan& candidate) { return valid(candidate); }, true);
+        [this](const MoveGroup::Plan& candidate) { return valid(candidate); }, true, {}, snapshot);
     if (!plan) throw std::runtime_error("No collision-free transit to inspection home");
     syncScene();
     if (!valid(*plan)) throw std::runtime_error("Selected path failed final scene validation");

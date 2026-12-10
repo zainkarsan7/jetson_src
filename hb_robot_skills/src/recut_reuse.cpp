@@ -1,5 +1,7 @@
 #include "hb_robot_skills/cut_profile_server.hpp"
 #include "hb_robot_skills/motion/residual_trajectory.hpp"
+#include "hb_robot_skills/motion/flange_lead_in.hpp"
+#include "hb_robot_skills/motion/flange_retry.hpp"
 #include "hb_robot_skills/motion/checked_joint_path.hpp"
 #include "hb_robot_skills/motion/torch_axis_geometry.hpp"
 #include <tf2_eigen/tf2_eigen.hpp>
@@ -25,13 +27,18 @@ void CutProfileServer::planRetainedResidual(const CutProfile::Goal& goal,CutProf
       [&](const auto& cut){return cut.name==interval.segment_id;});
   if(old==stored.executable.cuts.end() || !old->transit_out)
     throw std::runtime_error("retained_feature_or_return_missing");
-  if(relocalize_cut_ && (!stored.station || !stored.local_context.localized ||
+  if(relocalize_cut_ && (!stored.station || !cutContextReady(stored.local_context) ||
       !localBaselineMatches(stored.local_context,versions)))
     throw std::runtime_error("retained_local_measurement_missing_or_invalid");
   const auto feature=std::find_if(stored.geometry.cut_features.begin(),stored.geometry.cut_features.end(),
       [&](const auto& f){return f.name==interval.segment_id;});
   if(feature==stored.geometry.cut_features.end()) throw std::runtime_error("retained_feature_geometry_missing");
   auto cut=*old;
+  motion::restoreCanonicalCut(cut);
+  // PlanRecut may deliberately refer back to the original plan. Charge the
+  // one extra entry attempt across the entire cut/feature lineage, not only
+  // this immediate parent copy; ordinary residual recuts remain permitted.
+  cut.flange_retry_used=cut.flange_retry_used || motion::flangeRetrySpent(stored_plans_,stored,cut.name);
   const auto model=move_group_->getRobotModel();const auto* jmg=model->getJointModelGroup(planning_group_);
   auto scene=localCutScene(baseline,stored.local_context);
   const auto validate=[&](const auto& path,const char* phase) {
@@ -55,7 +62,7 @@ void CutProfileServer::planRetainedResidual(const CutProfile::Goal& goal,CutProf
   moveit::core::RobotState sample(model);sample.setToDefaultValues();
   moveit::core::robotStateMsgToRobotState(cut.process.cut.start_state_,sample);
   Eigen::Isometry3d pose;std::string frame;
-  if(stored.local_context.localized) {
+  if(cutContextReady(stored.local_context)) {
     tf2::fromMsg(stored.local_context.estimate.pose,pose);frame=stored.local_context.estimate.header.frame_id;
   } else {
     const auto ref=latestWorkpieceReference();if(!ref) throw std::runtime_error("reference_missing");
@@ -78,6 +85,7 @@ void CutProfileServer::planRetainedResidual(const CutProfile::Goal& goal,CutProf
   const double origin=progress.front(),extent=progress.back()-origin;
   const double start=extent>0?parent_s0:parent_s1,finish=extent>0?parent_s1:parent_s0;
   for(auto& s:progress) s=start+(s-origin)/extent*(finish-start);
+  cut.flange_tail_eligible=extent>0 ? interval.s1>=1.-1e-8 : interval.s0<=1e-8;
   const auto parts=motion::splitResidualTrajectory(cut.process.cut,progress,interval.s0,interval.s1);
   const auto timed=[&](auto p,double speed,const char* phase) {
     check();const auto& input=p.trajectory_.joint_trajectory.points;

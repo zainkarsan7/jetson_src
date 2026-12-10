@@ -4,6 +4,7 @@
 #include "hb_robot_skills/isolated_callback_node.hpp"
 #include "hb_robot_skills/motion/transit_planner.hpp"
 #include "hb_robot_skills/motion/planning_budget.hpp"
+#include "hb_robot_skills/motion/trajectory_splice.hpp"
 #include <moveit/trajectory_processing/iterative_time_parameterization.h>
 #include <tf2_ros/buffer.h>
 #include <hb_robot_interfaces/action/inspect_cut.hpp>
@@ -127,6 +128,9 @@ inline LaserSweepPlan planLaserSweep(moveit::planning_interface::MoveGroupInterf
   std::string validation_failure;
   const auto validatePlan=[&](const LaserPlan& plan) {
     validation_failure.clear();
+    if(motion::maximumExcessJointTravel(plan.trajectory_)>2.0) {
+      validation_failure="excess_joint_travel_over_2_rad";return false;
+    }
     if(!transit.scene->isPathValid(plan.start_state_,plan.trajectory_,move.getName())) {
       validation_failure="corrected_scene_path";return false;
     }

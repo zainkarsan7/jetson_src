@@ -10,7 +10,7 @@ import time
 import math
 from visualization_msgs.msg import Marker, MarkerArray
 from geometry_msgs.msg import Point
-from kerf_operational_support import process_coverage, laser_coverage, decide, label, color
+from kerf_operational_support import process_coverage, laser_coverage, decide, label, color, refine_partial_support, merged, exclude_unknown_endpoints, endpoint_excluded
 import cv2
 import numpy as np
 from sensor_msgs.msg import CompressedImage, CameraInfo
@@ -48,6 +48,9 @@ class KerfIdentificationEngine:
                           'diagnostic only' if self.cfg.trace_strategy=='depth' else 'the legacy location gate'))
         self.acceptance = float(parameters.get('acceptance_threshold', .8))
         if not .5 < self.acceptance <= 1.: raise ValueError('Invalid support acceptance threshold')
+        self.endpoint_unknown_max_m = float(parameters.get('endpoint_unknown_max_m', .004))
+        if not math.isfinite(self.endpoint_unknown_max_m) or not 0 <= self.endpoint_unknown_max_m <= .02:
+            raise ValueError('endpoint_unknown_max_m must be in [0, .02]; zero disables exclusion')
         self.lasers = collections.OrderedDict()
         self.bin_size = float(parameters.get('bin_size_m', .002))
         self.voltage_enabled = bool(parameters.get('voltage.enabled', False))
@@ -228,17 +231,21 @@ class KerfIdentificationEngine:
         prior_key=(ob.cut_id,ob.feature_name,ob.geometry_version,ob.pose_version)
         if laser is not None and not laser.registration_valid:
             self.accepted_cache.pop(prior_key, None)
-        prior=self.accepted_cache.get(prior_key)
-        for i,(b, pp, gg) in enumerate(zip(result['bins'], processes, gaps)):
-            b.update(decide(pp, gg, self.acceptance))
-            attempted=any(x.segment_id==ob.feature_name and x.s0 < b['s1'] and x.s1 > b['s0'] for x in ob.attempted_intervals)
-            if prior and len(prior)==n and not attempted and prior[i]['verdict']==1:
-                b.update(prior[i]);b['reason']='retained_previous_kerf_outside_recut_interval'
+        prior=self.accepted_cache.get(prior_key, ())
+        attempted=[(x.s0,x.s1) for x in ob.attempted_intervals if x.segment_id==ob.feature_name]
+        result['bins']=refine_partial_support(result['bins'],processes,gaps,self.acceptance,prior,attempted)
+        for b in result['bins']:
             b['trace_located'] = b['label'] in ('RGB_TRACE_ONLY', 'TRACE_WITH_DEPTH_SUPPORT','DEPTH_TRACE','DEPTH_EDGE_CANDIDATE')
         if laser_complete and len(group['frames'])>=self.cfg.min_usable_frames:
-            self.accepted_cache[prior_key]=[{k:b[k] for k in ('verdict','reason','p','g','score','p_coverage','g_coverage')} for b in result['bins']]
+            self.accepted_cache[prior_key]=[{k:b[k] for k in ('s0','s1','verdict','reason','p','g','score','p_coverage','g_coverage')} for b in result['bins']]
             while len(self.accepted_cache)>16:self.accepted_cache.popitem(last=False)
-        result['identification'] = ('KERF'  if all(b['verdict']==1 for b in result['bins']) else
+        result['bins']=exclude_unknown_endpoints(result['bins'],
+            float(np.linalg.norm(np.asarray(xyz(ob.feature_end))-np.asarray(xyz(ob.feature_start)))),
+            self.endpoint_unknown_max_m, ready=laser_complete and process_complete and
+            len(group['frames'])>=self.cfg.min_usable_frames)
+        excluded = any(endpoint_excluded(b) for b in result['bins'])
+        result['identification'] = (('KERF_ENDPOINTS_UNASSESSED' if excluded else 'KERF')
+            if all(b['verdict']==1 or endpoint_excluded(b) for b in result['bins']) else
             'NO_SUPPORT' if any(b['verdict']==2 for b in result['bins']) else 'UNKNOWN')
         msg = KerfIdentification(); msg.header = ob.header; msg.inspection_id = ob.inspection_id
         msg.cut_id = ob.cut_id; msg.feature_id = ob.feature_name; msg.source_plan_id = ob.source_plan_id
@@ -289,9 +296,17 @@ class KerfIdentificationEngine:
             self.get_logger().info('[KERF TRACE GATES] feature=%s processed_frames=%d min_frames=%d located=%d/%d '
                 'locator=%s rgb_contrast_min=%.3f rgb_gate_applied=%d frame_fraction_min=%.3f labels=%s voltage_band=[%.3f,%.3f] '
                 'decision_scope=per_bin evidence=process_and_gap location_fallback=projected_not_observed' %
-                (ob.feature_name,msg.frames,self.cfg.min_usable_frames,sum(b['trace_located'] for b in result['bins']),n,
+                (ob.feature_name,msg.frames,self.cfg.min_usable_frames,sum(b['trace_located'] for b in result['bins']),len(result['bins']),
                  self.cfg.trace_strategy,self.cfg.rgb_min_contrast,int(self.cfg.trace_strategy=='rgb'),self.cfg.min_frame_support_fraction,dict(labels),
                  self.voltage_target-self.voltage_half_width,self.voltage_target+self.voltage_half_width))
+            supported=merged((b['s0'],b['s1']) for b in result['bins'] if b['verdict']==1)
+            residual=merged((b['s0'],b['s1']) for b in result['bins'] if b['verdict']!=1 and not endpoint_excluded(b))
+            unassessed=merged((b['s0'],b['s1']) for b in result['bins'] if endpoint_excluded(b))
+            def intervals(values): return ','.join('[%.6f,%.6f]'%v for v in values) or 'none'
+            self.get_logger().info('[KERF SPATIAL SUPPORT] feature=%s acquisition_bins=%d verdict_intervals=%d '
+                'supported_s={%s} recut_s={%s} unassessed_endpoints_s={%s} threshold=%.3f process=measured_axis_union gap=laser_cells; '
+                'partial_supported_intervals_retained=1 through_thickness=NOT_ASSESSED' %
+                (ob.feature_name,n,len(result['bins']),intervals(supported),intervals(residual),intervals(unassessed),self.acceptance))
             for b in result['bins']:
                 self.get_logger().debug('[KERF SUPPORT] feature=%s s=[%.4f,%.4f] %s verdict=%s '
                     'P_coverage=%.3f G_coverage=%.3f trace=%s offset_mm=%.2f reason=%s' %
@@ -317,7 +332,7 @@ class KerfIdentificationEngine:
             mid=points.mean(axis=0); mid[2]+=.012+(i%5)*.014
             text.pose.position=Point(x=float(mid[0]),y=float(mid[1]),z=float(mid[2])); text.scale.z=.0025
             source={'DEPTH_TRACE':'depth','DEPTH_EDGE_CANDIDATE':'depth edges; interior missing'}.get(b['label'],'image')
-            text.color=m.color; text.text=label(b).replace(' ', '\n')+('\n'+source if b['trace_located'] else '\nprojected')
+            text.color=m.color; text.text=label(b).replace(' ', '\n')+('\n'+source if b['trace_located'] else ('\nendpoint unassessed' if endpoint_excluded(b) else '\nprojected'))
             out.markers.append(text)
         self.marker_pub.publish(out)
 

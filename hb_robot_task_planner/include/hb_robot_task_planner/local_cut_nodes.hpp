@@ -33,7 +33,7 @@ inline bool applyLocalCutResult(const std::shared_ptr<Context>& context,const Re
         measured.source_plan_id==submitted && measured.cut_id==context->cut_id &&
         measured.feature_id==entry->feature_id && recovery::sameVersions(measured.baseline,live) &&
         measured.baseline.scene_id==live.scene_id && measured.baseline.cut_environment_id==live.cut_environment_id;
-    const bool measured_identity=measured.localized && station_identity;
+    const bool measured_identity=(measured.localized || measured.nominal_fallback_approved) && station_identity;
     if(result.success) {
       const auto& c=result.local_context;
       if(result.plan_id.empty() || !measured_identity) {
@@ -106,6 +106,9 @@ inline void installLocalCutNodes(BT::BehaviorTreeFactory& factory,
     if(!context->local_required_plans.count(context->plan_id)) return context->rejectGoal("RelocalizeCut","local_required_plan");
     if(!context->admitGoal("RelocalizeCut")) return false;
     goal.cut_id=context->cut_id;goal.plan_id=context->plan_id;
+    RCLCPP_INFO(node->get_logger(),
+        "[RELOCALIZE REQUEST] feature=%s plan=%s cut=%s; station motion approval is for this feature",
+        context->recovery_feature.c_str(),goal.plan_id.c_str(),goal.cut_id.c_str());
     return true;
   },[=](const auto& result) {return applyLocalCutResult(context,result);},context);
 }

@@ -1,4 +1,10 @@
 <root main_tree_to_execute="InterruptedCutRecovery">
+  <BehaviorTree ID="DeferredFeatureReturn">
+    <SequenceStar>
+      <AwaitTorchFaultClear/>
+      <ReturnDeferredFeatureHome/>
+    </SequenceStar>
+  </BehaviorTree>
   <!-- Admitted only by the session manager AFTER physical containment. -->
   <BehaviorTree ID="InterruptedCutRecovery">
     <SequenceStar>

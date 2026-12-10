@@ -64,7 +64,7 @@ visualization_msgs::msg::MarkerArray localCutMarkers(
   title.type=Marker::TEXT_VIEW_FACING;title.action=Marker::ADD;title.pose.orientation.w=1;
   title.pose.position=cutting.points[cutting.points.size()/2];title.pose.position.z+=0.04;
   title.scale.z=0.009;title.color=cutting.color;
-  std::ostringstream text;text<<"RELOCALIZED "<<context.feature_id<<" (planned "<<link<<")\n"<<plan_id;
+  std::ostringstream text;text<<(context.nominal_fallback_approved?"APPROVED GLOBAL UNCORRECTED ":"RELOCALIZED ")<<context.feature_id<<" (planned "<<link<<")\n"<<plan_id;
   text<<"\ncontext="<<context.context_id;
   for(const auto& interval:intervals) if(interval.segment_id==context.feature_id)
     text<<"\ns=["<<std::fixed<<std::setprecision(3)<<interval.s0<<", "<<interval.s1<<"]";
@@ -258,7 +258,7 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
     auto parent=scene();
     if(stored.retained_residual) {
       phase="retained_recut_validation";
-      if(!stored.local_context.localized || !localBaselineMatches(stored.local_context,state))
+      if(!cutContextReady(stored.local_context) || !localBaselineMatches(stored.local_context,state))
         throw std::runtime_error("Retained recut measurement is no longer valid");
       const auto& cut=stored.executable.cuts.front();
       for(const auto* p:{&cut.transit_in,&cut.process.approach,&cut.process.cut,&cut.process.retract,&*cut.transit_out}) {
@@ -279,12 +279,24 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
     }
     auto station_transit=stored.station->to_station;
     const auto parked=move_group_->getCurrentState(2.0);
+    if(!parked) throw std::runtime_error("Cannot obtain current robot state for station entry");
     const auto station_state=getFinalState(station_transit);
     const auto* station_group=station_state.getJointModelGroup(planning_group_);
+    moveit::core::RobotState saved_start(move_group_->getRobotModel());
+    moveit::core::robotStateMsgToRobotState(station_transit.start_state_,saved_start);
     const bool already_at_station=parked && parked->distance(station_state,station_group)<0.005;
     if(already_at_station) {
       station_transit=relocalizer_->transit(*parked,*parked,parent,canceled);
       RCLCPP_INFO(get_logger(),"[RELOCALIZE REUSE STATION] plan=%s already at saved station; approved hold then fresh acquisition, no home traverse",result->plan_id.c_str());
+    } else if(parked->distance(saved_start,station_group)>0.02) {
+      // A contained/deferred feature may leave the arm away from home or its
+      // previous station. Retain this feature's destination; plan only the new
+      // connector from the measured stop, never replay the old starting leg.
+      phase="current_to_station_planning";
+      station_transit=relocalizer_->transit(*parked,station_state,parent,canceled);
+      RCLCPP_INFO(get_logger(),
+          "[RELOCALIZE STATION ENTRY] feature=%s plan=%s source=measured_current_state destination=saved_station; new connector requires approval",
+          stored.station->context.feature_id.c_str(),result->plan_id.c_str());
     }
     if(!relocalizer_->pathValid(station_transit,parent,CutLocalContext{}))
       throw std::runtime_error("Station transit no longer valid");
@@ -296,7 +308,7 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
     }
     auto feedback=std::make_shared<RelocalizeCut::Feedback>();feedback->stage="approve_cut_motion: transit to shared inspection station";
     handle->publish_feedback(feedback);
-    RCLCPP_WARN(get_logger(),"[RELOCALIZE APPROVAL] plan=%s awaiting approve_cut_motion; torch remains OFF",result->plan_id.c_str());
+    RCLCPP_WARN(get_logger(),"[RELOCALIZE APPROVAL] feature=%s plan=%s awaiting approve_cut_motion; torch remains OFF",stored.station->context.feature_id.c_str(),result->plan_id.c_str());
     phase="station_approval";
     for(;;) {
       if(canceled() || !rclcpp::ok()) throw std::runtime_error("Station approval canceled/invalidated");
@@ -392,6 +404,64 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
             attempt,retry.what());
         // Keep the motion epoch: later STABLE feedback cannot erase movement.
         // The next measure() creates new clouds and a new acquisition boundary.
+      } catch(const LocalFitRejected& rejection) {
+        // Quality-only fallback. Cancellation, stale/moving supervision, bad
+        // routes and hardware faults never enter this approval path.
+        phase="nominal_fallback_validation";
+        if(canceled()) throw std::runtime_error("Nominal fallback admission invalidated");
+        relocalizer_->checkStationarySupervision(measurement_token,phase.c_str());
+        auto nominal=stored.executable.cuts.front();
+        auto context=stored.station->context;
+        context.localized=false;context.nominal_fallback_approved=false;
+        context.correction=geometry_msgs::msg::Transform{};context.correction.rotation.w=1.0;
+        nominal.transit_in=stored.station->station_to_entry;
+        nominal.transit_out=stored.station->exit_to_station;
+        parent=scene();
+        const auto validate_nominal=[&] {
+          for(const auto* p:{&nominal.transit_in,&nominal.process.approach,&nominal.process.cut,
+                            &nominal.process.retract,&*nominal.transit_out})
+            if(!relocalizer_->pathValid(*p,parent,context))
+              throw std::runtime_error("Nominal fallback route no longer collision-valid");
+          CutRelocalizer::Plan home;home.start_state_=context.home_start;home.trajectory_=context.home_trajectory;
+          if(!relocalizer_->pathValid(home,parent,context,true))
+            throw std::runtime_error("Nominal fallback station-to-home route no longer valid");
+        };
+        validate_nominal();
+        publish({nominal.transit_in,nominal.process.approach,nominal.process.cut,
+                 nominal.process.retract,*nominal.transit_out},true);
+        {
+          std::lock_guard<std::mutex> lock(approval_mutex_);
+          motion_approved_=false;motion_rejected_=false;approval_pending_=true;
+          approval_operation_="GLOBAL_UNCORRECTED/"+context.feature_id+"/"+result->plan_id;
+        }
+        phase="nominal_fallback_approval";
+        feedback->stage="approve_cut_motion: USE GLOBAL UNCORRECTED GEOMETRY after "+std::string(rejection.what());
+        handle->publish_feedback(feedback);
+        RCLCPP_WARN(get_logger(),"[GLOBAL FALLBACK APPROVAL] feature=%s plan=%s reason='%s' correction=IDENTITY; explicit approval required, followed by separate ExecuteCut approval; torch OFF",
+            context.feature_id.c_str(),result->plan_id.c_str(),rejection.what());
+        for(;;) {
+          if(canceled()) throw std::runtime_error("Nominal fallback approval canceled/invalidated");
+          relocalizer_->checkStationarySupervision(measurement_token,phase.c_str());
+          std::unique_lock<std::mutex> lock(approval_mutex_);
+          if(motion_rejected_) {result->approval_rejected=true;throw std::runtime_error("Operator rejected global uncorrected plan");}
+          if(motion_approved_) {approval_pending_=false;approval_operation_.clear();break;}
+          approval_cv_.wait_for(lock,50ms);
+        }
+        parent=scene();validate_nominal();
+        const auto actual=move_group_->getCurrentState(2.0);
+        moveit::core::RobotState start(move_group_->getRobotModel());
+        moveit::core::robotStateMsgToRobotState(nominal.transit_in.start_state_,start);
+        if(!actual || actual->distance(start,start.getJointModelGroup(planning_group_))>0.02 || canceled())
+          throw std::runtime_error("Nominal fallback station/start changed after approval");
+        relocalizer_->checkStationarySupervision(measurement_token,phase.c_str());
+        context.nominal_fallback_approved=true;context.header.stamp=now();
+        completed_id="cut_global_approved_"+std::to_string(now().nanoseconds())+"_"+std::to_string(++next_plan_);
+        local_cut_markers_pub_->publish(localCutMarkers(move_group_->getRobotModel(),plasma_link_,nominal,
+            context,completed_id,stored.intervals,now()));
+        local_context_pub_->publish(context);
+        if(canceled()) throw std::runtime_error("Nominal fallback handoff invalidated");
+        relocalizer_->checkStationarySupervision(measurement_token,phase.c_str());
+        completed_context=context;completed_cut=nominal;break;
       }
     }
     if(!completed_context || !completed_cut)
@@ -409,7 +479,9 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
     result->plan_id=id;result->local_context=*completed_context;result->success=true;
     RCLCPP_INFO(get_logger(),"[RELOCALIZED PREVIEW] feature=%s plan=%s context=%s markers=/cut_profile/relocalized_plan trajectory=/cut_profile/relocalized_preview; orange=cut blue=approach violet=retract; arm TCP, excludes live height extension",
         completed_context->feature_id.c_str(),id.c_str(),completed_context->context_id.c_str());
-    finish("Local plan stored; global scene unchanged. Adjusted cut awaits its own approval");
+    finish(completed_context->nominal_fallback_approved ?
+        "Operator approved GLOBAL UNCORRECTED geometry; cut awaits separate ExecuteCut approval" :
+        "Local plan stored; global scene unchanged. Adjusted cut awaits its own approval");
   } catch(const std::exception& error) {
     clear_local_preview();
     std::string failure=error.what();
@@ -428,6 +500,7 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
         if(stored->second.station) result->local_context=stored->second.station->context;
       }
       result->local_context.localized=false;
+      result->local_context.nominal_fallback_approved=false;
       local_context_pub_->publish(result->local_context);
       RCLCPP_ERROR(get_logger(),"[RELOCALIZE MEASUREMENT INVALIDATED] %s",failure.c_str());
     }

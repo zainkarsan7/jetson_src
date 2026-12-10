@@ -70,7 +70,7 @@ inline bool applyRecoveryResult(const std::shared_ptr<Context>& context,const Re
     const auto local=context->local_contexts.find(context->interrupted_feature_id);
     const auto& feature=context->feature_recovery.at(context->interrupted_feature_id);
     if(local==context->local_contexts.end() ||
-        (!feature.localization_interrupted && (!feature.original_executed || !local->second.localized)) ||
+        (!feature.localization_interrupted && (!feature.original_executed || !(local->second.localized || local->second.nominal_fallback_approved))) ||
         (feature.localization_interrupted && (feature.localization_source_plan.empty() ||
             local->second.source_plan_id!=feature.localization_source_plan)) ||
         result.local_context_id.empty() || result.local_context_id!=local->second.context_id ||
@@ -176,23 +176,71 @@ inline bool allFeaturesVerified(const std::shared_ptr<Context>& context) {
   return !hasDeferredFeatures(context) && !hasRejectedFeatures(context) && allActiveFeaturesVerified(context);
 }
 
-// Called only by the tick thread after session containment/authorization checks.
+// Commit deferral only after the saved return action confirms global home.
+// Deferral records an unresolved feature; it does not certify recovery or kerf.
 inline bool deferInspectionFeature(const std::shared_ptr<Context>& context) {
-  if (!featureReadyForInspection(context)) return false;
+  if (!context->independent_batch || !context->cancellation_waiters.empty() || !context->recovery_home_reached) return false;
+  const auto target=context->batch_interrupted ? context->interrupted_feature_id : context->recovery_feature;
+  if(target.empty()) return false;
+  if(context->defer_home_pending && target!=context->defer_feature_id) return false;
   const auto it=std::find_if(context->feature_plans.begin(),context->feature_plans.end(),
-      [&](const auto& e){return e.feature_id==context->recovery_feature;});
-  if (it==context->feature_plans.end()) return false;
+      [&](const auto& e){return e.feature_id==target;});
+  if (it==context->feature_plans.end() || it->status==Context::FeaturePlanEntry::Status::Deferred) return false;
   it->status=Context::FeaturePlanEntry::Status::Deferred;
-  it->message="Operator deferred inspection/repair; cut outcome remains unverified";
+  it->message="Operator deferred after confirmed stop; execution/recovery/inspection history remains unresolved";
   // Preserve every motion/evidence epoch and attempted interval. No verdict is invented.
   context->plan_id.clear();
   context->preparing_candidate=false;
   context->recovery_feature.clear();
+  context->batch_interrupted=false;
+  context->interrupted_plan_id.clear();context->interrupted_feature_id.clear();
+  context->recovery_admitted=false;context->recovery_goal_sent=false;
+  context->defer_home_pending=false;context->defer_feature_id.clear();context->defer_plan_id.clear();
+  context->recovery_home_reached=false;context->recovery_station_reached=false;
+  context->precut_recovered=false;context->admission_paused=false;
   // Physical containment is required by the caller. Deferral keeps the feature
   // unverified in its ledger; it must not leave a global uncertainty latch that
   // prevents every remaining, unexecuted feature from being admitted.
   context->execution_uncertain=false;
   return true;
+}
+
+inline bool canDeferSelectedFeature(const std::shared_ptr<Context>& context,
+    const std::string& outcome,bool contained,bool cancel_requested,bool containment_pending) {
+  const bool eligible=outcome=="NEEDS_INSPECTION" || outcome=="RECOVERY_REQUIRED" || outcome=="PAUSED";
+  const auto target=context->batch_interrupted ? context->interrupted_feature_id : context->recovery_feature;
+  return eligible && contained && !cancel_requested && !containment_pending &&
+      context->cancellation_waiters.empty() && context->independent_batch && !target.empty();
+}
+
+inline bool selectRecoveryFeature(const std::shared_ptr<Context>& context) {
+    using Status=Context::FeaturePlanEntry::Status;
+    if(!context->independent_batch || context->batch_interrupted || !context->plan_id.empty())
+      return false;
+    const auto state=context->snapshot();
+    auto choose=[&](auto& entry) {
+      auto& f=context->feature_recovery.at(entry.feature_id);
+      context->recovery_feature=entry.feature_id;
+      if(entry.status==Status::Ready && !f.original_executed) {
+        context->plan_id=entry.plan_id;entry.status=Status::Selected;
+      }
+      return true;
+    };
+    // Finish the selected feature, then originals, then recheck evidence made
+    // historical by later executions. Every final verdict uses the live epoch.
+    for(auto& entry:context->feature_plans)
+      if(entry.feature_id==context->recovery_feature && (entry.status==Status::Completed || entry.status==Status::RecoveredPendingInspection) &&
+         !context->feature_recovery.at(entry.feature_id).accepted(state,context->cut_id,entry.feature_id)) return choose(entry);
+    for(auto& entry:context->feature_plans)
+      if(entry.status==Status::RecoveredPendingInspection &&
+         !context->feature_recovery.at(entry.feature_id).accepted(state,context->cut_id,entry.feature_id)) return choose(entry);
+    for(auto& entry:context->feature_plans)
+      if(entry.status==Status::Ready && !context->feature_recovery.at(entry.feature_id).original_executed)
+        return choose(entry);
+    for(auto& entry:context->feature_plans)
+      if((entry.status==Status::Completed || entry.status==Status::RecoveredPendingInspection) && !context->feature_recovery.at(entry.feature_id).accepted(state,context->cut_id,entry.feature_id)) return choose(entry);
+    context->last_error="Unplanned, rejected or interrupted features require operator recovery";
+    return false;
 }
 
 template<class LegacyPlanGoal,class LegacyPlanResult,class LegacyExecuteGoal,class LegacyExecuteResult>
@@ -304,33 +352,13 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     });
   });
   factory.registerSimpleAction("SelectRecoveryFeature",[=](BT::TreeNode&) {
-    using Status=Context::FeaturePlanEntry::Status;
-    if(!context->independent_batch || context->batch_interrupted || !context->plan_id.empty())
-      return BT::NodeStatus::FAILURE;
-    const auto state=context->snapshot();
-    auto choose=[&](auto& entry) {
-      auto& f=context->feature_recovery.at(entry.feature_id);
-      context->recovery_feature=entry.feature_id;
-      if(entry.status==Status::Ready && !f.original_executed) {
-        context->plan_id=entry.plan_id;entry.status=Status::Selected;
-      }
-      return BT::NodeStatus::SUCCESS;
-    };
-    // Finish the selected feature, then originals, then recheck evidence made
-    // historical by later executions. Every final verdict uses the live epoch.
-    for(auto& entry:context->feature_plans)
-      if(entry.feature_id==context->recovery_feature && (entry.status==Status::Completed || entry.status==Status::RecoveredPendingInspection) &&
-         !context->feature_recovery.at(entry.feature_id).accepted(state,context->cut_id,entry.feature_id)) return choose(entry);
-    for(auto& entry:context->feature_plans)
-      if(entry.status==Status::RecoveredPendingInspection &&
-         !context->feature_recovery.at(entry.feature_id).accepted(state,context->cut_id,entry.feature_id)) return choose(entry);
-    for(auto& entry:context->feature_plans)
-      if(entry.status==Status::Ready && !context->feature_recovery.at(entry.feature_id).original_executed)
-        return choose(entry);
-    for(auto& entry:context->feature_plans)
-      if((entry.status==Status::Completed || entry.status==Status::RecoveredPendingInspection) && !context->feature_recovery.at(entry.feature_id).accepted(state,context->cut_id,entry.feature_id)) return choose(entry);
-    context->last_error="Unplanned, rejected or interrupted features require operator recovery";
-    return BT::NodeStatus::FAILURE;
+    if(!selectRecoveryFeature(context)) return BT::NodeStatus::FAILURE;
+    const auto& f=context->feature_recovery.at(context->recovery_feature);
+    RCLCPP_INFO(node->get_logger(),
+        "[CUT FEATURE SELECTED] feature=%s plan=%s original_executed=%d interrupted=%d; next motion requires its own approval",
+        context->recovery_feature.c_str(),context->plan_id.empty()?f.original_plan_id.c_str():context->plan_id.c_str(),
+        int(f.original_executed),int(f.interrupted));
+    return BT::NodeStatus::SUCCESS;
   });
 
   registerAction<Kerf>(factory,"InspectKerf",node,"inspect_cut",[=](auto& goal) {

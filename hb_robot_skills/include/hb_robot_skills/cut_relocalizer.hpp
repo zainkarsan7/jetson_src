@@ -1,6 +1,7 @@
 #pragma once
 #include "hb_robot_skills/local_cut_scene.hpp"
 #include <hb_robot_interfaces/msg/workpiece_reference.hpp>
+#include <hb_robot_interfaces/msg/inspection_laser_route.hpp>
 #include "hb_robot_skills/motion/cut_planner.hpp"
 #include "hb_robot_perception/cropped_rgbd_acquisition.hpp"
 #include "hb_robot_skills/isolated_callback_node.hpp"
@@ -15,6 +16,11 @@
 #include <mutex>
 
 namespace hb_robot_skills {
+class LocalFitRejected : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
+struct LaserLineConfig;
 namespace local_registration { enum class CorrectionMode; }
 class CutRelocalizer {
 public:
@@ -26,6 +32,7 @@ public:
     Plan to_station;
     Plan station_to_entry;
     Plan exit_to_station;
+    hb_perception::ProfileCutFeature feature;
     std::optional<geometry_msgs::msg::QuaternionStamped> baseline_attitude;
   };
   CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group,
@@ -55,6 +62,9 @@ public:
                  const CutLocalContext& context, bool conservative=false) const;
   void rememberReference(const hb_robot_interfaces::msg::WorkpieceReference& reference);
 private:
+  void prepareLaserStation(const CutLocalContext&,const hb_perception::ProfileCutFeature&,
+      const State& station,const State& entry,const State& exit,
+      const planning_scene::PlanningSceneConstPtr& baseline,const std::function<bool()>& canceled);
   Plan plan(const State&, const State&, const planning_scene::PlanningSceneConstPtr&,
             const std::string& planner, double velocity, double acceleration,
             const std::function<bool()>& canceled);
@@ -70,6 +80,10 @@ private:
   double velocity_, acceleration_, standoff_, station_radius_, adapt_radius_;
   double max_translation_, max_rotation_, max_rms_, correspondence_, capture_timeout_;
   double transit_budget_s_;
+  bool laser_required_=false;
+  double laser_planning_budget_s_=20.;
+  std::unique_ptr<LaserLineConfig> laser_config_;
+  rclcpp::Publisher<hb_robot_interfaces::msg::InspectionLaserRoute>::SharedPtr laser_route_pub_;
   int capture_frames_, min_capture_frames_, min_points_;
   double axial_half_band_, reference_margin_, observed_margin_;
   bool use_attitude_, require_attitude_;

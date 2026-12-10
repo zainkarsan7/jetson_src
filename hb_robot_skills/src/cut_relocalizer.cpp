@@ -1,8 +1,11 @@
 #include "hb_robot_skills/inspection_home.hpp"
+#include "hb_robot_skills/cut_transit_parameters.hpp"
+#include "hb_robot_skills/laser_line_parameters.hpp"
 #include "hb_robot_skills/cut_relocalizer.hpp"
 #include "hb_robot_skills/local_cut_registration.hpp"
 #include "hb_robot_skills/local_model_registration.hpp"
 #include "hb_robot_skills/motion/trajectory_splice.hpp"
+#include "hb_robot_skills/motion/stored_route_endpoints.hpp"
 #include "hb_robot_skills/local_cut_capture.hpp"
 #include "hb_robot_skills/inspection_station_view.hpp"
 #include "hb_robot_perception/rgbd_projection.hpp"
@@ -55,6 +58,23 @@ CutRelocalizer::CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group
     velocity_(velocity),acceleration_(acceleration) {
   inspection_home_state_ = inspectionHomeParameter(*node_);
   validateInspectionHome(group_.getRobotModel(), group_name_, inspection_home_state_);
+  const auto measurement=parameter<std::string>(node_,"measurement_strategy","rgbd");
+  if(measurement!="rgbd"&&measurement!="laser_line") throw std::invalid_argument("Invalid measurement_strategy");
+  laser_required_=measurement=="laser_line";
+  laser_planning_budget_s_=parameter<double>(node_,"relocalization.station_laser_planning_timeout_s",20.);
+  if(!std::isfinite(laser_planning_budget_s_)||laser_planning_budget_s_<=0||laser_planning_budget_s_>120.)
+    throw std::invalid_argument("Invalid station_laser_planning_timeout_s");
+  if(laser_required_) {
+    if(!parameter<bool>(node_,"laser_line.mount_calibrated",false))
+      throw std::invalid_argument("Coupled station planning requires laser_line.mount_calibrated");
+    laser_config_=std::make_unique<LaserLineConfig>(laserPlanningParameters(*node_));
+    if(!group_.getRobotModel()->hasLinkModel(laser_config_->sensor_frame))
+      throw std::invalid_argument("Coupled station planning sensor frame missing");
+    laser_route_pub_=node_->create_publisher<hb_robot_interfaces::msg::InspectionLaserRoute>(
+        "/cut_profile/inspection_laser_route",rclcpp::QoS(16).reliable().transient_local());
+  }
+  RCLCPP_INFO(node_->get_logger(),"[CUT STATION REQUIREMENTS] measurement_strategy=%s camera=frontal laser_preflight=%d",
+      measurement.c_str(),int(laser_required_));
   const auto positive=[&](const char* name,double value) {
     const double result=parameter<double>(node_,std::string("relocalization.")+name,value);
     if (!std::isfinite(result) || result<=0) throw std::invalid_argument(name);
@@ -274,13 +294,13 @@ CutRelocalizer::Plan CutRelocalizer::transit(const State& a,const State& b,
     hold.trajectory_.joint_trajectory.points.push_back(point);
     return hold;
   }
-  motion::TransitPlannerOptions options;
+  auto options=cutTransitSearchParameters(*node_);
   options.velocity_scaling=velocity_;options.acceleration_scaling=acceleration_;
   options.validate=[&](const Plan& candidate) {
     const double excess=motion::maximumExcessJointTravel(candidate.trajectory_);
-    if(excess<=2*station_radius_) return true;
+    if(excess<=2.0) return true;
     RCLCPP_WARN(node_->get_logger(),"[CUT STATION TRANSIT REJECT] predicate=excess_joint_travel excess_rad=%.3f limit_rad=%.3f",
-        excess,2*station_radius_);
+        excess,2.0);
     return false;
   };
   options.guide_link=group_.getEndEffectorLink();options.scene=scene;
@@ -415,6 +435,7 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
     std::string stage="station_to_entry";
     try {
       StationPlan result;
+      result.feature=material;
       result.station_to_entry=transit(state,entry,scene,canceled);
       stage="exit_to_station";
       result.exit_to_station=transit(exit,state,scene,canceled);
@@ -434,6 +455,9 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
       if(!cut.transit_out) throw std::runtime_error("Nominal return-home path missing");
       result.to_station=joinStationPlans(cut.transit_in,entry_to_station);
       const auto to_home=joinStationPlans(station_to_exit,*cut.transit_out);
+      std::string home_endpoints;
+      if(!motion::checkStoredRouteEndpoints(to_home.trajectory_,state,expected_home,group_name_,home_endpoints))
+        throw std::runtime_error("Stored station home route: "+home_endpoints);
       if(!scene->isPathValid(result.to_station.start_state_,result.to_station.trajectory_,group_name_) ||
           !scene->isPathValid(to_home.start_state_,to_home.trajectory_,group_name_))
         throw std::runtime_error("Reused home route is invalid in station scene");
@@ -444,6 +468,10 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
       c.station.name=jmg->getVariableNames();state.copyJointGroupPositions(jmg,c.station.position);
       c.optical_pose=tf2::toMsg(optical_pose);
       c.home_start=to_home.start_state_;c.home_trajectory=to_home.trajectory_;
+      RCLCPP_INFO(node_->get_logger(),"[CUT HOME ROUTE CHECK] feature=%s context=%s home=%s %s",
+          cut.name.c_str(),c.context_id.c_str(),inspection_home_state_.c_str(),home_endpoints.c_str());
+      stage="camera_and_laser_round_trip";
+      prepareLaserStation(c,material,state,entry,exit,scene,canceled);
       {
         std::lock_guard<std::mutex> lock(attitude_mutex_);
         if(attitude_reference_id_==baseline.scene_id) result.baseline_attitude=reference_attitude_;
@@ -473,6 +501,16 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
     if(std::none_of(nominal.begin(),nominal.end(),[&](const auto& old){return old.second.matrix().isApprox(pose.matrix(),1e-6);}))
       nominal.emplace_back(name,pose);
   };
+  if(laser_required_) {
+    const auto* sensor=group_.getRobotModel()->getLinkModel(laser_config_->sensor_frame);
+    const Eigen::Isometry3d body_from_sensor=middle.getGlobalLinkTransform(camera_).inverse()*middle.getGlobalLinkTransform(sensor);
+    const LaserLineGeometry laser_geometry(material,world_from_cut);
+    for(bool flip:{false,true}) {
+      const Eigen::Isometry3d optical=laser_geometry.pose(.5,laser_config_->standoff,flip)*body_from_sensor.inverse()*link_from_optical;
+      add(flip?"laser_roll_180":"laser_roll_0",
+          frontInspectionPose(target+standoff_*outward,outward,optical.linear()));
+    }
+  }
   if((middle_optical.translation()-target).norm()>0.05)
     add("front_from_midpoint",frontInspectionPose(middle_optical.translation(),outward,middle_optical.linear()));
   for(const auto& seed:std::vector<std::pair<const char*,const State*>>{{"aim_from_approach",&entry},{"aim_from_retract",&exit}}) {
@@ -502,8 +540,12 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
     check(canceled);
     const auto began=std::chrono::steady_clock::now();
     // Retain the finite sample set before applying the cut-branch envelope.
-    const auto sampled=explorer.sampleViews(seeds,branch.second,request,scene,
-        seeds.size()*(request.num_candidates+1),visible,canceled);
+    auto branch_request=request;
+    // Two undirected-line alternatives already cover the laser roll. Keep
+    // these first candidates near it; retain free-roll camera fallback below.
+    if(branch.first.rfind("laser_roll_",0)==0) branch_request.roll_tol=.15;
+    const auto sampled=explorer.sampleViews(seeds,branch.second,branch_request,scene,
+        seeds.size()*(branch_request.num_candidates+1),visible,canceled);
     if(sampled.stopped) check(canceled);
     attempts+=sampled.ik_attempts;ik_failed+=sampled.ik_failed;
     collision_rejected+=sampled.collision_rejected;view_rejected+=sampled.view_rejected;
@@ -512,7 +554,7 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
         "[CUT STATION IK] feature=%s branch=%s candidates=%zu seeds=%zu IK=%zu failed=%zu collision=%zu visibility=%zu solutions=%zu duplicates=%zu pos_tol=%.3f roll_tol=%.3f joint_radius=%.3f ik_timeout_s=%.3f elapsed_ms=%.1f camera_xyz=[%.3f %.3f %.3f] q_xyzw=[%.4f %.4f %.4f %.4f]",
         cut.name.c_str(),branch.first.c_str(),sampled.candidates,seeds.size(),sampled.ik_attempts,sampled.ik_failed,
         sampled.collision_rejected,sampled.view_rejected,sampled.views.size(),sampled.duplicates,
-        request.pos_tol,request.roll_tol,station_radius_,request.ik_timeout,
+        branch_request.pos_tol,branch_request.roll_tol,station_radius_,branch_request.ik_timeout,
         std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count(),
         branch.second.translation().x(),branch.second.translation().y(),branch.second.translation().z(),q.x(),q.y(),q.z(),q.w());
     auto views=sampled.views;
@@ -773,7 +815,7 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
       depths.push_back(normal2.dot(local.head<2>()-a));interior->push_back(p);
     }
     if(depths.size()<size_t(min_points_))
-      throw std::runtime_error("Depth fit rejected: predicate=interior_points points="+std::to_string(depths.size())+
+      throw LocalFitRejected("Depth fit rejected: predicate=interior_points points="+std::to_string(depths.size())+
           " minimum="+std::to_string(min_points_));
     const auto fit=local_registration::fitDepthOffset(depths,max_rms_);
     // A depth-only fit has exactly one observed degree of freedom.
@@ -808,7 +850,7 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
       const auto reason="Depth fit rejected: failed="+failed+" "+detail.str();
       publishStatus("FIT_REJECTED accepted=0 "+reason);
       RCLCPP_ERROR(node_->get_logger(),"[CUT LOCAL FIT] %s",reason.c_str());
-      throw std::runtime_error(reason);
+      throw LocalFitRejected(reason);
     }
     RCLCPP_INFO(node_->get_logger(),"[CUT LOCAL DEPTH] %s",detail.str().c_str());
   } else if(model_strategy) {
@@ -861,7 +903,7 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
       publishCloud("aligned_cloud",transformed(source,correction),boundary);
       publishStatus("FIT_REJECTED accepted=0 strategy=model_surfaces "+d.str());
       RCLCPP_ERROR(node_->get_logger(),"[CUT LOCAL MODEL] %s",d.str().c_str());
-      return std::runtime_error(d.str());
+      return LocalFitRejected(d.str());
     };
     for(int iteration=0;iteration<30;++iteration) {
       check_measurement("model_icp");evaluate();
@@ -887,7 +929,8 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
       const auto& f=equations.faces[i];
       RCLCPP_INFO(node_->get_logger(),"[CUT LOCAL MODEL FACE] feature=%s face=%zu selected=%d samples=%zu matches=%zu unique=%zu active=%d rms_mm=%.3f",
           context.feature_id.c_str(),i,model_patch.faces[i].selected,f.samples,f.matches,f.unique,f.active,1000*f.rms);
-      if(f.active && f.rms>max_rms_) throw reject("final_face_rms_"+std::to_string(i));
+      if(f.active && f.rms>max_rms_) throw reject("final_face_rms_"+std::to_string(i)+
+          " offending_face_rms_m="+std::to_string(f.rms)+" face_limit_m="+std::to_string(max_rms_));
     }
     auto sides=std::make_shared<hb_perception::PointCloud>();
     auto observed_sides=std::make_shared<hb_perception::PointCloud>();std::set<size_t> used;
@@ -931,7 +974,7 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
     publishCloud("aligned_cloud",transformed(source,correction),boundary);
     publishStatus("FIT_REJECTED accepted=0 "+detail.str());
     RCLCPP_ERROR(node_->get_logger(),"[CUT LOCAL FIT] %s",detail.str().c_str());
-    return std::runtime_error(detail.str());
+    return LocalFitRejected(detail.str());
   };
   for(int iteration=0;iteration<30;++iteration) {
     check_measurement("icp");
@@ -1066,6 +1109,12 @@ motion::ExecutableCut CutRelocalizer::adapt(const motion::ExecutableCut& nominal
     home=std::move(alternate);
     RCLCPP_INFO(node_->get_logger(),"[CUT STATION RETURN] inspection_home_route=reverse_original_home_to_station");
   }
+  auto expected_home=station;expected_home.setToDefaultValues(jmg,inspection_home_state_);expected_home.update();
+  std::string home_endpoints;
+  if(!motion::checkStoredRouteEndpoints(home.trajectory_,station,expected_home,group_name_,home_endpoints))
+    throw std::runtime_error("stage=inspection_return_home "+home_endpoints);
+  RCLCPP_INFO(node_->get_logger(),"[CUT HOME ROUTE CHECK] feature=%s context=%s home=%s %s",
+      c.feature_id.c_str(),c.context_id.c_str(),inspection_home_state_.c_str(),home_endpoints.c_str());
   c.home_start=home.start_state_;c.home_trajectory=home.trajectory_;
   std::vector<double> branch_low,branch_high;
   station.copyJointGroupPositions(jmg,branch_low);branch_high=branch_low;
@@ -1109,6 +1158,7 @@ motion::ExecutableCut CutRelocalizer::adapt(const motion::ExecutableCut& nominal
       if(nearest>adapt_radius_) throw std::runtime_error("Adjusted process leaves original joint path neighbourhood");
     }
   }
+  prepareLaserStation(c,saved_station.feature,station,entry,exit,baseline,canceled);
   return result;
 }
 } // namespace hb_robot_skills

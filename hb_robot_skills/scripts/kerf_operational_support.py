@@ -24,6 +24,63 @@ def union_length(intervals, lo, hi):
     return min(hi-lo, total)
 
 
+def merged(intervals):
+    out = []
+    for a, b in sorted(intervals):
+        if b-a <= 1e-10: continue
+        if out and a <= out[-1][1]+1e-10: out[-1] = (out[-1][0], max(b, out[-1][1]))
+        else: out.append((a, b))
+    return out
+
+
+def intersection(a, b):
+    return merged((max(x, u), min(y, v)) for x, y in a for u, v in b if min(y, v)>max(x, u))
+
+
+def refine_partial_support(bins, processes, gaps, threshold=.8, prior=(), attempted=()):
+    """Retain supported portions of a red bin instead of recutting its full width.
+
+    Split only where measured process AND a measured laser cell support overlap.
+    No endpoint extrapolation, inferred kerf width, or voltage threshold change.
+    Visual location attributes retain their original acquisition-bin resolution.
+    """
+    out = []
+    for b, p, g in zip(bins, processes, gaps):
+        lo, hi = b['s0'], b['s1']
+        pp = list(p.get('_good', ())); pk = list(p.get('_known', ()))
+        gg = list(g.get('_good', ())); gk = list(g.get('_known', ()))
+        retained = []
+        for old in prior:
+            if old['verdict'] != 1: continue
+            pieces = [(max(lo, old['s0']), min(hi, old['s1']))]
+            for a, z in attempted:
+                pieces = [(u, v) for x, y in pieces for u, v in
+                          ((x, min(y, a)), (max(x, z), y)) if v>u]
+            retained.extend((x,y) for x,y in pieces if y>x)
+        for spans in (pp, pk, gg, gk): spans.extend(retained)
+        support = intersection(merged(pp), merged(gg))
+        full = decide(p, g, threshold)
+        # Existing green bins keep their configured acceptance semantics. A
+        # partial/red/unknown bin is split at supported span boundaries only.
+        cuts = [lo, hi]
+        if full['verdict'] != 1:
+            cuts += [max(lo, min(hi, x)) for ab in support for x in ab]
+        cuts = sorted(set(cuts))
+        for a, z in zip(cuts[:-1], cuts[1:]):
+            if z-a <= 1e-10: continue
+            item = dict(b, s0=a, s1=z)
+            if len(cuts)==2 and not retained:
+                item.update(full)
+            else:
+                ppart=dict(p=union_length(pp,a,z)/(z-a), p_coverage=union_length(pk,a,z)/(z-a))
+                gpart=dict(g=union_length(gg,a,z)/(z-a), g_coverage=union_length(gk,a,z)/(z-a))
+                item.update(decide(ppart,gpart,threshold))
+                if item['verdict']==1:
+                    item['reason']='measured_process_and_gap_subinterval'
+            out.append(item)
+    return out
+
+
 
 def process_coverage(histories, ob, n, target=4., half_width=2.):
     """Use measured axis intersections, not commanded trajectory time or dwell.
@@ -88,12 +145,14 @@ def process_coverage(histories, ob, n, target=4., half_width=2.):
         # Successful dispatch completion establishes untraversed planned tails
         # as absent process, but does NOT fill missing telemetry inside the path.
         # Interrupted/unrecorded regions remain unknown; no extrapolated voltage.
+    good, known = merged(good), merged(known)
     bins = []
     for i in range(n):
         lo, hi = i/n, (i+1)/n
         p = union_length(good, lo, hi)*n
         coverage = max(p, union_length(known, lo, hi)*n)
-        bins.append(dict(p=min(1., p), p_coverage=min(1., coverage)))
+        bins.append(dict(p=min(1., p), p_coverage=min(1., coverage),
+                         _good=intersection(good,[(lo,hi)]), _known=intersection(known,[(lo,hi)])))
     return bins, latest_complete
 
 
@@ -122,7 +181,8 @@ def laser_coverage(profile, ob, n):
                 if gap: good.append((aa, bb))
                 if gap or b.cell_no_edge_readings[c] > 0: known.append((aa, bb))
         bins[i] = dict(g=min(1., max(0., union_length(good, lo, hi)*n)),
-                       g_coverage=min(1., max(0., union_length(known, lo, hi)*n)))
+                       g_coverage=min(1., max(0., union_length(known, lo, hi)*n)),
+                       _good=intersection(merged(good),[(lo,hi)]), _known=intersection(merged(known),[(lo,hi)]))
     return bins, True
 
 
@@ -149,7 +209,40 @@ def decide(p, g, threshold=.8):
 
 def label(b):
     def fmt(x): return f'{x:.2f}' if math.isfinite(x) else '?'
-    return f"P={fmt(b['p'])} G={fmt(b['g'])} S={fmt(b['score'])}"
+    return f"P={fmt(b['p'])} G={fmt(b['g'])} S={fmt(b['score'])}" + (' UNASSESSED' if endpoint_excluded(b) else '')
+
+
+ENDPOINT_EXCLUDED = 'endpoint_unassessed_excluded'
+
+
+def endpoint_excluded(b):
+    return b.get('verdict') == 0 and b.get('reason') == ENDPOINT_EXCLUDED
+
+
+def exclude_unknown_endpoints(bins, length_m, max_m=.004, ready=True):
+    """Workflow exclusion, NOT positive evidence or an estimate of the steel edge.
+
+    Only a short contiguous unlocated UNKNOWN prefix/suffix next to a located,
+    supported bin qualifies. Interior unknowns, measured negatives, incomplete
+    acquisition, and an entirely unobserved feature remain recut candidates.
+    P/G, classification, locations and the UNKNOWN enum are preserved.
+    """
+    if not ready or not bins or not math.isfinite(length_m) or length_m <= 0 or max_m <= 0:
+        return bins
+    result = [dict(b) for b in bins]
+    for indices in (list(range(len(result))), list(reversed(range(len(result))))):
+        pending = []
+        for i in indices:
+            b = result[i]
+            if b['verdict'] == 0 and not b['trace_located']:
+                pending.append(i)
+                continue
+            if pending and b['verdict'] == 1 and b['trace_located']:
+                extent = sum(result[j]['s1']-result[j]['s0'] for j in pending)*length_m
+                if extent <= max_m+1e-10:
+                    for j in pending: result[j]['reason'] = ENDPOINT_EXCLUDED
+            break
+    return result
 
 
 def color(verdict):

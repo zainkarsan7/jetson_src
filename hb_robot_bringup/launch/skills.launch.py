@@ -100,71 +100,78 @@ def generate_launch_description():
         ],
     )
 
-    cut_profile_server= Node(
-        package= "hb_robot_skills",
-        executable = "cut_profile_server",
-        name = "cut_profile_server",
-        output="screen",
-        ros_arguments=[
-        "--log-level",
-        "move_group_interface:=warn",
-    ],
-        # prefix = ["gdb -ex run --args"],
-        # parameters = [moveit_config.robot_description,
-        # moveit_config.robot_description_semantic,
-        # moveit_config.robot_description_kinematics,
-        parameters = [moveit_config.to_dict(), home_parameters,
-        PathJoinSubstitution([FindPackageShare("hb_robot_skills"), "config", "cut_relocalization.yaml"]),{
-        "relocalize_cut": ParameterValue(LaunchConfiguration("relocalize_cut"), value_type=bool),
-        "relocalization.correction_mode": ParameterValue(
-            LaunchConfiguration("relocalization_correction_mode"), value_type=int),
-        "relocalization.registration_strategy": ParameterValue(
-            LaunchConfiguration("relocalization_registration_strategy"), value_type=str),
-        "cut_speed_m_s": ParameterValue(LaunchConfiguration("cut_speed_m_s"), value_type=float),
-        "skip_cutting_motion": False,
-        "enable_cutting_process": True,
-        "kerf_process_recording": ParameterValue(LaunchConfiguration("kerf_identification"), value_type=bool),
-        "height.enable_voltage_tracking": True,
-        "height.status_timeout_ms": 750,
-        "height.prepare_timeout_ms": 5000,
-        "height.search_timeout_ms": 8000,
-        "height.home_timeout_ms": 20000,
-        "height.pierce_dwell_ms": 0,
-        "require_plan_approval": True,
-        "transit.velocity_scaling": 0.1,
-        "transit.acceleration_scaling": 0.01,
-        "cut_planning.mode": ParameterValue(
-    LaunchConfiguration("cut_planning_mode"),
-    value_type=str),
-        "cut_transit.return_home_between_cuts": True, # ParameterValue(LaunchConfiguration("return_home_between_cuts"), value_type=bool),
-        "cut_transit.return_home_after_last_cut": True, #ParameterValue(LaunchConfiguration("return_home_after_last_cut"), value_type=bool),
-        "cut_geometry.max_pose_samples": 64,
-        "cut_geometry.feasible_samples": 8,
-        "cut_geometry.refinement_iterations": 8,
-        "cut_geometry.ik_timeout_s": 0.05,
-        "cut_geometry.waypoint_beam_width": 3,
-        "cut_geometry.explore_ik_branches": True,
-        "cut_sampling.max_candidates_per_roll": 3,
-        "cut_geometry.direction_seed_states": ["cut_forward", "cut_down", "cut_up"],
-        "cut_geometry.direction_seed_pose_samples": 12,
-        # Geometric seed + reference seed + bounded local perturbations;
-        # only the final two attempts per roll explore globally.
-        "cut_sampling.roll_samples": 8,
-        "cut_sampling.seeds_per_roll": 12,
-        "cut_sampling.global_seeds_per_roll": 3,
-        "cut_sampling.local_seed_radius_rad": 0.35,
-        "cut_sampling.local_ik_consistency_rad": 0.75,
-        "cut_sampling.max_candidates": 32,
-        "cut_cost.transit_weight": 3.0,
-        "cut_cost.process_weight": 1.0,
-        "cut_cost.preferred_joint_travel_rad": 1.0,
-        "cut_cost.excess_travel_weight": 8.0,
-        # Optional hard limit on accumulated travel of any joint per transit.
-        # Zero keeps large but necessary transits available at a higher cost.
-        "cut_cost.max_transit_joint_travel_rad": 0.0,
-        },]
-        ,
-    )
+    def cut_profile_server(context):
+        return [Node(
+            package= "hb_robot_skills",
+            executable = "cut_profile_server",
+            name = "cut_profile_server",
+            output="screen",
+            ros_arguments=[
+            "--log-level",
+            "move_group_interface:=warn",
+        ],
+            # prefix = ["gdb -ex run --args"],
+            # parameters = [moveit_config.robot_description,
+            # moveit_config.robot_description_semantic,
+            # moveit_config.robot_description_kinematics,
+            parameters = [moveit_config.to_dict(), home_parameters, _inspection_measurement_parameters(context),
+            PathJoinSubstitution([FindPackageShare("hb_robot_skills"), "config", "cut_relocalization.yaml"]),{
+            "relocalize_cut": ParameterValue(LaunchConfiguration("relocalize_cut"), value_type=bool),
+            "relocalization.correction_mode": ParameterValue(
+                LaunchConfiguration("relocalization_correction_mode"), value_type=int),
+            "relocalization.registration_strategy": ParameterValue(
+                LaunchConfiguration("relocalization_registration_strategy"), value_type=str),
+            "flange_lead_in_m": ParameterValue(LaunchConfiguration("flange_lead_in_m"), value_type=float),
+            "flange_lead_out_m": ParameterValue(LaunchConfiguration("flange_lead_out_m"), value_type=float),
+            "flange_back_cut_enabled": ParameterValue(LaunchConfiguration("flange_back_cut_enabled"), value_type=bool),
+            "flange_back_cut_m": ParameterValue(LaunchConfiguration("flange_back_cut_m"), value_type=float),
+            "flange_retry_extra_inboard_m": ParameterValue(LaunchConfiguration("flange_retry_extra_inboard_m"), value_type=float),
+            "cut_speed_m_s": ParameterValue(LaunchConfiguration("cut_speed_m_s"), value_type=float),
+            "web_cut_speed_m_s": ParameterValue(LaunchConfiguration("web_cut_speed_m_s"), value_type=float),
+            "skip_cutting_motion": False,
+            "enable_cutting_process": True,
+            "kerf_process_recording": ParameterValue(LaunchConfiguration("kerf_identification"), value_type=bool),
+            "height.enable_voltage_tracking": True,
+            "height.status_timeout_ms": 750,
+            "height.prepare_timeout_ms": 5000,
+            "height.search_timeout_ms": 8000,
+            "height.home_timeout_ms": 20000,
+            "height.pierce_dwell_ms": 0,
+            "require_plan_approval": True,
+            "transit.velocity_scaling": 0.1,
+            "transit.acceleration_scaling": 0.01,
+            "cut_planning.mode": ParameterValue(
+        LaunchConfiguration("cut_planning_mode"),
+        value_type=str),
+            "cut_transit.return_home_between_cuts": True, # ParameterValue(LaunchConfiguration("return_home_between_cuts"), value_type=bool),
+            "cut_transit.return_home_after_last_cut": True, #ParameterValue(LaunchConfiguration("return_home_after_last_cut"), value_type=bool),
+            "cut_geometry.max_pose_samples": 64,
+            "cut_geometry.feasible_samples": 8,
+            "cut_geometry.refinement_iterations": 8,
+            "cut_geometry.ik_timeout_s": 0.05,
+            "cut_geometry.waypoint_beam_width": 3,
+            "cut_geometry.explore_ik_branches": True,
+            "cut_sampling.max_candidates_per_roll": 3,
+            "cut_geometry.direction_seed_states": ["cut_forward", "cut_down", "cut_up"],
+            "cut_geometry.direction_seed_pose_samples": 12,
+            # Geometric seed + reference seed + bounded local perturbations;
+            # only the final two attempts per roll explore globally.
+            "cut_sampling.roll_samples": 8,
+            "cut_sampling.seeds_per_roll": 12,
+            "cut_sampling.global_seeds_per_roll": 3,
+            "cut_sampling.local_seed_radius_rad": 0.35,
+            "cut_sampling.local_ik_consistency_rad": 0.75,
+            "cut_sampling.max_candidates": 32,
+            "cut_cost.transit_weight": 3.0,
+            "cut_cost.process_weight": 1.0,
+            "cut_cost.preferred_joint_travel_rad": 1.0,
+            "cut_cost.excess_travel_weight": 8.0,
+            # Optional hard limit on accumulated travel of any joint per transit.
+            # Zero keeps large but necessary transits available at a higher cost.
+            "cut_cost.max_transit_joint_travel_rad": 0.0,
+            },]
+            ,
+        )]
     def inspect_cut_server(context):
         measurement = _inspection_measurement_parameters(context)
         return [
@@ -174,7 +181,8 @@ def generate_launch_description():
                          LaunchConfiguration("inspect_cut_measurement_strategy").perform(context).strip()
                          else "measurement YAML"]),
             Node(package="hb_robot_skills", executable="inspect_cut_server", name="inspect_cut_server", output="screen",
-             parameters=[moveit_config.to_dict(), str(relocalization_config), measurement, home_parameters, {
+             parameters=[moveit_config.to_dict(), str(relocalization_config), measurement, home_parameters,
+                 {k: v for k, v in relocalization_defaults.items() if k.startswith("transit.")}, {
                  "preview_only": ParameterValue(LaunchConfiguration("inspect_cut_preview_only"), value_type=bool),
                  "require_plan_approval": True,
                  "skip_inspection_motion": False,
@@ -188,8 +196,15 @@ def generate_launch_description():
         ]
 
     return LaunchDescription([
+        DeclareLaunchArgument("flange_lead_in_m", default_value="0.008", description="Flanges only: initial inboard ignition offset in metres; 0 disables entry sequence"),
+        DeclareLaunchArgument("flange_lead_out_m", default_value="0.003", description="Flange outer endpoint only: checked cutting tail then torch-OFF return to saved retract start; 0 disables"),
+        DeclareLaunchArgument("flange_back_cut_enabled", default_value="true", description="Back-cut after the first flange pierce; retry is always forward-only"),
+        DeclareLaunchArgument("flange_back_cut_m", default_value="0.008", description="Initial back-cut distance, capped at the planned edge; 0 disables back-cut"),
+        DeclareLaunchArgument("flange_retry_extra_inboard_m", default_value="0.001", description="One forward-only re-entry after back-cut arc loss, this far beyond first entry; 0 disables retry; no intervening inspection"),
         DeclareLaunchArgument("cut_speed_m_s", default_value="0.008",
-            description="Cut TCP speed in metres/second (0.008 = 8 mm/s). Startup setting; new cuts and retained residual cuts inherit it."),
+            description="Flange/default cut TCP speed in metres/second (0.008 = 8 mm/s). Retained by new plans and recuts; webs use web_cut_speed_m_s."),
+        DeclareLaunchArgument("web_cut_speed_m_s", default_value="0.015",
+            description="Web-only cut TCP speed in metres/second (0.015 = 15 mm/s). Retained by new plans, relocalization and recuts. Restart skills to change."),
         DeclareLaunchArgument("inspection_home_state", default_value="inspection_haulotte",
             description="SRDF named joint state for global inspection home, NBV home bounds and home transits. Restart skills after changing."),
         DeclareLaunchArgument("get_env_collision_objects",
@@ -289,7 +304,7 @@ def generate_launch_description():
         OpaqueFunction(function=inspect_cut_server),
         Node(package="hb_robot_skills", executable="return_to_inspection_home_server",
              output="screen", parameters=[moveit_config.to_dict(), home_parameters]),
-        cut_profile_server,
+        OpaqueFunction(function=cut_profile_server),
         inspect_profile_server
     ])
 

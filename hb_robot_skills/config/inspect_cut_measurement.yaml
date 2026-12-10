@@ -12,17 +12,21 @@ inspect_cut_server:
     laser_line.standoff_m: 0.22
     # Optional normal-distance search (0..0.025 m); zero preserves 220 mm.
     # Every sampled route still needs full collision/travel validation and approval.
-    laser_line.standoff_search_radius_m: 0.0
+    laser_line.standoff_search_radius_m: 0.01
     laser_line.speed_m_s: 0.005
+    # Shared preflight/execution settings preserve the existing inspection speed.
+    laser_line.transit_velocity_scaling: 0.05
+    laser_line.transit_acceleration_scaling: 0.01
     laser_line.cartesian_step_m: 0.002
     laser_line.max_joint_step_rad: 0.15
-    # Full 220 mm left-web replay required 1.01167 rad, with 0.00653 rad steps.
-    laser_line.max_station_joint_delta_rad: 1.05
+    # Permit the ~1.48 rad entry changes measured in the current scene. Keep
+    # adjacent steps at 0.15 rad, full collision checks and 2 rad excess travel.
+    laser_line.max_station_joint_delta_rad: 1.65
     # Parallel shifts along the laser line; roll stays fixed. Incidence samples
     # remain inside max_axis_angle_rad, with the +X ray kept on the same kerf.
     # Full kerf endpoints retained. Reading s uses actual TF, not nominal timing.
-    laser_line.in_plane_search_radius_m: 0.01
-    laser_line.ik_timeout_s: 0.03
+    laser_line.in_plane_search_radius_m: 0.02
+    laser_line.ik_timeout_s: 0.05
     laser_line.samples_per_bin: 3
     laser_line.min_readings_per_cell: 1
     laser_line.max_cross_track_m: 0.005 # Tracking error about the approved offset sweep.
