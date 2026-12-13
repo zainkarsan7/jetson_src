@@ -1,5 +1,6 @@
 
 #include <hb_robot_skills/cut_profile_server.hpp>
+#include <hb_robot_interfaces/cut_interval_description.hpp>
 #include <moveit/robot_state/conversions.h>
 #include <moveit/collision_detection/collision_common.h>
 #include <moveit/robot_trajectory/robot_trajectory.h>
@@ -80,6 +81,7 @@ bool CutProfileServer::waitForRobotStationary(
     const auto quiet_samples = robot_stationary_window_->quietSamples();
     const double max_velocity = robot_stationary_window_->maxVelocity();
     const std::string reason = confirmed ? "confirmed" : robot_stationary_window_->reason();
+    const std::string diagnostics = robot_stationary_window_->diagnostics();
     lock.unlock();
 
     // Diagnostic only: CurrentStateMonitor may retain old velocity fields.
@@ -98,10 +100,10 @@ bool CutProfileServer::waitForRobotStationary(
             max_velocity,int(psm_has_velocities));
     } else {
         RCLCPP_ERROR(get_logger(),
-            "[ROBOT STOP UNCONFIRMED] elapsed_ms=%.1f stable_ms=%lld samples=%llu quiet_samples=%llu max_velocity=%.6f psm_has_velocities=%d reason=%s",
+            "[ROBOT STOP UNCONFIRMED] elapsed_ms=%.1f stable_ms=%lld samples=%llu quiet_samples=%llu max_velocity=%.6f psm_has_velocities=%d reason=%s %s",
             elapsed_ms,static_cast<long long>(stable_duration.count()),
             static_cast<unsigned long long>(samples),static_cast<unsigned long long>(quiet_samples),
-            max_velocity,int(psm_has_velocities),reason.c_str());
+            max_velocity,int(psm_has_velocities),reason.c_str(),diagnostics.c_str());
     }
     return confirmed;
 }
@@ -189,6 +191,14 @@ void CutProfileServer::executeStored(
     result->active_segment = active_segment_;
     result->execution_version = execution_version_;
     const auto pending=stored_plans_.find(id);
+    result->pre_ignition_failure=!success && result->executed && process_enabled_ &&
+        pending!=stored_plans_.end() && !pending->second.ignition_requested && completed_segments_==0;
+    if(pending!=stored_plans_.end()) pending->second.pre_ignition_failure=result->pre_ignition_failure;
+    if(result->pre_ignition_failure) {
+      result->message+="; ignition_requested=0; recover as pre-cut failure, no kerf inspection required";
+      RCLCPP_WARN(get_logger(),"[CUT NO IGNITION] plan=%s feature=%s stage=%s motion_executed=1 ignition_requested=0; recovery_then_retry_or_defer inspection=not_required",
+          id.c_str(),active_segment_.c_str(),stage.c_str());
+    }
     if(!success && !result->executed && pending!=stored_plans_.end() &&
         pending->second.localization_started && !pending->second.consumed)
       result->interrupted=true; // At a pre-cut station; return-home recovery is required.
@@ -289,8 +299,16 @@ void CutProfileServer::executeStored(
 
   stage = "approval";
   if(require_plan_approval_) {
-    RCLCPP_INFO(get_logger(), "[CUT PREFLIGHT] waiting for approval plan=%s", id.c_str());
-    const auto approved = waitForPlanApproval(h);
+    auto approval_intervals=stored.intervals;
+    if(approval_intervals.empty()) for(const auto& cut:stored.executable.cuts) {
+      hb_robot::recovery::Interval interval;
+      interval.segment_id=cut.name;interval.s0=0.;interval.s1=1.;
+      approval_intervals.push_back(interval);
+    }
+    const std::string description=std::string(stored.intervals.empty()?"CUT: ":"RECUT: ")+
+        hb_robot::recovery::describeCutIntervals(approval_intervals)+
+        "; final planned interval(s), s on original feature; plan="+id;
+    const auto approved = waitForPlanApproval(h,description);
       if (approved != MotionOutcome::SUCCESS) {
           result->approval_rejected =
               approved == MotionOutcome::REJECTED;
@@ -478,7 +496,7 @@ void CutProfileServer::executeStored(
       if(!validate(cut.process.approach, cut.name, "approach")) return;
       if(!validate(cut.process.cut, cut.name, "cut")) return;
       if(!validate(cut.process.retract, cut.name, "retract")) return;
-      if(cut.transit_out && !validate(*cut.transit_out, cut.name, "return_home")) return;
+      if(cut.transit_out && !validate(*cut.transit_out, cut.name, cut.retain_residual_exit?"retained_escape_to_station":relocalize_cut_?"return_saved_station":"return_home")) return;
     }
   }
 
@@ -561,6 +579,7 @@ void CutProfileServer::executeStored(
   }
   if(!armed) {finish("New stop arrived during cut admission/approval");return;}
   stored.consumed = true;
+  stored.ignition_requested=false;stored.pre_ignition_failure=false;
   for(const auto& interval : stored.intervals)
     attempted_[stored.cut_id].push_back(interval);
   std_msgs::msg::UInt64 event;
@@ -583,7 +602,10 @@ void CutProfileServer::executeStored(
     return;
   }
   stage = "complete";
-  finish(process_enabled_ ?
+  result->process_retry_exhausted=std::any_of(stored.executable.cuts.begin(),stored.executable.cuts.end(),
+      [](const auto& cut){return cut.residual_retry_exhausted;});
+  finish(result->process_retry_exhausted ?
+      "recut arc retries exhausted; process unresolved; checked exit and saved-station return completed; next residual requires approval" : process_enabled_ ?
       "cut motion completed; separation requires verification" :
       "motion dry run completed; torch disabled; separation not verified", true);
 }

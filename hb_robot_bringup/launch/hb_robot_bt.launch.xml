@@ -3,6 +3,8 @@
     <arg name="bt_log_path" default="$(eval &quot;'/ssd/data/cut_control_events/bt_' + str(__import__('time').time_ns()) + '.fbl'&quot;)"
          description="BehaviorTree transition log; unique per launch. Parent directory must exist."/>
     <arg name="relocalize_cut" default="true"/>
+    <arg name="recut_merge_gap_m" default="0.004" description="Join repair intervals separated by at most this physical distance; zero disables extra merging."/>
+    <arg name="recut_local_hold" default="true" description="Hold at a checked residual endpoint between separately approved intervals, retaining the station escape route."/>
     <arg name="ang_tol" default="0.15" description="Torch tilt tolerance in radians on each constrained axis; axial roll remains free."/>
     <arg name="task_state_timeout_ms" default="1500"/>
     <arg name="goal_admission_wait_s" default="5.0"/>
@@ -20,6 +22,8 @@
     <param name="standoff" value = "0.01"/>
     <param name="ang_tol" value="$(var ang_tol)" type="float"/>
     <param name="relocalize_cut" value="$(var relocalize_cut)" type="bool"/>
+    <param name="recut_merge_gap_m" value="$(var recut_merge_gap_m)" type="float"/>
+    <param name="recut_local_hold" value="$(var recut_local_hold)" type="bool"/>
     <param name="task_state_timeout_ms" value="$(var task_state_timeout_ms)" type="int"/>
     <param name="goal_admission_wait_s" value="$(var goal_admission_wait_s)" type="float"/>
     <param name="inspect_profile_max_views" value="$(var inspect_profile_max_views)" type="int"/>

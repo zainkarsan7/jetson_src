@@ -1,7 +1,11 @@
+#include <map>
+#include <sstream>
 #include "hb_robot_skills/inspection_home.hpp"
 #include "hb_robot_skills/cut_transit_parameters.hpp"
 #include "hb_robot_skills/laser_line_parameters.hpp"
 #include "hb_robot_skills/cut_relocalizer.hpp"
+#include "hb_robot_skills/motion/residual_trajectory.hpp"
+#include "hb_robot_skills/laser_line_inspection.hpp"
 #include "hb_robot_skills/local_cut_registration.hpp"
 #include "hb_robot_skills/local_model_registration.hpp"
 #include "hb_robot_skills/motion/trajectory_splice.hpp"
@@ -15,6 +19,7 @@
 #include "hb_robot_skills/motion/transit_planner.hpp"
 #include "hb_robot_skills/motion/checked_joint_path.hpp"
 #include "hb_robot_skills/motion/planning_budget.hpp"
+#include "hb_robot_skills/motion/stationary_state.hpp"
 #include "hb_robot_skills/workpiece_commit_validation.hpp"
 #include <moveit/robot_state/conversions.h>
 #include <moveit/kinematic_constraints/utils.h>
@@ -54,8 +59,12 @@ CutRelocalizer::Plan joinStationPlans(const CutRelocalizer::Plan& a,const CutRel
 } // namespace
 
 CutRelocalizer::CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group,
-    double velocity, double acceleration):node_(node),group_(group),group_name_(group.getName()),
+    double velocity, double acceleration,std::optional<PlanningInputs> planning_inputs):
+    planning_inputs_(std::move(planning_inputs)),node_(node),group_(group),group_name_(group.getName()),
     velocity_(velocity),acceleration_(acceleration) {
+  const auto transit_parameters=cutTransitSearchParameters(*node_);
+  RCLCPP_INFO(node_->get_logger(),"[TRANSIT CLEARANCE] workpiece_mm=%.1f scope=transits_only process_geometry=unchanged",
+      transit_parameters.workpiece_clearance_m*1000.);
   inspection_home_state_ = inspectionHomeParameter(*node_);
   validateInspectionHome(group_.getRobotModel(), group_name_, inspection_home_state_);
   const auto measurement=parameter<std::string>(node_,"measurement_strategy","rgbd");
@@ -95,7 +104,9 @@ CutRelocalizer::CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group
   attitude_frame_=parameter<std::string>(node_,"relocalization.platform_frame","HB_carriage");
   frame_=group_.getPlanningFrame();
   standoff_=positive("camera_standoff_m",0.30);
-  station_radius_=positive("station_joint_radius_rad",1.0);
+  station_radius_=positive("station_joint_radius_rad",2.5);
+  RCLCPP_INFO(node_->get_logger(),"[CUT STATION BOUNDARY POLICY] cut_joint_envelope_rad=%.3f stationary_seed_dynamics=zero laser_sweep_dynamics=retained; collision_and_adjacent_step_checks=unchanged",
+      station_radius_);
   adapt_radius_=positive("adaptation_joint_radius_rad",0.35);
   max_translation_=positive("max_translation_m",0.03);
   max_rotation_=positive("max_rotation_rad",0.08);
@@ -133,6 +144,17 @@ CutRelocalizer::CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group
       static_cast<int>(correction_mode_),local_registration::correctionModeName(correction_mode_),
       local_registration::allowsRotation(correction_mode_)?"ICP":"locked",
       local_registration::allowsRotation(correction_mode_)?(use_attitude_?"enabled":"disabled"):"disabled for locked rotation");
+  if(planning_inputs_) {
+    const auto& input=*planning_inputs_;
+    if(!input.camera_info.width || !input.camera_info.height || input.camera_info.header.frame_id.empty() ||
+       !input.link_from_optical.matrix().allFinite() ||
+       !(input.link_from_optical.linear().transpose()*input.link_from_optical.linear()).isApprox(Eigen::Matrix3d::Identity(),1e-6) ||
+       std::abs(input.link_from_optical.linear().determinant()-1.)>1e-6)
+      throw std::invalid_argument("Invalid offline planning calibration");
+    hb_perception::RawCameraProjection checked_projection(input.camera_info);
+    RCLCPP_INFO(node_->get_logger(),"[CUT STATION OFFLINE] fixed calibration; acquisition and platform receivers absent");
+    return;
+  }
   tf_=std::make_unique<tf2_ros::Buffer>(node_->get_clock());
   listener_=std::make_unique<tf2_ros::TransformListener>(*tf_);
   rgbd_=std::make_unique<hb_perception::CroppedRGBDAcquisition>(node_.get(),tf_.get(),frame_,
@@ -161,14 +183,17 @@ CutRelocalizer::~CutRelocalizer() {
 }
 
 CutRelocalizer::MeasurementToken CutRelocalizer::stationarySession() const {
+  if(!platform_monitor_) throw std::logic_error("Offline planner cannot acquire observations");
   return platform_monitor_->snapshot().token;
 }
 
 void CutRelocalizer::checkStationarySupervision(const MeasurementToken& token,const char* stage) const {
+  if(!platform_monitor_) throw std::logic_error("Offline planner cannot acquire observations");
   StationaryPlatformHistory::check(token,platform_monitor_->snapshot(),stage);
 }
 
 void CutRelocalizer::awaitStationarySupervision(MeasurementToken& token,const std::function<bool()>& canceled) {
+  if(!platform_monitor_) throw std::logic_error("Offline planner cannot acquire observations");
   bool waiting=false;
   while(rclcpp::ok()) {
     check(canceled);
@@ -235,7 +260,7 @@ CutRelocalizer::State CutRelocalizer::first(const Plan& p) const {
   if(t.points.empty() || t.points.front().positions.size()!=t.joint_names.size())
     throw std::runtime_error("Empty/malformed local trajectory");
   for(size_t j=0;j<t.joint_names.size();++j) state.setVariablePosition(t.joint_names[j],t.points.front().positions[j]);
-  state.update();return state;
+  state.update();return motion::stationaryState(state);
 }
 CutRelocalizer::State CutRelocalizer::last(const Plan& p) const {
   auto state=first(p);const auto& t=p.trajectory_.joint_trajectory;
@@ -248,6 +273,15 @@ CutRelocalizer::Plan CutRelocalizer::plan(const State& from,const State& to,
     double velocity,double acceleration,const std::function<bool()>& canceled) {
   check(canceled);
   // In-process planning passes the private scene to the actual planning plugin.
+  if(planner=="PTP"&&jointMax(from,to,from.getJointModelGroup(group_name_))<.001) {
+    auto output=motion::exactShortJointConnector(from,to,group_name_,group_.getEndEffectorLink(),velocity,acceleration);
+    std::string why;
+    if(!motion::checkedJointPath(output.trajectory_,scene,group_name_,why,.0001))
+      throw std::runtime_error("short_connector_"+why);
+    RCLCPP_INFO(node_->get_logger(),"[CUT SHORT CONNECTOR] delta_rad=%.9f endpoints=exact timing=joint_limits collision_step_rad=0.0001",
+        jointMax(from,to,from.getJointModelGroup(group_name_)));
+    return output;
+  }
   // MoveGroupInterface::plan() cannot silently substitute the monitored world.
   const std::string pipeline="pilz_industrial_motion_planner";
   auto& loaded=pipelines_[pipeline];
@@ -259,7 +293,7 @@ CutRelocalizer::Plan CutRelocalizer::plan(const State& from,const State& to,
   request.group_name=group_name_;request.pipeline_id=pipeline;request.planner_id=planner;
   request.allowed_planning_time=3.0;request.num_planning_attempts=1;
   request.max_velocity_scaling_factor=velocity;request.max_acceleration_scaling_factor=acceleration;
-  moveit::core::robotStateToRobotStateMsg(from,request.start_state);
+  moveit::core::robotStateToRobotStateMsg(planner=="PTP"?motion::stationaryState(from):from,request.start_state);
   request.goal_constraints={kinematic_constraints::constructGoalConstraints(to,from.getJointModelGroup(group_name_))};
   planning_interface::MotionPlanResponse response;
   if(!loaded->generatePlan(scene,request,response) || response.error_code_.val!=moveit_msgs::msg::MoveItErrorCodes::SUCCESS ||
@@ -275,10 +309,11 @@ CutRelocalizer::Plan CutRelocalizer::transit(const State& a,const State& b,
     const planning_scene::PlanningSceneConstPtr& scene,const std::function<bool()>& canceled) {
   check(canceled);
   if(jointMax(a,b,a.getJointModelGroup(group_name_))<1e-6) {
-    State held=a;
+    State held=motion::stationaryState(a);
     const bool dirty=held.dirtyCollisionBodyTransforms();
     std::string failure;
-    if(!motion::checkedStationaryState(held,scene,group_name_,failure)) {
+    const auto transit_scene=motion::workpieceTransitScene(scene,node_->get_parameter("transit.workpiece_clearance_m").as_double());
+    if(!motion::checkedStationaryState(held,transit_scene,group_name_,failure)) {
       RCLCPP_ERROR(node_->get_logger(),
           "[CUT STATION HOLD REJECT] input_transforms_dirty=%d predicate=%s",
           int(dirty),failure.c_str());
@@ -294,6 +329,8 @@ CutRelocalizer::Plan CutRelocalizer::transit(const State& a,const State& b,
     hold.trajectory_.joint_trajectory.points.push_back(point);
     return hold;
   }
+  if(jointMax(a,b,a.getJointModelGroup(group_name_))<.001)
+    return plan(a,b,motion::workpieceTransitScene(scene,node_->get_parameter("transit.workpiece_clearance_m").as_double()),"PTP",velocity_,acceleration_,canceled);
   auto options=cutTransitSearchParameters(*node_);
   options.velocity_scaling=velocity_;options.acceleration_scaling=acceleration_;
   options.validate=[&](const Plan& candidate) {
@@ -309,9 +346,9 @@ CutRelocalizer::Plan CutRelocalizer::transit(const State& a,const State& b,
   auto home=a;home.setToDefaultValues(jmg,inspection_home_state_);
   home.copyJointGroupPositions(jmg,options.home_joints);
   options.guided_joint_limits_rad.assign(jmg->getVariableCount(),1.25);
-  options.request_plan=[&](auto& group,auto& output) {
+  options.request_plan_in_scene=[&](auto& group,auto& output,const auto& transit_scene) {
     check(canceled);
-    const auto result=transit_planner_->plan(group,output,scene);
+    const auto result=transit_planner_->plan(group,output,transit_scene);
     check(canceled);return result;
   };
   motion::PlanningBudget budget(transit_budget_s_,canceled);
@@ -326,6 +363,17 @@ bool CutRelocalizer::pathValid(const Plan& p,const planning_scene::PlanningScene
   if(!local->isPathValid(p.start_state_,p.trajectory_,group_name_)) return false;
   return !conservative || localCutScene(baseline,CutLocalContext{})->isPathValid(p.start_state_,p.trajectory_,group_name_);
 }
+bool CutRelocalizer::transitPathValid(const Plan& p,const planning_scene::PlanningSceneConstPtr& baseline,
+    const CutLocalContext& c,bool conservative) const {
+  const double margin=node_->get_parameter("transit.workpiece_clearance_m").as_double();
+  std::string why;
+  const bool local=motion::checkedJointPath(p.trajectory_,
+      motion::workpieceTransitScene(localCutScene(baseline,c),margin),group_name_,why);
+  const bool valid=local && (!conservative || motion::checkedJointPath(p.trajectory_,
+      motion::workpieceTransitScene(localCutScene(baseline,CutLocalContext{}),margin),group_name_,why));
+  if(!valid) RCLCPP_WARN(node_->get_logger(),"[TRANSIT REVALIDATION REJECT] predicate=%s",why.c_str());
+  return valid;
+}
 
 CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::ExecutableCut& cut,
     const hb_perception::ProfileModel& geometry,const hb_robot_interfaces::msg::ProfileEstimate& estimate,
@@ -335,6 +383,11 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
   // Planning consumes intrinsics, not a new surface measurement. The persistent
   // receiver already validates the CameraInfo in latest(). Reuse it across
   // features/sweeps; a missed next frame cannot invalidate a solved cut.
+  sensor_msgs::msg::CameraInfo info;
+  Eigen::Isometry3d link_from_optical;
+  if(planning_inputs_) {
+    info=planning_inputs_->camera_info;link_from_optical=planning_inputs_->link_from_optical;
+  } else {
   auto calibration=rgbd_->latest();
   const bool retained=calibration && calibration->rgb_camera_info;
   const rclcpp::Time any_valid_stamp(0,0,node_->get_clock()->get_clock_type());
@@ -347,16 +400,18 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
     calibration=rgbd_->acquireAfter(any_valid_stamp,500ms);
   }
   check(canceled);
-  const auto& info=*calibration->rgb_camera_info;
+  info=*calibration->rgb_camera_info;
   const auto optical=info.header.frame_id;
   // This is the fixed camera-link/optical-frame extrinsic, NOT world-to-camera.
   // Do not require historical TF at an arbitrarily old calibration timestamp.
-  const Eigen::Isometry3d link_from_optical=tf2::transformToEigen(tf_->lookupTransform(camera_,optical,
+  link_from_optical=tf2::transformToEigen(tf_->lookupTransform(camera_,optical,
       any_valid_stamp,rclcpp::Duration::from_seconds(1.0)));
   RCLCPP_INFO(node_->get_logger(),
       "[CUT STATION CALIBRATION] feature=%s source=%s frame=%s size=%ux%u fx=%.3f fy=%.3f observation_age_ms=%.1f freshness_required=0 purpose=planning_intrinsics",
       cut.name.c_str(),retained?"retained_valid_observation":"first_valid_observation",optical.c_str(),
       info.width,info.height,info.k[0],info.k[4],(node_->now()-calibration->stamp).seconds()*1000.0);
+  }
+  const auto optical=info.header.frame_id;
   const auto entry=first(cut.process.approach), exit=last(cut.process.retract), home=first(cut.transit_in);
   const auto* jmg=home.getJointModelGroup(group_name_);
   std::vector<double> entry_q,exit_q;
@@ -410,7 +465,8 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
   size_t route_rejected=0,checked=0,duplicates=0;
   std::string last_failure="no_visible_collision_free_IK_inside_joint_bounds";
   std::vector<State> tried;
-  const auto tryStation=[&](const State& state,const std::string& origin) -> std::optional<StationPlan> {
+  const auto tryStation=[&](const State& sample,const std::string& origin,const LaserSweepPlan* laser=nullptr) -> std::optional<StationPlan> {
+    const auto state=motion::stationaryState(sample);
     check(canceled);
     if(std::any_of(tried.begin(),tried.end(),[&](const auto& old){return jointMax(old,state,jmg)<1e-4;})) {
       ++duplicates;return {};
@@ -431,11 +487,12 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
         "[CUT STATION CANDIDATE] feature=%s origin=%s candidate=%zu entry_dq=%.3f exit_dq=%.3f branch_dq=%.3f radius=%.3f target_in_camera=[%.3f %.3f %.3f] axis_deg=%.1f incidence_deg=%.1f framed=%zu/%zu pixel_margin=%.1f result=%s",
         cut.name.c_str(),origin.c_str(),checked,entry_dq,exit_dq,branch_dq,station_radius_,p.x(),p.y(),p.z(),framing.axis_angle_rad*180/M_PI,framing.incidence_rad*180/M_PI,
         framing.visible,framing.required,framing.pixel_margin,failed.empty()?"checking_connectors":failed.c_str());
+    if(station_observer_) station_observer_(state,origin,failed.empty()?"checking_connectors":failed);
     if(!failed.empty()) {last_failure="origin="+origin+" predicate="+failed;return {};}
     std::string stage="station_to_entry";
     try {
       StationPlan result;
-      result.feature=material;
+      result.feature=material;result.camera_info=info;
       result.station_to_entry=transit(state,entry,scene,canceled);
       stage="exit_to_station";
       result.exit_to_station=transit(exit,state,scene,canceled);
@@ -458,9 +515,10 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
       std::string home_endpoints;
       if(!motion::checkStoredRouteEndpoints(to_home.trajectory_,state,expected_home,group_name_,home_endpoints))
         throw std::runtime_error("Stored station home route: "+home_endpoints);
-      if(!scene->isPathValid(result.to_station.start_state_,result.to_station.trajectory_,group_name_) ||
-          !scene->isPathValid(to_home.start_state_,to_home.trajectory_,group_name_))
-        throw std::runtime_error("Reused home route is invalid in station scene");
+      std::string route_failure;
+      if(!motion::checkedJointPath(result.to_station.trajectory_,scene,group_name_,route_failure,.01) ||
+          !motion::checkedJointPath(to_home.trajectory_,scene,group_name_,route_failure,.01))
+        throw std::runtime_error("Reused home route is invalid in station scene: "+route_failure);
       auto& c=result.context;
       c.header.frame_id=frame_;c.header.stamp=node_->now();c.source_plan_id=plan_id;
       c.context_id=plan_id+"/station";c.cut_id=cut_id;c.feature_id=cut.name;c.baseline=baseline;
@@ -471,7 +529,8 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
       RCLCPP_INFO(node_->get_logger(),"[CUT HOME ROUTE CHECK] feature=%s context=%s home=%s %s",
           cut.name.c_str(),c.context_id.c_str(),inspection_home_state_.c_str(),home_endpoints.c_str());
       stage="camera_and_laser_round_trip";
-      prepareLaserStation(c,material,state,entry,exit,scene,canceled);
+      if(laser) publishLaserStation(*laser,c,state,scene);
+      else prepareLaserStation(c,material,state,entry,exit,scene,canceled);
       {
         std::lock_guard<std::mutex> lock(attitude_mutex_);
         if(attitude_reference_id_==baseline.scene_id) result.baseline_attitude=reference_attitude_;
@@ -480,9 +539,11 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
           "[CUT STATION] feature=%s context=%s origin=%s entry_dq=%.3f exit_dq=%.3f checked=%zu IK=%zu ik_failed=%zu route_rejected=%zu attitude_baseline=%d",
           cut.name.c_str(),c.context_id.c_str(),origin.c_str(),entry_dq,exit_dq,checked,attempts,ik_failed,
           route_rejected,bool(result.baseline_attitude));
+      if(station_observer_) station_observer_(state,origin,"accepted");
       return result;
     } catch(const std::exception& error) {
       check(canceled);++route_rejected;last_failure="origin="+origin+" stage="+stage+" "+error.what();
+      if(station_observer_) station_observer_(state,origin,last_failure);
       RCLCPP_WARN(node_->get_logger(),"[CUT STATION ROUTE] feature=%s rejected: %s",cut.name.c_str(),last_failure.c_str());
       return {};
     }
@@ -491,6 +552,89 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
   // is needed if the camera already has a usable feature view at those joints.
   const auto direct=cutStationJointSamples(entry_q,exit_q);
   auto middle=entry;middle.setJointGroupPositions(jmg,direct.front().positions);middle.update();
+  const auto station_order=parameter<std::string>(node_,"relocalization.station_planning_order","laser_first");
+  if(station_order!="laser_first"&&station_order!="camera_first") throw std::invalid_argument("station_planning_order must be laser_first or camera_first");
+  if(laser_required_&&station_order=="laser_first") {
+    std::optional<StationPlan> selected;
+    LaserStationSearch search;
+    std::size_t camera_search_index=0;
+    search.candidates=[&](const robot_trajectory::RobotTrajectory& sweep) {
+      // Timed scan states are geometric seeds, not moving boundary conditions.
+      // Keep the original sweep untouched for execution and route validation.
+      const auto laser_middle=motion::stationaryState(sweep.getWayPoint(sweep.getWayPointCount()/2));
+      const auto laser_start=motion::stationaryState(sweep.getFirstWayPoint());
+      const auto laser_end=motion::stationaryState(sweep.getLastWayPoint());
+      ++camera_search_index;
+      const bool detail=camera_search_index<=3 || camera_search_index%10==0;
+      std::vector<State> cameras;
+      std::map<std::string,std::size_t> rejects,view_failures;
+      const auto add_camera=[&](const State& q,const char* source) {
+        std::vector<double> positions;q.copyJointGroupPositions(jmg,positions);
+        const double branch=cutStationBranchDistance(positions,entry_q,exit_q);
+        const auto pose=q.getGlobalLinkTransform(camera_)*link_from_optical;
+        const auto view=viewCheck(pose);
+        const bool bounds=q.satisfiesBounds(jmg),near=branch<=station_radius_;
+        // Preserve the original cheap-predicate order: diagnostics must not
+        // introduce collision work for a pose already rejected by bounds/view.
+        const bool collision_checked=bounds && near && bool(view);
+        const bool colliding=collision_checked && scene->isStateColliding(q,group_name_);
+        if(!bounds) ++rejects["joint_bounds"];
+        if(!near) ++rejects["cut_joint_envelope"];
+        if(!view) ++rejects[view.failed];
+        if(colliding) ++rejects["collision"];
+        if(detail && std::string(source)!="camera_ik") {
+          const Eigen::Vector3d p=pose.inverse()*target;
+          std::string pair=collision_checked?"clear":"not_checked_prerequisite_failed";
+          if(colliding) {
+            collision_detection::CollisionRequest req;collision_detection::CollisionResult res;
+            req.group_name=group_name_;req.contacts=true;req.max_contacts=1;scene->checkCollision(req,res,q);
+            if(!res.contacts.empty()) pair=res.contacts.begin()->first.first+"/"+res.contacts.begin()->first.second;
+          }
+          RCLCPP_INFO(node_->get_logger(),
+              "[CUT CAMERA AT LASER] feature=%s search=%zu source=%s view=%s target_camera_m=[%.3f %.3f %.3f] axis_deg=%.2f incidence_deg=%.2f angle_limit_deg=%.2f framed=%zu/%zu pixel_margin=%.1f required_margin=%.1f bounds=%d cut_branch_rad=%.3f cut_branch_limit_rad=%.3f collision=%s distance_to_camera_target_mm=%.1f",
+              cut.name.c_str(),camera_search_index,source,view.failed.empty()?"PASS":view.failed.c_str(),
+              p.x(),p.y(),p.z(),view.axis_angle_rad*180/M_PI,view.incidence_rad*180/M_PI,view_tilt*180/M_PI,
+              view.visible,view.required,view.pixel_margin,view_policy.image_margin_px,int(bounds),branch,station_radius_,pair.c_str(),
+              1000*(pose.translation()-(target+standoff_*outward)).norm());
+        }
+        if(!bounds || !near || !view || colliding) return;
+        if(std::none_of(cameras.begin(),cameras.end(),[&](const auto& old){return jointMax(old,q,jmg)<1e-4;})) cameras.push_back(motion::stationaryState(q));
+        else ++rejects["duplicate"];
+      };
+      add_camera(laser_middle,"laser_middle");add_camera(laser_start,"laser_start");add_camera(laser_end,"laser_end");
+      const auto direct_cameras=cameras.size();
+      const Eigen::Isometry3d optical_pose=laser_middle.getGlobalLinkTransform(camera_)*link_from_optical;
+      const auto wanted=frontInspectionPose(target+standoff_*outward,outward,optical_pose.linear());
+      auto camera_request=request;camera_request.num_candidates=std::min(sample_count,12);
+      camera_request.joint_delta=laser_config_->station_delta;
+      const auto diagnostic_visible=[&](const Eigen::Isometry3d& pose) {
+        const auto view=viewCheck(pose);
+        if(!view) ++view_failures[view.failed];
+        return bool(view);
+      };
+      const auto views=explorer.sampleViews({laser_middle,laser_start,laser_end},wanted,
+          camera_request,scene,3*(camera_request.num_candidates+1),diagnostic_visible,canceled);
+      for(const auto& view:views.views) add_camera(view.robot_state,"camera_ik");
+      std::stable_sort(cameras.begin(),cameras.end(),[&](const auto& a,const auto& b) {
+        return jointMax(a,laser_middle,jmg)<jointMax(b,laser_middle,jmg);
+      });
+      const auto counts=[](const auto& values) {std::ostringstream out;for(const auto& x:values) out<<x.first<<'='<<x.second<<' ';return out.str();};
+      RCLCPP_INFO(node_->get_logger(),
+          "[CUT STATION LASER FIRST] feature=%s search=%zu sweep_points=%zu nearby_cameras=%zu direct_laser_camera=%zu sampled_targets=%zu configured_samples=%d coupled_sample_cap=%zu camera_IK=%zu ik_no_solution=%zu ik_bounds=%zu target_view_rejected=%zu solved_view_rejected=%zu infeasible=%zu collision=%zu first_collision_pair=%s duplicate=%zu solved_views=%zu post_filter={%s} view_predicates={%s} seed_consistency_rad=%.3f cut_branch_limit_rad=%.3f ik_timeout_ms=%.1f camera_roll=free; IK_no_solution_is_not_proof_of_unreachability",
+          cut.name.c_str(),camera_search_index,sweep.getWayPointCount(),cameras.size(),direct_cameras,views.candidates,
+          sample_count,camera_request.num_candidates,views.ik_attempts,views.ik_no_solution,views.joint_bounds_rejected,
+          views.target_view_rejected,views.solved_view_rejected,views.feasibility_rejected,views.collision_rejected-views.feasibility_rejected,
+          views.first_collision_pair.empty()?"none":views.first_collision_pair.c_str(),views.duplicates,views.views.size(),
+          counts(rejects).c_str(),counts(view_failures).c_str(),camera_request.joint_delta,station_radius_,1000*ik_timeout);
+      return cameras;
+    };
+    search.accept=[&](const LaserSweepPlan& route,const State& camera) {
+      selected=tryStation(camera,"laser_first",&route);return bool(selected);
+    };
+    searchLaserFirst(material,estimate,middle,entry,exit,scene,search,canceled);
+    if(selected) return *selected;
+    throw std::runtime_error("Laser-first search returned no complete camera/cut station graph");
+  }
   for(const auto& candidate:direct) {
     auto state=entry;state.setJointGroupPositions(jmg,candidate.positions);state.update();
     if(auto result=tryStation(state,"cut_"+candidate.name)) return *result;
@@ -591,6 +735,7 @@ CutRelocalizer::StationPlan CutRelocalizer::planStation(const motion::Executable
 CutLocalContext CutRelocalizer::measure(const StationPlan& station,
     const hb_robot_interfaces::msg::WorkpieceReference& reference,const hb_perception::ProfileModel& geometry,
     const MeasurementToken& token,const std::function<bool()>& canceled) {
+  if(planning_inputs_) throw std::logic_error("Offline planner cannot acquire observations");
   auto context=station.context;
   const auto empty=std::make_shared<hb_perception::PointCloud>();
   for(const auto& entry:cloud_pubs_) publishCloud(entry.first,empty,node_->now());
@@ -1055,6 +1200,21 @@ CutLocalContext CutRelocalizer::measure(const StationPlan& station,
 motion::ExecutableCut CutRelocalizer::adapt(const motion::ExecutableCut& nominal,const StationPlan& saved_station,CutLocalContext& c,
     const planning_scene::PlanningSceneConstPtr& baseline,const std::function<bool()>& canceled) {
   auto result=nominal;
+  // Use the saved intrinsics and station pose; no new RGB-D/TF handoff.
+  const auto& info=saved_station.camera_info;
+  const hb_perception::RawCameraProjection projection(info);
+  Eigen::Isometry3d world_from_cut,optical;tf2::fromMsg(c.estimate.pose,world_from_cut);tf2::fromMsg(c.optical_pose,optical);
+  const auto& material=saved_station.feature;
+  const Eigen::Vector3d a=world_from_cut*Eigen::Vector3d(material.start.x(),material.start.y(),0);
+  const Eigen::Vector3d b=world_from_cut*Eigen::Vector3d(material.end.x(),material.end.y(),0);
+  const Eigen::Vector3d normal=world_from_cut.linear()*Eigen::Vector3d(material.outward_normal.x(),material.outward_normal.y(),0);
+  InspectionViewPolicy policy;policy.max_angle_rad=parameter<double>(node_,"relocalization.station_view_tilt_rad",0.2617993877991494);
+  const auto view=checkInspectionView(optical,a,b,normal,world_from_cut.linear().col(2),
+      info.width,info.height,policy,[&](const auto& p){return projection.project(p);},true);
+  RCLCPP_INFO(node_->get_logger(),"[CUT SAVED VIEW CHECK] feature=%s incidence_policy=retain_planned axis_deg=%.3f incidence_deg=%.3f limit_deg=%.3f framed=%zu/%zu pixel_margin=%.2f result=%s",
+      c.feature_id.c_str(),view.axis_angle_rad*180/M_PI,view.incidence_rad*180/M_PI,policy.max_angle_rad*180/M_PI,
+      view.visible,view.required,view.pixel_margin,view?"accepted":view.failed.c_str());
+  if(!view) throw std::runtime_error("stage=corrected_station_view predicate="+view.failed);
   const auto scene=localCutScene(baseline,c);
   const auto correction=localCorrection(c);
   const auto* jmg=group_.getRobotModel()->getJointModelGroup(group_name_);
@@ -1086,11 +1246,12 @@ motion::ExecutableCut CutRelocalizer::adapt(const motion::ExecutableCut& nominal
   if(jointMax(first(retained),nominal_exit,jmg)>1e-5 ||
       jointMax(last(retained),station,jmg)>1e-5)
     throw std::runtime_error("stage=station_return predicate=retained_retract_station_endpoints");
-  if(!pathValid(retained,baseline,c,true))
+  if(!transitPathValid(retained,baseline,c,true))
     throw std::runtime_error("stage=station_return predicate=retained_nominal_retract_to_station_scene");
   const auto connector=jointMax(exit,nominal_exit,jmg)<1e-6 ?
       transit(exit,nominal_exit,scene,canceled) :
-      plan(exit,nominal_exit,scene,"PTP",velocity_,acceleration_,canceled);
+      plan(exit,nominal_exit,motion::workpieceTransitScene(scene,
+          node_->get_parameter("transit.workpiece_clearance_m").as_double()),"PTP",velocity_,acceleration_,canceled);
   result.transit_out=joinStationPlans(connector,retained);
   RCLCPP_INFO(node_->get_logger(),
       "[CUT STATION RETURN] feature=%s route=corrected_retract->nominal_retract->saved_station connector_tcp_mm=%.3f connector_max_joint_rad=%.6f retained_points=%zu",
@@ -1101,10 +1262,10 @@ motion::ExecutableCut CutRelocalizer::adapt(const motion::ExecutableCut& nominal
   // NOW, before cut approval; the opposite original home route is an existing
   // bounded alternative, not a fresh unconstrained planning problem.
   Plan home;home.start_state_=c.home_start;home.trajectory_=c.home_trajectory;
-  if(!pathValid(home,baseline,c,true)) {
+  if(!transitPathValid(home,baseline,c,true)) {
     Plan alternate;moveit::core::robotStateToRobotStateMsg(station,alternate.start_state_);
     alternate.trajectory_=motion::reverseStoppedTrajectory(saved_station.to_station.trajectory_);
-    if(!pathValid(alternate,baseline,c,true))
+    if(!transitPathValid(alternate,baseline,c,true))
       throw std::runtime_error("stage=inspection_return_home predicate=both_retained_home_routes_invalid_after_correction");
     home=std::move(alternate);
     RCLCPP_INFO(node_->get_logger(),"[CUT STATION RETURN] inspection_home_route=reverse_original_home_to_station");

@@ -76,7 +76,9 @@ inline moveit_msgs::msg::RobotTrajectory spliceStoppedTrajectories(
   for(size_t i=0;i<dst.joint_names.size();++i)
     if(!std::isfinite(dst.points.back().positions[i]) || !std::isfinite(src.points.front().positions[i]) ||
         std::abs(dst.points.back().positions[i]-src.points.front().positions[i])>1e-4)
-      throw std::runtime_error("Station route splice has discontinuous joints");
+      throw std::runtime_error("Station route splice has discontinuous joints: joint="+dst.joint_names[i]+
+          " from="+std::to_string(dst.points.back().positions[i])+" to="+std::to_string(src.points.front().positions[i])+
+          " delta_rad="+std::to_string(std::abs(dst.points.back().positions[i]-src.points.front().positions[i]))+" limit_rad=0.0001");
   for(const auto* point:std::array<const trajectory_msgs::msg::JointTrajectoryPoint*,2>{&dst.points.back(),&src.points.front()})
     for(double velocity:point->velocities) if(!std::isfinite(velocity) || std::abs(velocity)>1e-4)
       throw std::runtime_error("Station route splice requires a stopped boundary");

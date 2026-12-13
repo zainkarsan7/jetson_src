@@ -373,3 +373,57 @@ ExecuteRecut still requires its own approval and all existing execution watchdog
 Logs: `[RECUT REUSE]` and `[RELOCALIZE REUSE]` identify the retained parent, interval,
 connection work and approval requirement.
 
+## Stationary station and transit planning
+
+Camera stations, PTP transits and retained station routes are stopped-to-stopped
+motions. A waypoint from a timed laser sweep is used only for its joint pose:
+`motion::stationaryState` copies its kinematics and sets velocity/acceleration
+to zero, removing effort. It never mutates the measured sweep or proves that the
+physical robot is stopped. Existing live stationary checks still govern execution.
+Guided-route assembly, OMPL simplification and residual/home-route retiming also
+discard inherited derivatives before computing new timing. Reversal and splice
+checks continue to reject routes whose computed boundary velocities are nonzero.
+
+`relocalization.station_joint_radius_rad` defaults to **2.5 rad**. It is the maximum
+unwrapped per-joint distance outside the approach/retract joint envelope, not a
+camera-angle tolerance or permission for a looping route. The web trace contained
+fully framed views around 2.22 rad that the previous 1.25 rad envelope rejected.
+The 1.65 rad camera-to-laser allowance, adjacent joint-step limits, collision
+checks, 2 rad excess-travel rejection, approval and watchdogs are unchanged.
+`[CUT STATION BOUNDARY POLICY]` reports the loaded policy at startup; existing
+`[CUT CAMERA AT LASER]` logs retain the actual envelope distance and rejection.
+
+
+## Full-feature flange recut entry
+
+A retained recut covering the original flange interval `s=[0,1]` uses the same
+configured inboard and back-cut geometry as an original flange cut. With current
+defaults this is 8 mm inboard, 8 mm back-cut, and one forward-only re-entry at
+9 mm from the original entry edge; the 3 mm tail and checked return are retained.
+The interval is tested in original-feature coordinates, independent of execution
+direction. Partial flange recuts (including intervals touching only one edge),
+web recuts and missing interval metadata retain forward-only residual entry.
+Zero inboard distance still disables the flange entry recipe.
+
+Full-flange recuts retain the existing residual arc-recovery contract: one retry,
+no inspection between attempts, and a checked torch-OFF exit with unresolved
+process evidence after retry exhaustion. Approval, collision checks, watchdogs,
+and saved station/transit reuse are unchanged. `[RECUT RETRY PLAN]` now reports
+`entry_policy`, actual inboard/back-cut/re-entry distances and retry availability.
+
+
+### Process evidence accounting (2026-12-13)
+
+Spatial process evidence uses timestamp-aligned measurements only while torch
+output is ON. OFF recovery, re-entry connections, retracts and tail returns do
+not count as assessed failed cutting and break the interpolation chain. An ON
+sample with measured transfer failure or valid out-of-policy voltage still
+provides negative evidence. A complete attempt with no dispatched cut retains
+the explicit no-cut result.
+
+Rejected/stale positions remain missing, including short gaps between otherwise
+fresh samples. A later dispatched recut supersedes older negative evidence only
+inside its requested interval; previous positive cutting evidence is retained.
+Missing coverage is not normalized into success. The existing unknown-bin recut
+policy, voltage thresholds, 250 ms evidence bounds and motion watchdogs remain
+unchanged. Startup logs KERF PROCESS ACCOUNTING version=2.

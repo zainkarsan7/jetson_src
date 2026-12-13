@@ -40,9 +40,11 @@ class _Logger:
 
 
 class InProcessKerf:
-    def __init__(self, config_path):
+    def __init__(self, config_path, flange_lead_in_m=None, flange_retry_extra_inboard_m=None):
         with open(config_path) as stream:
             parameters = yaml.safe_load(stream)['kerf_identification']['ros__parameters']
+        if flange_lead_in_m is not None: parameters['flange_lead_in_m']=float(flange_lead_in_m)
+        if flange_retry_extra_inboard_m is not None: parameters['flange_retry_extra_inboard_m']=float(flange_retry_extra_inboard_m)
         self.outgoing = collections.OrderedDict()
         self.logs = []
         self.enabled = set(TOPICS)

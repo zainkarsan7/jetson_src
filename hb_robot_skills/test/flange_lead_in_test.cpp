@@ -89,6 +89,43 @@ TEST(FlangeEntry, WebAndDisabledModeDoNotChangeAnyPath) {
   EXPECT_FALSE(addFlangeLeadIn(c,hb_perception::ProfileCutFeatureType::Flange,model(),"arm","torch",.1,.1));
 }
 
+TEST(ResidualRetry, BothFeatureTypesKeepFirstTraverseAndRetryForwardOnly) {
+  for(const auto type:{hb_perception::ProfileCutFeatureType::Flange,hb_perception::ProfileCutFeatureType::Web}) {
+    auto c=cut();c.residual_arc_retry=true;c.parameters.flange_lead_in_m=.008;
+    const auto original=c.process.cut.trajectory_;
+    ASSERT_TRUE(addResidualArcRetry(c,model(),"arm","torch",.1,.1));
+    EXPECT_FALSE(addFlangeLeadIn(c,type,model(),"arm","torch",.1,.1));
+    EXPECT_EQ(c.process.cut.trajectory_,original);EXPECT_FALSE(c.flange_backtrack);
+    ASSERT_TRUE(c.flange_reentry_forward);
+    const auto& p=c.flange_reentry_forward->trajectory_.joint_trajectory.points;
+    EXPECT_NEAR(p.front().positions[0],.001,1e-12);EXPECT_NEAR(p.back().positions[0],.1,1e-12);
+    for(size_t i=1;i<p.size();++i) EXPECT_GT(p[i].positions[0],p[i-1].positions[0]);
+    EXPECT_FALSE(addResidualArcRetry(c,model(),"arm","torch",.1,.1));
+  }
+}
+
+TEST(ResidualRetry, TinyIntervalClampsEntryAndUsesCheckedPathForRetryAndExit) {
+  auto c=cut();c.residual_arc_retry=true;c.process.cut=path({.04,.0403,.0408});
+  auto m=model();ASSERT_TRUE(addResidualArcRetry(c,m,"arm","torch",.1,.1));
+  EXPECT_NEAR(c.applied_flange_reentry_m,.0004,1e-12);
+  moveit::core::RobotState actual(m);actual.setToDefaultValues();
+  actual.setVariablePosition("travel",.0406);actual.update();
+  for(bool exit:{false,true}) {
+    const auto connection=residualArcConnection(c,actual,m,"arm","torch",.1,.1,exit);
+    const auto& p=connection.trajectory_.joint_trajectory.points;
+    EXPECT_NEAR(p.front().positions[0],.0406,1e-12);
+    EXPECT_NEAR(p.back().positions[0],exit?.0408:.0404,1e-12);
+    for(size_t i=1;i<p.size();++i) {
+      EXPECT_GE(p[i].positions[0],.04);EXPECT_LE(p[i].positions[0],.0408);
+      EXPECT_GT(rclcpp::Duration(p[i].time_from_start).seconds(),rclcpp::Duration(p[i-1].time_from_start).seconds());
+    }
+  }
+  actual.setVariablePosition("travel",.0408);actual.update();
+  EXPECT_NO_THROW(residualArcConnection(c,actual,m,"arm","torch",.1,.1,true));
+  actual.setVariablePosition("travel",.06);actual.update();
+  EXPECT_THROW(residualArcConnection(c,actual,m,"arm","torch",.1,.1,true),std::runtime_error);
+}
+
 TEST(FlangeEntry, ReentryIsOneMillimetreBeyondFirstPierceAndNeverBacktracks) {
   auto c=cut();
   ASSERT_TRUE(addFlangeLeadIn(c,hb_perception::ProfileCutFeatureType::Flange,model(),"arm","torch",.1,.1));
@@ -223,4 +260,79 @@ TEST(FlangeTail, RejectsUnsolvedAndWrongBranchWithoutChangingCut) {
   EXPECT_THROW(addFlangeTail(c,hb_perception::ProfileCutFeatureType::Flange,true,m,"arm","torch",.1,.1,
       [](auto& s,const auto&){s.setVariablePosition("travel",.5);return true;}),std::runtime_error);
   EXPECT_EQ(c.process.cut.trajectory_,saved);EXPECT_FALSE(c.flange_tail);
+}
+
+
+TEST(FullFlangeRecut, RestoresEightMillimetreEntryInBothDirectionsAndRetainsExit) {
+  for(bool reverse:{false,true}) {
+    auto c=cut();c.residual_arc_retry=true;c.parameters.flange_lead_in_m=.008;c.parameters.flange_back_cut_m=.008;
+    if(reverse) {c.process.approach=path({.11,.1});c.process.cut=path({.1,.06,.01,0});c.process.retract=path({0,-.01});}
+    const auto original=c.process;auto m=model();
+    ASSERT_TRUE(addCutEntry(c,hb_perception::ProfileCutFeatureType::Flange,m,"arm","torch",.1,.1,std::make_pair(0.,1.)));
+    EXPECT_TRUE(c.residual_arc_retry);EXPECT_FALSE(c.flange_retry_used);EXPECT_FALSE(c.residual_retry_exhausted);
+    ASSERT_TRUE(c.flange_backtrack);ASSERT_TRUE(c.flange_reentry_forward);ASSERT_TRUE(c.canonical_process);
+    EXPECT_NEAR(c.applied_flange_lead_in_m,.008,1e-12);EXPECT_NEAR(c.applied_flange_back_cut_m,.008,1e-12);
+    EXPECT_NEAR(c.applied_flange_reentry_m,.009,1e-12);
+    const double start=reverse?.1:0.,direction=reverse?-1.:1.,finish=reverse?0.:.1;
+    EXPECT_NEAR(c.process.approach.trajectory_.joint_trajectory.points.back().positions[0],start+direction*.008,1e-12);
+    EXPECT_NEAR(c.flange_backtrack->trajectory_.joint_trajectory.points.back().positions[0],start,1e-12);
+    EXPECT_EQ(c.process.retract.trajectory_,original.retract.trajectory_);
+    const auto& retry=c.flange_reentry_forward->trajectory_.joint_trajectory.points;
+    EXPECT_NEAR(retry.front().positions[0],start+direction*.009,1e-12);EXPECT_NEAR(retry.back().positions[0],finish,1e-12);
+    for(size_t i=1;i<retry.size();++i) EXPECT_GT(direction*(retry[i].positions[0]-retry[i-1].positions[0]),0.);
+    // Stops during back-cut or forward traverse both reconnect to the one
+    // preapproved retry; after exhaustion they retain the checked saved exit.
+    moveit::core::RobotState actual(m);actual.setToDefaultValues();
+    for(double stop:{.004,.06}) {
+      actual.setVariablePosition("travel",start+direction*stop);actual.update();
+      for(bool exit:{false,true}) {
+        const auto connection=residualArcConnection(c,actual,m,"arm","torch",.1,.1,exit);
+        EXPECT_NEAR(connection.trajectory_.joint_trajectory.points.back().positions[0],exit?finish:start+direction*.009,1e-12);
+      }
+    }
+    const auto prepared=c.process.cut.trajectory_;
+    EXPECT_FALSE(addCutEntry(c,hb_perception::ProfileCutFeatureType::Flange,m,"arm","torch",.1,.1,std::make_pair(0.,1.)));
+    EXPECT_EQ(c.process.cut.trajectory_,prepared);
+    restoreCanonicalCut(c);EXPECT_EQ(c.process.cut.trajectory_,original.cut.trajectory_);
+  }
+}
+
+TEST(FullFlangeRecut, PartialIntervalsAndWebsKeepForwardOnlyEntry) {
+  auto m=model();
+  for(const auto type:{hb_perception::ProfileCutFeatureType::Flange,hb_perception::ProfileCutFeatureType::Web}) {
+    for(const auto interval:{std::make_pair(0.,.5),std::make_pair(.5,1.),std::make_pair(.2,.8),std::make_pair(.001,1.),std::make_pair(0.,.999),std::make_pair(0.,1.)}) {
+      if(type==hb_perception::ProfileCutFeatureType::Flange && interval==std::make_pair(0.,1.)) continue;
+      auto c=cut();c.residual_arc_retry=true;c.parameters.flange_lead_in_m=.008;const auto original=c.process;
+      ASSERT_TRUE(addCutEntry(c,type,m,"arm","torch",.1,.1,interval));
+      EXPECT_EQ(c.process.approach.trajectory_,original.approach.trajectory_);EXPECT_EQ(c.process.cut.trajectory_,original.cut.trajectory_);
+      EXPECT_FALSE(c.flange_backtrack);EXPECT_DOUBLE_EQ(c.applied_flange_lead_in_m,0.);EXPECT_NEAR(c.applied_flange_reentry_m,.001,1e-12);
+    }
+  }
+}
+
+TEST(FullFlangeRecut, MissingIntervalDoesNotInferWholeFeatureFromPathLength) {
+  auto c=cut();c.residual_arc_retry=true;
+  ASSERT_TRUE(addCutEntry(c,hb_perception::ProfileCutFeatureType::Flange,model(),"arm","torch",.1,.1));
+  EXPECT_FALSE(c.flange_backtrack);EXPECT_DOUBLE_EQ(c.applied_flange_lead_in_m,0.);EXPECT_NEAR(c.applied_flange_reentry_m,.001,1e-12);
+}
+
+TEST(FullFlangeRecut, DisabledInboardKeepsGenericRetryAndDisabledBackcutKeepsInboard) {
+  auto c=cut();c.residual_arc_retry=true;c.parameters.flange_lead_in_m=0;
+  ASSERT_TRUE(addCutEntry(c,hb_perception::ProfileCutFeatureType::Flange,model(),"arm","torch",.1,.1,std::make_pair(0.,1.)));
+  EXPECT_FALSE(c.flange_backtrack);EXPECT_NEAR(c.applied_flange_reentry_m,.001,1e-12);
+  c=cut();c.residual_arc_retry=true;c.parameters.flange_lead_in_m=.008;c.parameters.flange_back_cut_enabled=false;
+  ASSERT_TRUE(addCutEntry(c,hb_perception::ProfileCutFeatureType::Flange,model(),"arm","torch",.1,.1,std::make_pair(0.,1.)));
+  EXPECT_FALSE(c.flange_backtrack);EXPECT_NEAR(c.applied_flange_lead_in_m,.008,1e-12);
+  EXPECT_NEAR(c.applied_flange_reentry_m,.009,1e-12);
+}
+
+TEST(FullFlangeRecut, EntryStillAllowsTailAndReturnToCanonicalEndpoint) {
+  auto c=cut();c.residual_arc_retry=true;c.parameters.flange_lead_in_m=.008;c.parameters.flange_back_cut_m=.008;auto m=model();
+  const auto retract=c.process.retract.trajectory_;
+  ASSERT_TRUE(addCutEntry(c,hb_perception::ProfileCutFeatureType::Flange,m,"arm","torch",.1,.1,std::make_pair(0.,1.)));
+  ASSERT_TRUE(addFlangeTail(c,hb_perception::ProfileCutFeatureType::Flange,true,m,"arm","torch",.1,.1,
+      [](auto& state,const auto& pose){state.setVariablePosition("travel",pose.translation().x());return true;}));
+  EXPECT_NEAR(c.flange_tail->trajectory_.joint_trajectory.points.back().positions[0],.103,1e-12);
+  EXPECT_NEAR(c.flange_tail_return->trajectory_.joint_trajectory.points.back().positions[0],.1,1e-12);
+  EXPECT_EQ(c.process.retract.trajectory_,retract);EXPECT_TRUE(c.residual_arc_retry);
 }

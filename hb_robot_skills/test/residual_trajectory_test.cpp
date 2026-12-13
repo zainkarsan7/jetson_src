@@ -32,6 +32,17 @@ TEST(ResidualTrajectory, GeometricBoundaryAndInteriorBranchAreRetained) {
   EXPECT_DOUBLE_EQ(parts[2].trajectory_.joint_trajectory.points.back().positions[0],.1);
   EXPECT_TRUE(cut.front().velocities.empty());EXPECT_TRUE(cut.back().accelerations.empty());
 }
+TEST(ResidualTrajectory, SubMilliradianConnectorKeepsExactEndpointsAndStoppedTiming) {
+  const auto m=model();moveit::core::RobotState a(m);a.setToDefaultValues();a.update();auto b=a;
+  b.setVariablePosition("travel",.0003);b.update();
+  const auto p=exactShortJointConnector(a,b,"arm","torch",.05,.01);
+  const auto& points=p.trajectory_.joint_trajectory.points;
+  ASSERT_GE(points.size(),2u);EXPECT_DOUBLE_EQ(points.front().positions[0],0.);
+  EXPECT_DOUBLE_EQ(points.back().positions[0],.0003);
+  EXPECT_GT(rclcpp::Duration(points.back().time_from_start).seconds(),0.);
+  EXPECT_NEAR(points.front().velocities[0],0.,1e-12);EXPECT_NEAR(points.back().velocities[0],0.,1e-12);
+  b.setVariablePosition("travel",.02);EXPECT_THROW(exactShortJointConnector(a,b,"arm","torch",.05,.01),std::invalid_argument);
+}
 TEST(ResidualTrajectory, EndpointAndWholeRecutsDoNotInventConnections) {
   const auto endpoint=splitResidualTrajectory(path(),{0,.1,.6,1},.973684,1);
   EXPECT_EQ(endpoint[2].trajectory_.joint_trajectory.points.size(),1u);
@@ -154,4 +165,48 @@ TEST(ResidualTrajectory, InvalidInputTimingIsNotHiddenByDuplicateCleanup) {
   points[1].time_from_start=rclcpp::Duration(0,492681);
   points[1].positions[0]=std::numeric_limits<double>::quiet_NaN();
   EXPECT_THROW(retimeResidualTrajectory(p,model(),"arm","torch",.015,.05,.01),std::invalid_argument);
+}
+
+TEST(ResidualTrajectory, HomeTransitDiscardsSlowParentTimingButKeepsJointPathAndLimits) {
+  auto slow=path();
+  for(auto& p:slow.trajectory_.joint_trajectory.points)
+    p.time_from_start=rclcpp::Duration::from_seconds(rclcpp::Duration(p.time_from_start).seconds()*100);
+  const auto transit=retimeTransitTrajectory(slow,model(),"arm","torch",.05,.01);
+  const auto process=retimeResidualTrajectory(slow,model(),"arm","torch",.01,.05,.01);
+  const auto& points=transit.trajectory_.joint_trajectory.points;
+  ASSERT_EQ(points.size(),slow.trajectory_.joint_trajectory.points.size());
+  EXPECT_LT(rclcpp::Duration(points.back().time_from_start).seconds(),
+      rclcpp::Duration(slow.trajectory_.joint_trajectory.points.back().time_from_start).seconds()/5);
+  EXPECT_GE(rclcpp::Duration(process.trajectory_.joint_trajectory.points.back().time_from_start).seconds(),
+      rclcpp::Duration(slow.trajectory_.joint_trajectory.points.back().time_from_start).seconds()-1e-8);
+  for(size_t i=0;i<points.size();++i) {
+    EXPECT_EQ(points[i].positions,slow.trajectory_.joint_trajectory.points[i].positions);
+    for(double v:points[i].velocities) EXPECT_LE(std::abs(v),.05+1e-8);
+    if(i) EXPECT_GT(rclcpp::Duration(points[i].time_from_start).nanoseconds(),
+        rclcpp::Duration(points[i-1].time_from_start).nanoseconds());
+  }
+  EXPECT_DOUBLE_EQ(points.front().velocities[0],0);EXPECT_DOUBLE_EQ(points.back().velocities[0],0);
+}
+
+TEST(ResidualTrajectory, MovingReferenceCannotContaminateStoppedResidualOrHomeRoute) {
+  auto parent=path();const auto robot=model();
+  moveit::core::RobotState moving(robot);moving.setToDefaultValues();
+  moving.setVariableVelocities(std::vector<double>{.6});
+  moving.setVariableAccelerations(std::vector<double>{.8});
+  moveit::core::robotStateToRobotStateMsg(moving,parent.start_state_);
+  for(auto policy:{RetainedTimingPolicy::PreserveProcessTiming,RetainedTimingPolicy::TransitJointLimits}) {
+    const auto out=retimeResidualTrajectory(parent,robot,"arm","torch",.015,.05,.01,policy);
+    EXPECT_EQ(out.start_state_.joint_state.velocity,(std::vector<double>{0.}));
+    const auto& points=out.trajectory_.joint_trajectory.points;
+    ASSERT_EQ(points.size(),parent.trajectory_.joint_trajectory.points.size());
+    EXPECT_DOUBLE_EQ(points.front().velocities.at(0),0.);
+    EXPECT_DOUBLE_EQ(points.back().velocities.at(0),0.);
+    EXPECT_NO_THROW(reverseStoppedTrajectory(out.trajectory_));
+    for(size_t i=0;i<points.size();++i) {
+      EXPECT_EQ(points[i].positions,parent.trajectory_.joint_trajectory.points[i].positions);
+      if(i) EXPECT_GT(rclcpp::Duration(points[i].time_from_start).nanoseconds(),
+          rclcpp::Duration(points[i-1].time_from_start).nanoseconds());
+    }
+  }
+  EXPECT_EQ(parent.start_state_.joint_state.velocity,(std::vector<double>{.6}));
 }

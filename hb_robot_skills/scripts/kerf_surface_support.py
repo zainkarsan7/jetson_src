@@ -378,7 +378,16 @@ def fuse_support(frames, cfg, process=None):
     return result
 
 
-def aligned_process_samples(history, observation_stamp):
+def aligned_process_samples(history, observation_stamp, *, retrospective=False, max_pose_bracket_s=.5, max_delivery_lag_s=2., voltage_median_window_s=.3, diagnostics=None):
+    if retrospective:
+        from kerf_retrospective_evidence import retrospective_samples
+        yield from retrospective_samples(history, observation_stamp, max_pose_bracket_s=max_pose_bracket_s,
+            max_delivery_lag_s=max_delivery_lag_s, voltage_median_window_s=voltage_median_window_s, diagnostics=diagnostics)
+    else:
+        yield from _legacy_aligned_process_samples(history, observation_stamp)
+
+
+def _legacy_aligned_process_samples(history, observation_stamp):
     """Join measured FK at joint_stamp to recorded IO bracketing that time.
 
     Recorder arrival time only validates each stream's original freshness.
@@ -403,8 +412,11 @@ def aligned_process_samples(history, observation_stamp):
             else: io_by_time[it] = sample
         elif first <= it < last and it not in io_by_time:
             io_by_time[it] = None  # Explicit invalid readings break interpolation.
-        if first <= jt < last and -5000000 <= received-jt <= 250000000:
-            poses.setdefault(jt, sample if sample.position_valid else None)
+        if first <= jt < last:
+            # Keep a break at a rejected pose timestamp. Omitting it could
+            # interpolate across a short stale-position hole using neighbors.
+            fresh = -5000000 <= received-jt <= 250000000
+            poses.setdefault(jt, sample if sample.position_valid and fresh else None)
     times = sorted(io_by_time)
     previous_time = None
     for t, pose in sorted(poses.items()):
@@ -438,8 +450,19 @@ def aligned_process_samples(history, observation_stamp):
                                       arc_voltage_valid=arc_valid, arc_voltage_v=arc_value)
 
 
+def process_voltage_supported(value, target=4., half_width=2., policy='band',
+                              noise_floor=.2, max_voltage=10.):
+    """Raw-input activity evidence, not calibrated arc voltage or cut quality."""
+    if policy not in ('band', 'above_idle'):
+        raise ValueError('voltage.policy must be band or above_idle')
+    if not np.isfinite(value): return False
+    if policy == 'above_idle': return noise_floor < value <= max_voltage
+    return abs(value-target) <= half_width
+
+
 def process_support(history, observation, n, voltage_enabled=False, voltage_source='raw_analog',
-                    target=3.5, half_width=.5, first_observation_stamp=None):
+                    target=3.5, half_width=.5, first_observation_stamp=None, *,
+                    voltage_policy='band', noise_floor=.2, max_voltage=10., retrospective=False, max_pose_bracket_s=.5, max_delivery_lag_s=2., voltage_median_window_s=.3):
     """Spatial correspondence from measured TCP; never spread telemetry over a plan interval."""
     bins = [dict(samples=0, arc_samples=0, voltage_samples=0, voltage_support=None) for _ in range(n)]
     if history is None or not observation.source_plan_id or not observation.source_execution_version:
@@ -458,7 +481,7 @@ def process_support(history, observation, n, voltage_enabled=False, voltage_sour
     if delta@delta <= 1e-8: raise ValueError('Invalid process feature extent')
     voltage = [[] for _ in range(n)]
     boundary = ns(observation.header.stamp) if first_observation_stamp is None else first_observation_stamp
-    for stamp, sample, io in aligned_process_samples(history, boundary):
+    for stamp, sample, io in aligned_process_samples(history, boundary, retrospective=retrospective, max_pose_bracket_s=max_pose_bracket_s, max_delivery_lag_s=max_delivery_lag_s, voltage_median_window_s=voltage_median_window_s):
         if io is None:continue
         p = cut_from_world[:3, :3]@xyz(sample.tcp_position)+cut_from_world[:3, 3]
         if not np.isfinite(p).all(): continue
@@ -470,9 +493,13 @@ def process_support(history, observation, n, voltage_enabled=False, voltage_sour
         if not arc or not voltage_enabled: continue
         valid = io.analog_valid and io.analog_domain == 1 if voltage_source == 'raw_analog' else io.arc_voltage_valid
         value = io.analog_input_value if voltage_source == 'raw_analog' else io.arc_voltage_v
-        if valid and np.isfinite(value): voltage[index].append(float(np.exp(-.5*((value-target)/half_width)**2)))
+        if valid and np.isfinite(value):
+            voltage[index].append(float(process_voltage_supported(value,target,half_width,
+                voltage_policy,noise_floor,max_voltage)) if voltage_policy=='above_idle'
+                else float(np.exp(-.5*((value-target)/half_width)**2)))
     for out, values in zip(bins, voltage):
         out['voltage_samples'] = len(values)
-        if values: out['voltage_support'] = float(np.median(values))
+        if values:
+            out['voltage_support'] = float(np.mean(values) if voltage_policy=='above_idle' else np.median(values))
     if not any(b['samples'] for b in bins): return bins, 'NO_VALID_SPATIAL_SAMPLES'
     return bins, 'AVAILABLE_TRUNCATED' if history.truncated else 'AVAILABLE'

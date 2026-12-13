@@ -5,6 +5,7 @@
 #include <srdfdom/model.h>
 #include "hb_robot_skills/motion/guided_transit_bridge.hpp"
 #include "hb_robot_skills/motion/planning_budget.hpp"
+#include "hb_robot_skills/motion/trajectory_splice.hpp"
 
 using namespace hb_robot_skills::motion;
 
@@ -62,6 +63,75 @@ TEST_F(GuidedTransitBridgeTest, RetainsBothFrontiersAndEveryIntermediateWaypoint
   }
   EXPECT_NEAR(points.front().velocities[0], 0, 1e-9);
   EXPECT_NEAR(points.back().velocities[0], 0, 1e-9);
+}
+
+TEST_F(GuidedTransitBridgeTest, StationaryCopyPreservesUnwrappedPoseAndOriginalDynamics) {
+  auto scan=state(-3.5);
+  scan.setVariableVelocities(std::vector<double>{.4});
+  scan.setVariableAccelerations(std::vector<double>{-.2});
+  const auto pose=scan.getGlobalLinkTransform("tip");
+  const auto stopped=stationaryState(scan);
+  EXPECT_DOUBLE_EQ(stopped.getVariablePosition("joint"),-3.5);
+  EXPECT_TRUE(stopped.getGlobalLinkTransform("tip").isApprox(pose));
+  EXPECT_DOUBLE_EQ(stopped.getVariableVelocity("joint"),0.);
+  EXPECT_DOUBLE_EQ(stopped.getVariableAcceleration("joint"),0.);
+  EXPECT_DOUBLE_EQ(scan.getVariableVelocity("joint"),.4);
+  EXPECT_DOUBLE_EQ(scan.getVariableAcceleration("joint"),-.2);
+  moveit_msgs::msg::RobotState request_state;
+  moveit::core::robotStateToRobotStateMsg(stopped,request_state);
+  EXPECT_EQ(request_state.joint_state.velocity,(std::vector<double>{0.}));
+  EXPECT_EQ(request_state.joint_state.position,(std::vector<double>{-3.5}));
+
+  scan.setVariableEffort("joint",3.);
+  const auto no_effort=stationaryState(scan);
+  EXPECT_FALSE(no_effort.hasEffort());
+  EXPECT_TRUE(scan.hasEffort());
+  EXPECT_DOUBLE_EQ(scan.getVariableEffort("joint"),3.);
+}
+
+TEST_F(GuidedTransitBridgeTest, TimedSweepMidpointBecomesStoppedCopyWithoutChangingSweep) {
+  robot_trajectory::RobotTrajectory sweep(model,"arm");
+  for(double q:{0.,.2,.4,.6,1.}) sweep.addSuffixWayPoint(state(q),0.);
+  trajectory_processing::IterativeParabolicTimeParameterization timing;
+  ASSERT_TRUE(timing.computeTimeStamps(sweep,.1,.1));
+  moveit_msgs::msg::RobotTrajectory before;sweep.getRobotTrajectoryMsg(before);
+  const auto& midpoint=sweep.getWayPoint(2);
+  ASSERT_GT(std::abs(midpoint.getVariableVelocity("joint")),1e-4);
+  const auto camera=stationaryState(midpoint);
+  EXPECT_DOUBLE_EQ(camera.getVariablePosition("joint"),.4);
+  EXPECT_DOUBLE_EQ(camera.getVariableVelocity("joint"),0.);
+  EXPECT_DOUBLE_EQ(camera.getVariableAcceleration("joint"),0.);
+  moveit_msgs::msg::RobotTrajectory after;sweep.getRobotTrajectoryMsg(after);
+  EXPECT_EQ(before,after);
+}
+
+TEST_F(GuidedTransitBridgeTest, RetimingDropsInheritedDynamicsBeforeComputingStoppedRoute) {
+  auto start=state(0.),goal=state(1.);
+  start.setVariableVelocities(std::vector<double>{.7});
+  goal.setVariableVelocities(std::vector<double>{-.3});
+  std::vector<MoveGroup::Plan> legs{path({0.,.2,.4}),path({.4,.6,1.})};
+  for(auto& leg:legs) {
+    leg.start_state_.joint_state.velocity={.7};
+    for(auto& point:leg.trajectory_.joint_trajectory.points) {
+      point.velocities={.7};point.accelerations={.9};point.effort={2.};
+    }
+  }
+  const auto original=legs;
+  bool validated=false;std::string error;
+  const auto out=assembleGuidedTransit(start,goal,"arm",legs,.1,.1,[&](const auto& plan) {
+    validated=true;
+    const auto& points=plan.trajectory_.joint_trajectory.points;
+    EXPECT_DOUBLE_EQ(points.front().velocities.at(0),0.);
+    EXPECT_DOUBLE_EQ(points.back().velocities.at(0),0.);
+    return true;
+  },error);
+  ASSERT_TRUE(out)<<error;EXPECT_TRUE(validated);
+  EXPECT_EQ(out->start_state_.joint_state.velocity,(std::vector<double>{0.}));
+  const auto& points=out->trajectory_.joint_trajectory.points;
+  EXPECT_GT(points.at(1).velocities.at(0),0.); // Interior motion is still retimed.
+  EXPECT_NO_THROW(reverseStoppedTrajectory(out->trajectory_));
+  for(size_t i=0;i<legs.size();++i) EXPECT_EQ(legs[i].trajectory_,original[i].trajectory_);
+  EXPECT_DOUBLE_EQ(start.getVariableVelocity("joint"),.7);
 }
 
 TEST_F(GuidedTransitBridgeTest, RejectsBridgeThatDoesNotStartAtRetainedFrontier) {

@@ -27,7 +27,8 @@ template<class Project>
 InspectionViewCheck checkInspectionView(const Eigen::Isometry3d& optical_pose,
     const Eigen::Vector3d& start, const Eigen::Vector3d& end,
     const Eigen::Vector3d& outward, const Eigen::Vector3d& axial,
-    double width, double height, const InspectionViewPolicy& policy, Project project) {
+    double width, double height, const InspectionViewPolicy& policy, Project project,
+    bool retain_planned_incidence=false) {
   InspectionViewCheck check;
   const auto fail=[&](const char* reason) {check.failed=reason;return check;};
   if(!optical_pose.matrix().allFinite() || !start.allFinite() || !end.allFinite() ||
@@ -47,7 +48,11 @@ InspectionViewCheck checkInspectionView(const Eigen::Isometry3d& optical_pose,
   check.incidence_rad=angle(to_camera.normalized().dot(normal));
   if(check.axis_angle_rad>policy.max_angle_rad+1e-8) return fail("optical_axis_not_front_facing");
   // Merely rotating the camera at a grazing position does not improve the view.
-  if(check.incidence_rad>policy.max_angle_rad+1e-8) return fail("feature_view_too_oblique");
+  // A saved station already passed incidence during planning. Small rigid
+  // localization shifts must not invalidate that same joint pose at inspection.
+  // Keep front-facing optical axis, positive side, range and full-feature framing.
+  if(!retain_planned_incidence && check.incidence_rad>policy.max_angle_rad+1e-8)
+    return fail("feature_view_too_oblique");
   const Eigen::Vector3d tangent=(end-start).normalized(), along=axial.normalized();
   const Eigen::Vector3d a=start-policy.end_margin_m*tangent, b=end+policy.end_margin_m*tangent;
   const Eigen::Isometry3d camera_from_world=optical_pose.inverse();

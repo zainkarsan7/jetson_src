@@ -106,6 +106,13 @@ inline bool markFeatureRecovered(const std::shared_ptr<Context>& context) {
     }
     feature.localization_interrupted=false;feature.localization_rejected=false;
     if(!before_cut) restoreExecutedInspectionContext(context,entry.feature_id);
+    if(!before_cut && feature.residual_batch_active) {
+      // Physical recovery succeeded. Preserve other intervals; this interrupted
+      // attempt remains unresolved and must not be silently replayed.
+      feature.consumeResidual(true);
+      entry.message="Residual recovery completed; resume remaining approved-per-interval batch before inspection";
+      context->execution_uncertain=false;
+    }
     feature.interrupted = false;
     feature.evidence = recovery::Evidence{};
     feature.verdict = {};
@@ -248,6 +255,10 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     const std::shared_ptr<Context>& context,double standoff,double pos_tol,double ang_tol,
     LegacyPlanGoal old_plan_goal,LegacyPlanResult old_plan_result,
     LegacyExecuteGoal old_execute_goal,LegacyExecuteResult old_execute_result) {
+  const double merge_gap=node->declare_parameter<double>("recut_merge_gap_m",.004);
+  const bool local_residual_hold=node->declare_parameter<bool>("recut_local_hold",true);
+  if(!std::isfinite(merge_gap)||merge_gap<0||merge_gap>.02)
+    throw std::invalid_argument("recut_merge_gap_m must be in [0,0.02]");
   const auto active=[=]() -> recovery::FeatureRecoveryState* {
     const auto it=context->feature_recovery.find(context->recovery_feature);
     return it==context->feature_recovery.end()?nullptr:&it->second;
@@ -317,25 +328,57 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
   condition("AllActiveFeaturesAccepted",[=]{return allActiveFeaturesAccepted(context);});
   condition("AllFeaturesAccepted",[=]{return allFeaturesAccepted(context);});
   condition("KerfVerified",[=]{return verdict().status==recovery::State::VERIFIED;});
-  condition("ResidualDetected",[=]{return recovery::repairRequired(verdict().status);});
+  condition("ResidualDetected",[=]{const auto* f=active();return f && f->residual_batch_active ?
+      !f->residual_batch_pending.empty():recovery::repairRequired(verdict().status);});
   condition("KerfInconclusive",[=]{return verdict().status==recovery::State::INCONCLUSIVE;});
+  condition("ResidualBatchActive",[=]{const auto* f=active();return f&&f->residual_batch_active;});
   condition("AllFeaturesVerified",[=]{return allFeaturesVerified(context);});
   condition("AllActiveFeaturesVerified",[=]{return allActiveFeaturesVerified(context);});
   condition("FeatureReadyForInspection",[=] {return featureReadyForInspection(context);});
   // Compatibility with older installed trees; use the same stricter semantics.
   condition("FeatureAlreadyExecuted",[=] {return featureReadyForInspection(context);});
-  // Reinspect after every successful recut before choosing another interval.
-  // This control repeats SUCCESS only; action failures retain their checkpoint
-  // for the existing containment/recovery path. No approval is carried forward.
-  factory.registerBuilder<hb_robot_task_planner::ForEachPending>("ForEachResidual",
+  // A finite batch consumes every interval from one inspection before looking
+  // again. Process retry exhaustion preserves an unresolved entry; real action
+  // failures still contain. Each ExecuteRecut owns a separate approval.
+  factory.registerBuilder<hb_robot_task_planner::ForEachPending>("ForEachResidualBatch",
     [=](const auto& name,const auto& config) {
       return std::make_unique<hb_robot_task_planner::ForEachPending>(name,config,[=] {
+        if(const auto* f=active();f&&f->residual_batch_active) return true;
         if(!recovery::accepted(verdict().status)) return true;
         const auto* f=active();
         RCLCPP_INFO(node->get_logger(),
             "[RECUT LOOP] feature=%s complete=1 recut_attempts=%u remaining={none}",
             context->recovery_feature.c_str(),f?f->recut_attempts:0u);
         return false;
+      });
+  });
+  factory.registerSimpleAction("BeginResidualBatch",[=](BT::TreeNode&) {
+    auto* f=active();const auto v=verdict();
+    if(f&&f->residual_batch_active) {
+      RCLCPP_INFO(node->get_logger(),"[RECUT BATCH RESUME] feature=%s pending={%s} unresolved={%s}; next=%s",
+          context->recovery_feature.c_str(),recoveryIntervalSummary(f->residual_batch_pending).c_str(),
+          recoveryIntervalSummary(f->residual_batch_unresolved).c_str(),
+          f->residual_batch_pending.empty()?"inspect_batch_all_intervals_attempted":
+              "plan_next_residual_separate_approval_no_inspection_yet");
+      return BT::NodeStatus::SUCCESS;
+    }
+    if(!f || !recovery::repairRequired(v.status)) return BT::NodeStatus::FAILURE;
+    double length=0.;
+    for(const auto& id:f->evidence.identifications) if(id.feature_id==context->recovery_feature) length=id.feature_length_m;
+    f->residual_batch_pending=recovery::consolidateRepairs(v.residuals,length,merge_gap);
+    f->residual_batch_sources=v.residuals;f->residual_batch_feature_length_m=length;
+    RCLCPP_INFO(node->get_logger(),"[RECUT CONSOLIDATE] feature=%s raw_intervals=%zu execution_intervals=%zu length_mm=%.3f merge_gap_mm=%.3f evidence=unchanged",
+        context->recovery_feature.c_str(),v.residuals.size(),f->residual_batch_pending.size(),length*1000,merge_gap*1000);
+    f->residual_batch_unresolved.clear();f->residual_batch_active=true;
+    RCLCPP_INFO(node->get_logger(),"[RECUT BATCH] feature=%s pending={%s} inspection=after_all_intervals each_interval_approval=required",
+        context->recovery_feature.c_str(),recoveryIntervalSummary(f->residual_batch_pending).c_str());
+    return f->residual_batch_pending.empty()?BT::NodeStatus::FAILURE:BT::NodeStatus::SUCCESS;
+  });
+  factory.registerBuilder<hb_robot_task_planner::ForEachPending>("ForEachResidual",
+    [=](const auto& name,const auto& config) {
+      return std::make_unique<hb_robot_task_planner::ForEachPending>(name,config,[=] {
+        const auto* f=active();
+        return !f || !f->residual_batch_active || !f->residual_batch_pending.empty();
       });
   });
   factory.registerBuilder<hb_robot_task_planner::ForEachPending>("ForEachRecoveryFeature",
@@ -366,6 +409,8 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
     auto* f=active();
     if(context->independent_batch && (!featureReadyForInspection(context) || !f))
       return context->rejectGoal("InspectKerf","feature_ready_for_inspection feature="+context->recovery_feature);
+    if(f&&f->residual_batch_active&&!f->residual_batch_pending.empty())
+      return context->rejectGoal("InspectKerf","unfinished_residual_batch pending={"+recoveryIntervalSummary(f->residual_batch_pending)+"}");
     if((context->independent_batch ? f->inspection_attempts : context->inspection_attempts)>=12)
       return context->rejectGoal("InspectKerf","inspection_attempt_limit");
     if(!context->admitGoal("InspectKerf")) return false;
@@ -385,7 +430,13 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
         static_cast<unsigned long long>(goal.source_execution_version),
         static_cast<unsigned long long>(goal.execution_version),goal.local_context.context_id.c_str(),
         recoveryIntervalSummary(goal.attempted_intervals).c_str());
-    if(f) {f->evidence=recovery::Evidence{};f->verdict={};}
+    if(f) {
+      if(f->residual_batch_active) RCLCPP_INFO(node->get_logger(),
+          "[RECUT BATCH INSPECT] feature=%s unresolved_attempts={%s}; new inspection determines remaining support",
+          context->recovery_feature.c_str(),recoveryIntervalSummary(f->residual_batch_unresolved).c_str());
+      f->residual_batch_active=false;f->residual_batch_pending.clear();
+      f->evidence=recovery::Evidence{};f->verdict={};
+    }
     context->evidence=recovery::Evidence{};return true;
   },[=](const auto& result) {
     if(context->independent_batch) {if(auto* f=active()) f->evidence=result.evidence;else return false;}
@@ -395,26 +446,27 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
 
   registerAction<Cut>(factory,"PlanRecut",node,"cut_profile",[=](auto& goal) {
     if(!context->independent_batch) return old_plan_goal(goal,true);
-    auto* f=active();const auto state=context->snapshot();const auto v=verdict();
+    auto* f=active();const auto state=context->snapshot();
     if(!featureReadyForInspection(context) || !f || f->original_plan_id.empty() ||
-       !recovery::repairRequired(v.status) || !context->authorized(state) ||
+       !f->residual_batch_active || f->residual_batch_pending.empty() || !context->authorized(state) ||
        !context->captured_scene ||
        !recovery::sameVersions(state,*context->captured_scene) ||
        state.cut_environment_id!=context->captured_scene->cut_environment_id) return false;
-    const auto it=selectRecutInterval(v.residuals,f->attempted);
+    const auto it=selectRecutInterval(f->residual_batch_pending,f->attempted);
     if(!it) {context->last_error="No residual interval in current evidence";return false;}
     const auto previous=std::count_if(f->attempted.begin(),f->attempted.end(),
         [&](const auto& used){return recovery::overlaps(*it,used);});
     RCLCPP_INFO(node->get_logger(),
         "[RECUT LOOP] feature=%s next_attempt=%u remaining={%s} selected=[%.6f,%.6f] approval=required_after_planning",
         context->recovery_feature.c_str(),f->recut_attempts+1,
-        recoveryIntervalSummary(recovery::repairIntervals(v.residuals)).c_str(),it->s0,it->s1);
+        recoveryIntervalSummary(f->residual_batch_pending).c_str(),it->s0,it->s1);
     RCLCPP_INFO(node->get_logger(),
         "[RECUT PERMISSION] feature=%s s0=%.6f s1=%.6f overlapping_attempts=%zu allowed=1 policy=fresh_plan_and_approval history={%s}",
         it->segment_id.c_str(),it->s0,it->s1,static_cast<std::size_t>(previous),
         recoveryIntervalSummary(f->attempted).c_str());
     f->planned_interval=*it;f->recut_plan_id.clear();
     goal.execute=false;goal.cut_id=context->cut_id;goal.parent_plan_id=f->original_plan_id;goal.intervals={*it};
+    goal.retain_residual_exit=local_residual_hold&&f->residual_batch_pending.size()>1;
     goal.geometry_version=state.geometry_version;goal.pose_version=state.pose_version;goal.scene_version=state.scene_version;
     goal.standoff=static_cast<float>(standoff);goal.pos_tol=static_cast<float>(pos_tol);goal.ang_tol=static_cast<float>(ang_tol);
     RCLCPP_INFO(node->get_logger(),
@@ -484,6 +536,23 @@ void installRecovery(BT::BehaviorTreeFactory& factory,const rclcpp::Node::Shared
       for(auto& entry:context->feature_plans) if(entry.feature_id==context->recovery_feature)
         entry.status=Context::FeaturePlanEntry::Status::Interrupted;
     }
-    return result.success && result.executed && !result.interrupted && result.completed_segments==1;
+    const bool skipped=result.approval_rejected&&!result.executed&&!result.interrupted;
+    const bool completed=skipped||(result.success && result.executed && !result.interrupted && result.completed_segments==1);
+    if(completed) {
+      const auto match=std::find_if(f->residual_batch_pending.begin(),f->residual_batch_pending.end(),
+          [&](const auto& i){return i.segment_id==f->planned_interval.segment_id &&
+              std::abs(i.s0-f->planned_interval.s0)<1e-9 && std::abs(i.s1-f->planned_interval.s1)<1e-9;});
+      if(!f->residual_batch_active || match==f->residual_batch_pending.end()) {
+        context->last_error="Recut result has no pending batch interval";return false;
+      }
+      if(result.process_retry_exhausted||skipped) f->residual_batch_unresolved.push_back(*match);
+      f->residual_batch_pending.erase(match);
+      RCLCPP_INFO(node->get_logger(),"[RECUT BATCH ADVANCE] feature=%s attempted=[%.6f,%.6f] process=%s remaining={%s} unresolved={%s} next=%s approval=required",
+          context->recovery_feature.c_str(),f->planned_interval.s0,f->planned_interval.s1,
+          skipped?"OPERATOR_SKIPPED_UNRESOLVED":result.process_retry_exhausted?"RETRY_EXHAUSTED_UNRESOLVED":"TRAVERSE_COMPLETED_NOT_VERIFIED",
+          recoveryIntervalSummary(f->residual_batch_pending).c_str(),recoveryIntervalSummary(f->residual_batch_unresolved).c_str(),
+          f->residual_batch_pending.empty()?"inspect_batch":"plan_next_residual");
+    }
+    return completed;
   },context);
 }

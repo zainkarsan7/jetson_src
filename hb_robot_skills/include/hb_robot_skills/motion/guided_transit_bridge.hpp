@@ -2,6 +2,7 @@
 
 #include "hb_robot_skills/motion/transit_planner.hpp"
 #include "hb_robot_skills/motion/planning_budget.hpp"
+#include "hb_robot_skills/motion/stationary_state.hpp"
 #include <moveit/robot_trajectory/robot_trajectory.h>
 #include <moveit/trajectory_processing/iterative_time_parameterization.h>
 #include <array>
@@ -70,7 +71,7 @@ inline std::optional<MoveGroup::Plan> assembleGuidedTransit(
     return true;
   };
   robot_trajectory::RobotTrajectory combined(start.getRobotModel(), group);
-  auto previous = start;
+  auto previous = stationaryState(start);
   for (const auto& segment : segments) {
     const auto& t = segment.trajectory_.joint_trajectory;
     if (!segment.trajectory_.multi_dof_joint_trajectory.points.empty() || t.points.size() < 2 ||
@@ -93,7 +94,9 @@ inline std::optional<MoveGroup::Plan> assembleGuidedTransit(
     if (!matches(previous, part.getFirstWayPoint())) { error = "segment_boundary_mismatch"; return {}; }
     for (std::size_t i = 0; i < part.getWayPointCount(); ++i) {
       if (!part.getWayPoint(i).satisfiesBounds(jmg)) { error = "joint_bounds"; return {}; }
-      if (combined.empty() || i) combined.addSuffixWayPoint(part.getWayPoint(i), 0.0);
+      // Recompute derivatives for the entire stopped route; retained leg
+      // velocities (or a timed sweep seed) are not boundary conditions here.
+      if (combined.empty() || i) combined.addSuffixWayPoint(stationaryState(part.getWayPoint(i)), 0.0);
     }
     previous = part.getLastWayPoint();
   }
@@ -105,7 +108,7 @@ inline std::optional<MoveGroup::Plan> assembleGuidedTransit(
     error = "time_parameterization"; return {};
   }
   MoveGroup::Plan result;
-  moveit::core::robotStateToRobotStateMsg(start, result.start_state_);
+  moveit::core::robotStateToRobotStateMsg(stationaryState(start), result.start_state_);
   combined.getRobotTrajectoryMsg(result.trajectory_);
   if (validate && !validate(result)) { error = "assembled_route_validation"; return {}; }
   error.clear();

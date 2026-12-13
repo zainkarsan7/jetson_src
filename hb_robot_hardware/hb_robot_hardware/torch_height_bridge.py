@@ -98,6 +98,10 @@ class TorchHeightBridge(Node):
             # -1 advances when voltage is above the upper bound.
             'voltage_high_direction': -1,
             'voltage_correction_dwell_ms': 100,
+            # Analog validity controls height correction, never torch permission.
+            # Sustained invalid samples warn while holding the current height.
+            'voltage_invalid_warn_ms': 250,
+            'voltage_recovery_dwell_ms': 100,
             'tracking_speed_mm_s': 0.5,
             'tracking_max_offset_mm': 2.0,
 
@@ -111,6 +115,11 @@ class TorchHeightBridge(Node):
             for name, value in defaults.items()
         }
         self.config = self.make_config()
+        self.get_logger().info(
+            '[HEIGHT VOLTAGE POLICY] invalid=hold_height stop_on_voltage=0 '
+            f'recovery_dwell_ms={self.p["voltage_recovery_dwell_ms"]} '
+            f'warning_after_ms={self.p["voltage_invalid_warn_ms"]}; '
+            'initial tracking qualification, arc loss, watchdogs and travel limits unchanged')
         self.get_logger().info(
             f"[HEIGHT GEOMETRY] prep_mm={self.p['prep_distance_mm']:.3f} "
             f"search_mm={self.p['search_distance_mm']:.3f} "
@@ -126,6 +135,13 @@ class TorchHeightBridge(Node):
         self.wake = threading.Event()
 
         self.tracking_authorized = False
+        self.tracking_fault_reason = ''
+        self.tracking_fault_reported = ''
+        self.voltage_hold_since = None
+        self.voltage_recovery_since = None
+        self.voltage_hold_warned = False
+        self.voltage_invalid_first_value = None
+        self.voltage_hold_reported = False
         self.session = 0
         self.configured = False
         self.pending = None
@@ -269,6 +285,10 @@ class TorchHeightBridge(Node):
             raise ValueError('Arc dwell')
         if not 0 <= p['voltage_correction_dwell_ms'] <= 5000:
             raise ValueError('Voltage dwell')
+        if not 0 < p['voltage_recovery_dwell_ms'] <= 5000:
+            raise ValueError('Voltage recovery dwell: 1..5000ms')
+        if not 0 <= p['voltage_invalid_warn_ms'] <= 60000:
+            raise ValueError('Voltage invalid warning: 0..60000ms')
         if p['voltage_source'] not in (
             'analog_input_value', 'arc_voltage_v'
         ):
@@ -423,6 +443,10 @@ class TorchHeightBridge(Node):
             return 0, 0, 0, 0
 
         mode = self.permission(now)
+        # control() is used by both the serial worker and status publisher.
+        # A diagnostic call must not consume a one-shot invalid permission.
+        if getattr(self, 'tracking_fault_reason', '') and mode != 0:
+            return 3, 0, 0, 0
         qualified = (
             mode == 2
             and self.arc_since is not None
@@ -441,6 +465,8 @@ class TorchHeightBridge(Node):
 
         if not qualified or not height_ok:
             self.tracking_authorized = False
+            self.voltage_hold_since = None
+            self.voltage_recovery_since = None
 
         enabled = (
             self.tracking_authorized
@@ -450,9 +476,30 @@ class TorchHeightBridge(Node):
         correction = 0
 
         if enabled:
-            if self.voltage() is None:
-                self.tracking_authorized = False
-                return 3, 0, 0, 0
+            voltage = self.voltage()
+            # Bad analog samples cannot revoke fresh digital arc permission.
+            # They inhibit correction until stable voltage recovers; actual arc
+            # loss, stale feedback and hardware faults retain their own gates.
+            if voltage is None:
+                if self.voltage_hold_since is None:
+                    self.voltage_hold_since = now
+                    t = self.torch
+                    self.voltage_invalid_first_value = (
+                        t.analog_input_value if self.p['voltage_source'] == 'analog_input_value'
+                        else t.arc_voltage_v)
+                self.voltage_recovery_since = None
+            elif self.voltage_hold_since is not None:
+                if self.voltage_recovery_since is None:
+                    self.voltage_recovery_since = now
+                if (now-self.voltage_recovery_since)*1000 >= self.p['voltage_recovery_dwell_ms']:
+                    self.voltage_hold_since = None
+                    self.voltage_recovery_since = None
+            if self.voltage_hold_since is not None:
+                # Keep fresh qualified transfer and tracking authorization.
+                # Zero correction is the firmware's stationary HOLD, including
+                # prolonged/flickering voltage loss. Never send permit=3 solely
+                # because the analog height estimate is unavailable.
+                return mode, int(qualified), 0, int(enabled)
 
             if (
                 self.correction_since is not None
@@ -503,6 +550,9 @@ class TorchHeightBridge(Node):
             response.success = predicate == 'none'
             if response.success:
                 self.tracking_authorized = bool(request.data)
+                self.tracking_fault_reason = ''
+                self.voltage_hold_since = None
+                self.voltage_recovery_since = None
             # Copy under the lock; never hold it across logging/ROS publication.
             h = self.h
             detail = (
@@ -535,6 +585,10 @@ class TorchHeightBridge(Node):
             gap = now - self.torch_at > self.p['torch_status_timeout_s']
             self.torch = msg
             self.torch_at = now
+            if self.permission(now) == 0:
+                self.tracking_fault_reason = ''
+                self.voltage_hold_since = None
+                self.voltage_recovery_since = None
 
             if gap or self.permission(now) != 2:
                 self.tracking_authorized = False
@@ -547,6 +601,8 @@ class TorchHeightBridge(Node):
                     self.arc_since = now
 
                 value = self.voltage()
+                if value is None:
+                    self.voltage_recovery_since = None
                 correction = 0
 
                 if (
@@ -927,6 +983,21 @@ class TorchHeightBridge(Node):
             )
             mode, qualified, correction, tracking = self.control(now)
             voltage = self.voltage()
+            tracking_fault = self.tracking_fault_reason
+            voltage_hold = self.voltage_hold_since is not None and not tracking_fault
+            hold_changed = voltage_hold != self.voltage_hold_reported
+            self.voltage_hold_reported = voltage_hold
+            hold_age_ms = ((now-self.voltage_hold_since)*1000
+                           if self.voltage_hold_since is not None else 0.)
+            warn_voltage_hold = (voltage_hold and not self.voltage_hold_warned and
+                                 hold_age_ms >= self.p['voltage_invalid_warn_ms'])
+            if not voltage_hold:
+                self.voltage_hold_warned = False
+            elif warn_voltage_hold:
+                self.voltage_hold_warned = True
+            invalid_first = self.voltage_invalid_first_value
+            new_tracking_fault = tracking_fault and tracking_fault != self.tracking_fault_reported
+            self.tracking_fault_reported = tracking_fault
 
             stats = dict(
                 self.stats,
@@ -971,7 +1042,39 @@ class TorchHeightBridge(Node):
                     else 0.0
 ),
                 tracking_authorized=self.tracking_authorized,
+                tracking_fault_reason=tracking_fault,
+                voltage_hold=voltage_hold,
+                voltage_hold_age_ms=hold_age_ms,
+                voltage_invalid_first_value=invalid_first,
+                voltage_invalid_policy='hold_height',
+                voltage_invalid_stops_cut=False,
+                voltage_recovery_age_ms=((now-self.voltage_recovery_since)*1000
+                    if self.voltage_recovery_since is not None else 0.),
+                voltage_raw_value=((self.torch.analog_input_value
+                    if self.p['voltage_source'] == 'analog_input_value'
+                    else self.torch.arc_voltage_v) if self.torch is not None else None),
             )
+
+        if new_tracking_fault:
+            self.get_logger().error(
+                '[HEIGHT TRACKING WITHDRAWN] predicate='+tracking_fault+
+                f' first_invalid_voltage={invalid_first} current_voltage={voltage} permission={mode} session={session}; '
+                'invalid permission retained until torch OFF or explicit tracking service; watchdogs unchanged')
+        elif hold_changed:
+            self.get_logger().info(
+                '[HEIGHT VOLTAGE HOLD] '+('entered' if voltage_hold else 'ended')+
+                f' first_invalid_voltage={invalid_first} current_voltage={voltage} '
+                f' policy=hold_height stop_on_voltage=0 '
+                f' recovery_dwell_ms={self.p["voltage_recovery_dwell_ms"]} '
+                f' tracking_armed={tracking}; correction suppressed while voltage is unavailable')
+        if warn_voltage_hold:
+            self.get_logger().warning(
+                '[HEIGHT VOLTAGE DEGRADED] '
+                f'hold_ms={hold_age_ms:.1f} first_invalid_voltage={invalid_first} '
+                f'current_voltage={voltage} permission={mode} '
+                f'tracking_armed={tracking} correction=0 policy=hold_height; '
+                'analog unavailable: holding height, cut permission still requires '
+                'fresh IO, qualified arc transfer and healthy height feedback')
 
         # H cache:
         # 0 state, 1 position, 2 switch, 3 fault, 4 heartbeat age,

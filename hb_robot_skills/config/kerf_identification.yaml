@@ -1,10 +1,56 @@
 kerf_identification:
   ros__parameters:
     acceptance_threshold: 0.8
+    # S = gap_weight*G + (1-gap_weight)*P. Missing coverage gives score bounds;
+    # never renormalize onto the available sensor. Equal process/gap weights
+    # require combined support; either channel alone scores at most 0.5.
+    # Individual measured no-gap cells remain residuals. Not cut-through proof.
+    # Set minimum to restore the previous min(P,G) rule.
+    # Resolve f=flange_lead_in_m/original_feature_length for each flange.
+    # Original s=[0,f] and [1-f,1]: S=0.8G+0.2P; middle: gap_weight below.
+    # Split crossing bins at f and 1-f. Webs and overlapping ends use middle only.
+    # Resolved fraction is carried in KerfIdentification.support_policy. Complete UNKNOWN endpoints are unassessed,
+    # excluded from automatic recuts only with supported interior evidence.
+    # Measured negative gap evidence stays actionable. No cut-through claim.
+    # Set gap_weighted to restore uniform weighting and the legacy edge rules.
+    # Flange ends use flange_lead_in_m / original feature length; webs use middle policy.
+    support_policy: extremity_inboard
+    flange_lead_in_m: 0.008  # Standalone/offline default; skills launch supplies the cutting entry value.
+    # Same launch value as CutProfile. A measured full-flange back-cut/OFF/re-entry
+    # sequence may use G=1 across its tiny join when P is missing. Raw P stays
+    # unchanged; no-gap/sparse G and fully assessed bad P keep normal scoring.
+    # Resolved measured bounds travel in support_policy for BT/bag validation.
+    flange_retry_extra_inboard_m: 0.001
+    gap_weight: 0.5
+    # Qualify each disjoint laser sample cell before calculating spatial G.
+    # Require >=3 positive widths and >=60% positive among positive + NO_EDGE.
+    # Invalid replies do not vote negative. Sparse evidence stays unassessed.
+    # Raw widths/counts are retained on laser_profile; one positive cannot win.
+    laser.min_gap_readings: 3
+    laser.min_gap_fraction: 0.6
+    laser.min_assessed_readings: 5
+    laser.accumulate_scans: true
+    # Post-run evidence mapping only; live watchdogs are unaffected.
+    process.retrospective_mapping: true
+    process.max_pose_bracket_s: 0.5
+    process.max_delivery_lag_s: 2.0
+    voltage.median_window_s: 0.3
+    # Legacy edge settings below apply only when NOT using extremity_inboard.
     # Exclude only unlocated UNKNOWN end runs up to this distance, anchored by
-    # located KERF support after complete acquisition. Zero restores all recuts.
+    # located KERF support after complete acquisition. Zero disables this rule.
     # Grey/unassessed is not a positive measurement or cut-through verification.
     endpoint_unknown_max_m: 0.004
+    # Separately exclude a short terminal UNKNOWN run with G=1 and G_coverage=1,
+    # but P_coverage=0, beside located KERF support after complete acquisition.
+    # May include located bins; preserves missing P and grey/unassessed status.
+    # Missing interior coverage requests more measurement; measured negatives remain recut candidates.
+    # Set both endpoint limits to zero to disable these endpoint exemptions.
+    endpoint_process_unknown_max_m: 0.006
+    # Flanges only: omit unlocated red/unknown edge intervals within 10 mm
+    # (also capped at 20% of feature length), before located KERF support.
+    # Preserve raw scores/verdict; display grey UNASSESSED, not proven cut.
+    # Located negatives and interior intervals still request recut. 0 disables.
+    flange_endpoint_unlocated_max_m: 0.010
     bin_size_m: 0.002
     # Depth geometry locates the trace; RGB contrast is diagnostic, not a veto.
     # Set rgb to reproduce the legacy contrast-led locator.
@@ -17,7 +63,13 @@ kerf_identification:
     surface.min_depth_response_mm: 0.6
     surface.depth_noise_multiplier: 2.0
     # Raw analogue input volts are NOT calibrated plasma arc volts.
-    # Operator-selected 2-6 V process band; not cut-through proof.
+    # Activity policy: recorded idle max ~0.072 V; forward-cut median ~0.75 V.
+    # Require above 0.20 V noise floor and <=10 V input range, plus arc/output/
+    # cutting state. This is process occurrence, not voltage-based cut quality.
+    # Select band to restore the legacy target +/- half_width scoring predicate.
+    voltage.policy: above_idle
+    voltage.noise_floor_v: 0.20
+    voltage.max_v: 10.0
     voltage.enabled: true
     voltage.source: raw_analog
     voltage.target: 4.0

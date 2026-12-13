@@ -1,3 +1,4 @@
+#include "hb_robot_task_planner/residual_planning_checkpoint.hpp"
 #include <hb_robot_task_planner/for_each_pending.hpp>
 #include <hb_robot_interfaces/msg/task_session_status.hpp>
 #include <hb_robot_interfaces/msg/scheduling_diagnostics.hpp>
@@ -15,6 +16,7 @@
 #include <set>
 #include <hb_robot_interfaces/msg/cut_feature_plan.hpp>
 #include <hb_robot_interfaces/recovery.hpp>
+#include <hb_robot_interfaces/cut_interval_description.hpp>
 #include <hb_robot_interfaces/srv/capture_cut_environment.hpp>
 #include <hb_robot_interfaces/action/inspect_profile.hpp>
 #include <hb_robot_interfaces/action/inspect_cut.hpp>
@@ -1102,6 +1104,31 @@ void registerAction(
 #include <hb_robot_task_planner/independent_recovery.hpp>
 #include <hb_robot_task_planner/local_cut_nodes.hpp>
 
+// Record a failed PREP as physical motion without inventing a cut attempt.
+// Missing/uncertain ignition evidence remains conservative and requires inspection.
+static bool recordOriginalCutExecution(const std::shared_ptr<Context>& context,
+                                       const Cut::Result& result) {
+  if(!context->independent_batch || !result.executed) return false;
+  const auto it=std::find_if(context->feature_plans.begin(),context->feature_plans.end(),
+      [&](const auto& entry){return entry.plan_id==result.plan_id;});
+  if(it==context->feature_plans.end()) return false;
+  context->recovery_feature=it->feature_id;
+  auto& feature=context->feature_recovery[it->feature_id];
+  const bool no_ignition=result.pre_ignition_failure && !result.success && result.completed_segments==0;
+  if(!no_ignition) feature.original_executed=true;
+  feature.last_motion_epoch=result.execution_version;
+  feature.interrupted=result.interrupted || !result.success || result.completed_segments!=1;
+  feature.evidence=recovery::Evidence{};feature.verdict={};
+  if(no_ignition && !feature.original_executed) {
+    feature.localization_interrupted=true;
+    const auto local=context->local_contexts.find(it->feature_id);
+    feature.localization_source_plan=local!=context->local_contexts.end() ?
+        local->second.source_plan_id : result.plan_id;
+    return true;
+  }
+  return false;
+}
+
 #ifndef HB_ROBOT_BT_STATE_TEST
 int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
@@ -2032,17 +2059,9 @@ int main(int argc, char** argv) {
     }
 
     if(context->independent_batch) commitInspectionGeometry(context,result);
-    if(context->independent_batch && result.executed) {
-      const auto it=std::find_if(context->feature_plans.begin(),context->feature_plans.end(),
-        [&](const auto& entry){return entry.plan_id==result.plan_id;});
-      if(it!=context->feature_plans.end()) {
-        context->recovery_feature=it->feature_id;
-        auto& feature=context->feature_recovery[it->feature_id];
-        feature.original_executed=true;feature.last_motion_epoch=result.execution_version;
-        feature.interrupted=result.interrupted || !result.success || result.completed_segments!=1;
-        feature.evidence=recovery::Evidence{};feature.verdict={};
-      }
-    }
+    if(recordOriginalCutExecution(context,result))
+      RCLCPP_WARN(node->get_logger(),"[CUT PRE-IGNITION FAILURE] feature=%s plan=%s ignition_requested=0; recover_then_retry_or_defer inspection=not_required",
+          context->recovery_feature.c_str(),result.plan_id.c_str());
     if(context->independent_batch && result.interrupted && !result.executed) {
       const auto entry=std::find_if(context->feature_plans.begin(),context->feature_plans.end(),
           [&](const auto& f){return f.plan_id==result.plan_id;});
@@ -2245,6 +2264,16 @@ int main(int argc, char** argv) {
       return context->independent_batch && featureReadyForInspection(context) &&
           !allFeaturesAccepted(context);
     };
+    const auto residual_continuation = [&] {
+      const auto feature=context->feature_recovery.find(context->recovery_feature);
+      return feature!=context->feature_recovery.end() && feature->second.residual_batch_active;
+    };
+    const auto residual_planning_checkpoint = [&] {
+      const auto f=context->feature_recovery.find(context->recovery_feature);
+      return f!=context->feature_recovery.end() && hb_robot_task_planner::residualPlanningCheckpoint(
+          context->last_action,context->preparing_candidate,f->second.residual_batch_active,
+          f->second.residual_batch_pending.size(),context->execution_uncertain,context->batch_interrupted);
+    };
     const auto start_inspection = [&] {
       load_recovery_trees();
       // Reset BT checkpoints, not the execution ledger. The selected interrupted
@@ -2321,7 +2350,8 @@ int main(int argc, char** argv) {
             start_inspection();
             contained=false;
             outcome="RUNNING";
-            reason="Operator requested renewed feature inspection";
+            reason=residual_continuation() ? "Resuming remaining residuals; separate approval for each interval, inspection after batch" :
+                "Operator requested renewed feature inspection";
             context->last_error.clear();
             context->first_action_timeout.clear();
           } catch (const std::exception& error) { reason=error.what(); }
@@ -2363,7 +2393,7 @@ int main(int argc, char** argv) {
           const bool ready = obtaining_geometry ?
               (context->platformStable() && !current.motion_fault_active && !current.process_fault_active) :
               context->authorized(current);
-          if (ready &&
+          if (ready && (!residual_planning_checkpoint() || matching_geometry()) &&
               (context->plan_id.empty() || context->planMatches(current))) {
             outcome = "RUNNING";
             contained=false;
@@ -2382,6 +2412,7 @@ int main(int argc, char** argv) {
             contained=false;
             outcome="RUNNING";
             reason=context->precut_recovered ? "Pre-cut motion recovered; retrying or skipping the uncut feature" :
+                residual_continuation() ? "Recovered residual; resuming remaining intervals with separate approvals before inspection" :
                 "Inspecting recovered feature before any remaining original cut";
             context->precut_recovered=false;
             context->last_error.clear();
@@ -2489,9 +2520,16 @@ int main(int argc, char** argv) {
           if(contained) (void)markPendingLocalMotionInterrupted(context);
           outcome = !contained ? "FAULT_UNCONTAINED" : cancel_requested ? "CANCELED_SAFE" :
               knownInterruptedFeature(context) ? "RECOVERY_REQUIRED" :
-              context->admission_paused ? "PAUSED" :
+              (context->admission_paused || residual_planning_checkpoint()) ? "PAUSED" :
               (context->execution_uncertain || context->batch_interrupted || inspection_pending()) ?
                   "NEEDS_INSPECTION" : "PAUSED";
+          if(contained && !cancel_requested && residual_planning_checkpoint()) {
+            const auto& pending=context->feature_recovery.at(context->recovery_feature).residual_batch_pending;
+            reason += "; planning-only failure: remaining={"+recoveryIntervalSummary(pending)+
+                "}; Resume retries this interval from current measured joints; completed intervals retained; recut approval required";
+            RCLCPP_WARN(node->get_logger(),"[RECUT PLANNING PAUSED] feature=%s remaining={%s} checkpoint=retained motion_dispatched=0 next=Resume approval=required",
+                context->recovery_feature.c_str(),recoveryIntervalSummary(pending).c_str());
+          }
         } else if (Clock::now() - containment_started > 15s) {
           outcome = "FAULT_UNCONTAINED";
           if (!containment_timeout_logged) {
@@ -2511,6 +2549,17 @@ int main(int argc, char** argv) {
         status.task_id = context->cut_id;
         status.outcome = outcome;
         status.reason = reason;
+        // Existing status message only: no new polling/subscription or approval.
+        if(outcome=="RUNNING" && context->last_action=="ExecuteRecut") {
+          const auto feature=context->feature_recovery.find(context->recovery_feature);
+          if(feature!=context->feature_recovery.end() &&
+              recovery::validInterval(feature->second.planned_interval)) {
+            status.reason="Recut execution (separate approval required): "+
+                recovery::describeCutIntervals(std::vector<recovery::Interval>{feature->second.planned_interval},
+                    &feature->second.residual_batch_sources,feature->second.residual_batch_feature_length_m)+
+                    "; s on original feature";
+          }
+        }
         status.active_node = context->last_action;
         status.plan_id = context->plan_id;
         status.batch_id = context->batch_id;
@@ -2538,16 +2587,16 @@ int main(int argc, char** argv) {
         const auto active_plan=context->activePlanId();
         const auto identity=context->recovery_feature+"/"+active_plan+"/"+
             context->interrupted_feature_id+"/"+context->interrupted_plan_id;
-        if (outcome != last_published_outcome || reason != last_published_reason || identity != last_published_identity)
+        if (outcome != last_published_outcome || status.reason != last_published_reason || identity != last_published_identity)
           RCLCPP_INFO(node->get_logger(),
               "[TASK SESSION] %s: feature=%s plan=%s interrupted_feature=%s interrupted_plan=%s active_node=%s; %s",
               outcome.c_str(),context->recovery_feature.empty()?"none":context->recovery_feature.c_str(),
               active_plan.empty()?"none":active_plan.c_str(),
               context->interrupted_feature_id.empty()?"none":context->interrupted_feature_id.c_str(),
               context->interrupted_plan_id.empty()?"none":context->interrupted_plan_id.c_str(),
-              context->last_action.c_str(),reason.c_str());
+              context->last_action.c_str(),status.reason.c_str());
         last_published_outcome = outcome;
-        last_published_reason = reason;
+        last_published_reason = status.reason;
         last_published_identity = identity;
         published_at = Clock::now();
       }

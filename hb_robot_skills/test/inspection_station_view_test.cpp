@@ -82,3 +82,18 @@ TEST(InspectionStationView, MidpointSeedPreservesRollWhileRemovingObliqueness) {
   EXPECT_TRUE(p.linear().col(2).isApprox(-n));
   EXPECT_NEAR(p.linear().determinant(),1,1e-10);
 }
+
+TEST(InspectionStationView, SavedIncidenceCrossingLimitRetainsFramingAndAxisChecks) {
+  auto p=front();p.translation().z()=.5;p.translation().x()=.139;
+  EXPECT_EQ(check(p).failed,"feature_view_too_oblique");
+  const auto retained=[&](const Eigen::Isometry3d& pose) {
+    return checkInspectionView(pose,a,b,n,axial,640,480,{},[](const auto& q){
+      return Eigen::Vector2d(600*q.x()/q.z()+320,600*q.y()/q.z()+240);},true);
+  };
+  auto r=retained(p);EXPECT_TRUE(r);EXPECT_EQ(r.visible,21u);EXPECT_GT(r.incidence_rad,M_PI/12);
+  p.translation().x()=.4;EXPECT_EQ(retained(p).failed,"full_feature_outside_image");
+  p=front();p.linear()*=Eigen::AngleAxisd(.3,Eigen::Vector3d::UnitX()).toRotationMatrix();
+  EXPECT_EQ(retained(p).failed,"optical_axis_not_front_facing");
+  p=front();p.translation().z()=-.3;EXPECT_EQ(retained(p).failed,"camera_behind_selected_surface");
+  p=front();p.translation().z()=1.4;EXPECT_EQ(retained(p).failed,"feature_outside_depth_range");
+}

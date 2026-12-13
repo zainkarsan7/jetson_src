@@ -1,5 +1,10 @@
 cut_profile_server:
   ros__parameters:
+    # Minimum robot/workpiece collision-geometry separation on transit legs.
+    # Private scene only: approach, cut, tail and controlled retract stay exact.
+    # Disabled after the 10 mm distance checker caused excessive planning cost.
+    # Zero bypasses the additional distance query; normal collisions stay checked.
+    transit.workpiece_clearance_m: 0.0
     # Cut transit portfolio. Omitted alternatives remain available by adding
     # APSConfigDefault, LBKPIECEkConfigDefault or LazyPRMkConfigDefault here.
     transit.fallback_planners: [RRTConnectkConfigDefault, BiTRRTkConfigDefault, RRTstarkConfigDefault]
@@ -35,9 +40,16 @@ cut_profile_server:
     relocalization.use_attitude_prior: true
     relocalization.require_attitude_prior: false
     relocalization.camera_standoff_m: 0.30
-    relocalization.station_joint_radius_rad: 1.25
+    # Unwrapped per-joint distance outside the approach/retract joint envelope.
+    # A valid laser/camera station can need ~2.22 rad on the web. This does not
+    # relax laser-camera (1.65 rad), adjacent-step, collision or route-cost gates.
+    relocalization.station_joint_radius_rad: 2.5
     # Bounded full laser-route proof per station candidate, before cut approval.
     relocalization.station_laser_planning_timeout_s: 20.0
+    # Solve the constrained sweep before choosing its nearby, roll-free camera
+    # station. camera_first restores the previous search ordering.
+    relocalization.station_planning_order: laser_first
+    relocalization.station_laser_first_timeout_s: 60.0
     # Midpoint/approach/retract seed the same cut branch. Every candidate must
     # face the full feature; optical +Z roll is free (+/-pi), no tool-axis guess.
     # Position varies by up to 12 cm; viewing axis AND centre ray <=15 deg
@@ -65,10 +77,17 @@ cut_profile_server:
     # been integrated or the action is canceled/platform authorization is lost.
     # Positive values explicitly opt into a bounded, potentially partial batch.
     relocalization.capture_timeout_s: 0.0
+    # Retry missed scene replies in place; retain the current measured batch.
+    # Each request keeps MoveIt's existing timeout; guards are not relaxed.
+    relocalization.scene_refresh_attempts: 3
+    relocalization.scene_refresh_retry_delay_ms: 250
     relocalization.transit_planning_timeout_s: 30.0
 
 inspect_cut_server:
   ros__parameters:
+    # Maximum approved passes of the same saved laser route; insufficient samples only.
+    laser_line.max_measurement_passes: 2
+    transit.workpiece_clearance_m: 0.0
     transit.ompl_simplify_time_s: 1.0
     # Standalone/non-relocalized station search uses the same viewing policy.
     # A saved relocalization/recovery station is still reused at its exact joints.

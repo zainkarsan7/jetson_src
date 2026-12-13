@@ -190,7 +190,7 @@ TEST(LaserEvidence, PartialCoverageAndMinimumReadingCountRemainVisible) {
   const auto first=f.sample(evidence[0].interval.s1*.1);
   bins.add(first);
   EXPECT_EQ(bins.finish()[0].covered_cells,0u);
-  EXPECT_TRUE(std::isnan(bins.finish()[0].cell_median_width_m[0]));
+  EXPECT_DOUBLE_EQ(bins.finish()[0].cell_median_width_m[0],first.width_m); // Raw width retained before qualification.
   bins.add(first);
   EXPECT_EQ(bins.finish()[0].covered_cells,1u);EXPECT_NEAR(bins.finish()[0].observed_fraction,.2,1e-12);
 }
@@ -324,4 +324,23 @@ TEST(LaserEvidence, NoEdgeIsNegativeEvidenceButNeverAZeroWidth) {
   EXPECT_TRUE(std::isnan(out.at(sample.bin_index).median_width_m));
   raw.quality=3;
   EXPECT_FALSE(locateLaserReading(raw,f.geometry(),f.geometry().pose(.5,.18),f.config,bins,f.feature.name,0).no_edge);
+}
+
+TEST(LaserEvidence, MultiplePassesRetainSubthresholdCountsAndExactWidths) {
+  LaserLineConfig config;config.cells=1;config.min_readings=3;
+  hb_robot_interfaces::msg::KerfSegmentEvidence evidence;
+  evidence.interval.segment_id="web";evidence.interval.s0=0;evidence.interval.s1=1;
+  LaserLineBins accumulated({evidence},"web",config);
+  hb_robot_interfaces::msg::KerfLaserSample sample;
+  sample.bin_index=sample.sample_index=0;sample.accepted=true;sample.width_m=.002;
+  accumulated.add(sample);sample.width_m=.004;accumulated.add(sample);
+  sample.accepted=false;sample.no_edge=true;accumulated.add(sample);
+  const auto first=accumulated.finish().front();
+  EXPECT_EQ(first.cell_valid_readings.front(),2u);EXPECT_EQ(first.cell_no_edge_readings.front(),1u);
+  EXPECT_EQ(first.assessed_cells,0u);EXPECT_DOUBLE_EQ(first.cell_median_width_m.front(),.003);
+  sample.accepted=true;sample.no_edge=false;sample.width_m=.008;accumulated.add(sample);
+  const auto second=accumulated.finish().front();
+  EXPECT_EQ(second.cell_valid_readings.front(),3u);EXPECT_EQ(second.cell_no_edge_readings.front(),1u);
+  EXPECT_EQ(second.covered_cells,1u);EXPECT_DOUBLE_EQ(second.cell_median_width_m.front(),.004);
+  EXPECT_EQ(accumulated.finish().front().cell_valid_readings.front(),3u); // Publishing is not another vote.
 }

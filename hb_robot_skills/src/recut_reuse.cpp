@@ -1,7 +1,6 @@
 #include "hb_robot_skills/cut_profile_server.hpp"
 #include "hb_robot_skills/motion/residual_trajectory.hpp"
 #include "hb_robot_skills/motion/flange_lead_in.hpp"
-#include "hb_robot_skills/motion/flange_retry.hpp"
 #include "hb_robot_skills/motion/checked_joint_path.hpp"
 #include "hb_robot_skills/motion/torch_axis_geometry.hpp"
 #include <tf2_eigen/tf2_eigen.hpp>
@@ -35,12 +34,14 @@ void CutProfileServer::planRetainedResidual(const CutProfile::Goal& goal,CutProf
   if(feature==stored.geometry.cut_features.end()) throw std::runtime_error("retained_feature_geometry_missing");
   auto cut=*old;
   motion::restoreCanonicalCut(cut);
-  // PlanRecut may deliberately refer back to the original plan. Charge the
-  // one extra entry attempt across the entire cut/feature lineage, not only
-  // this immediate parent copy; ordinary residual recuts remain permitted.
-  cut.flange_retry_used=cut.flange_retry_used || motion::flangeRetrySpent(stored_plans_,stored,cut.name);
+  // Each approved residual gets its own bounded retry, never an inherited spent
+  // retry. Entry preparation restores the flange recipe for a full [0,1] recut;
+  // partial flange intervals and webs retain forward-only residual entry.
+  cut.flange_retry_used=false;
+  cut.residual_arc_retry=true;cut.residual_retry_exhausted=false;
   const auto model=move_group_->getRobotModel();const auto* jmg=model->getJointModelGroup(planning_group_);
   auto scene=localCutScene(baseline,stored.local_context);
+  const auto transit_scene=motion::workpieceTransitScene(scene,get_parameter("transit.workpiece_clearance_m").as_double());
   const auto validate=[&](const auto& path,const char* phase) {
     check();std::string why;
     if(!motion::checkedJointPath(path.trajectory_,scene,planning_group_,why))
@@ -87,6 +88,7 @@ void CutProfileServer::planRetainedResidual(const CutProfile::Goal& goal,CutProf
   for(auto& s:progress) s=start+(s-origin)/extent*(finish-start);
   cut.flange_tail_eligible=extent>0 ? interval.s1>=1.-1e-8 : interval.s0<=1e-8;
   const auto parts=motion::splitResidualTrajectory(cut.process.cut,progress,interval.s0,interval.s1);
+  const auto retained_cut=cut.process.cut;
   const auto timed=[&](auto p,double speed,const char* phase) {
     check();const auto& input=p.trajectory_.joint_trajectory.points;
     const auto input_count=input.size();
@@ -114,13 +116,53 @@ void CutProfileServer::planRetainedResidual(const CutProfile::Goal& goal,CutProf
   cut.process.cut=timed(parts[1],cut.parameters.cut_speed_m_s,"cut");
   const auto suffix=timed(parts[2],cut.parameters.retract_vel_m_s,"suffix");
   cut.process.approach=motion::joinResidualPlans(cut.process.approach,prefix);
-  cut.process.retract=motion::joinResidualPlans(suffix,cut.process.retract);
+  // Keep a complete checked exit even when execution holds locally between
+  // residuals. Recovery/defer can still traverse it to the saved station.
+  cut.transit_out=motion::joinResidualPlans(motion::joinResidualPlans(suffix,cut.process.retract),*cut.transit_out);
+  const auto hold=[&](const auto& path,bool at_end) {
+    auto p=path;auto& points=p.trajectory_.joint_trajectory.points;
+    auto point=at_end?points.back():points.front();point.time_from_start={};
+    point.velocities.assign(point.positions.size(),0.);point.accelerations.assign(point.positions.size(),0.);point.effort.clear();
+    points={point};return motion::retimeTransitTrajectory(p,model,planning_group_,plasma_link_,transit_velocity_scaling_,transit_acceleration_scaling_);
+  };
+  cut.process.retract=hold(cut.process.cut,true);
+  cut.retain_residual_exit=goal.retain_residual_exit;
+  bool local_connection=false;
+  const StoredPlan* previous_hold=nullptr;
+  for(const auto& item:stored_plans_) {
+    const auto& prior=item.second;
+    if(prior.residual_hold_reached&&prior.parent_id==goal.parent_plan_id&&prior.cut_id==goal.cut_id&&
+        prior.intervals.size()==1&&prior.intervals.front().segment_id==interval.segment_id&&
+        hb_robot::recovery::sameVersions(prior.versions,versions)) {
+      const auto end=getFinalState(prior.executable.cuts.front().process.cut);
+      double dq=0.;for(const auto& name:jmg->getVariableNames()) dq=std::max(dq,std::abs(actual.getVariablePosition(name)-end.getVariablePosition(name)));
+      if(dq<.001) {previous_hold=&prior;break;}
+    }
+  }
+  if(previous_hold) {
+    const auto& previous=previous_hold->intervals.front();
+    const double from_s=extent>0?previous.s1:previous.s0,to_s=extent>0?interval.s0:interval.s1;
+    auto connection=hold(cut.process.cut,false);
+    if(std::abs(from_s-to_s)>1e-9) {
+      connection=motion::splitResidualTrajectory(retained_cut,progress,std::min(from_s,to_s),std::max(from_s,to_s))[1];
+      if((to_s-from_s)*extent<0) connection.trajectory_=motion::reverseStoppedTrajectory(
+          motion::retimeTransitTrajectory(connection,model,planning_group_,plasma_link_,transit_velocity_scaling_,transit_acceleration_scaling_).trajectory_);
+      connection=motion::retimeTransitTrajectory(connection,model,planning_group_,plasma_link_,transit_velocity_scaling_,transit_acceleration_scaling_);
+    }
+    auto intended=actual;intended.setVariablePositions(connection.trajectory_.joint_trajectory.joint_names,
+        connection.trajectory_.joint_trajectory.points.front().positions);intended.update();
+    const auto settle=motion::exactShortJointConnector(actual,intended,planning_group_,plasma_link_,transit_velocity_scaling_,transit_acceleration_scaling_);
+    cut.transit_in=motion::joinResidualPlans(settle,connection);
+    cut.process.approach=hold(cut.process.cut,false);local_connection=true;
+    RCLCPP_INFO(get_logger(),"[RECUT SAME LINE] feature=%s from_s=%.6f to_s=%.6f torch=OFF height=HOME route=retained_cut_branch station_detour=0 approval=required",
+        interval.segment_id.c_str(),from_s,to_s);
+  }
   moveit::core::RobotState entry(model);entry.setToDefaultValues();
   moveit::core::robotStateMsgToRobotState(cut.transit_in.start_state_,entry);
   entry.setVariablePositions(cut.transit_in.trajectory_.joint_trajectory.joint_names,
       cut.transit_in.trajectory_.joint_trajectory.points.front().positions);entry.update();
   bool connected=false;
-  if(actual.distance(entry,jmg)>=0.005) {
+  if(!local_connection&&actual.distance(entry,jmg)>=0.005) {
     // Usually already at the saved station. If not, connect only actual->saved
     // start; retain the complete parent route beyond that point.
     const auto connection=relocalizer_ ?
@@ -133,9 +175,14 @@ void CutProfileServer::planRetainedResidual(const CutProfile::Goal& goal,CutProf
   validate(cut.transit_in,"station_to_entry");validate(cut.process.approach,"residual_entry");
   validate(cut.process.cut,"residual_cut");validate(cut.process.retract,"residual_exit");
   validate(*cut.transit_out,"return_saved_station");
+  for(const auto* path:{&cut.transit_in,&*cut.transit_out}) {
+    std::string why;
+    if(!motion::checkedJointPath(path->trajectory_,transit_scene,planning_group_,why))
+      throw std::runtime_error("retained_transit_clearance: "+why);
+  }
   if(stored.station) {
     CutRelocalizer::Plan home;home.start_state_=stored.local_context.home_start;home.trajectory_=stored.local_context.home_trajectory;
-    if(!relocalizer_->pathValid(home,baseline,stored.local_context,true))
+    if(!relocalizer_->transitPathValid(home,baseline,stored.local_context,true))
       throw std::runtime_error("retained_station_home_route_invalid");
   }
   TaskState live;
@@ -146,6 +193,7 @@ void CutProfileServer::planRetainedResidual(const CutProfile::Goal& goal,CutProf
   stored.executable.plan_id=id;stored.executable.cuts={std::move(cut)};
   stored.parent_id=goal.parent_plan_id;stored.intervals=goal.intervals;
   stored.consumed=false;stored.superseded=false;stored.localization_started=false;stored.retained_residual=true;
+  stored.residual_hold_reached=false;
   if(stored.station) {
     stored.local_context.source_plan_id=id;
     stored.station->context.source_plan_id=id;
@@ -153,8 +201,9 @@ void CutProfileServer::planRetainedResidual(const CutProfile::Goal& goal,CutProf
   }
   const auto& ready=stored.executable.cuts.front();
   moveit_msgs::msg::DisplayTrajectory display;display.model_id=model->getName();display.trajectory_start=ready.transit_in.start_state_;
-  for(const auto* p:{&ready.transit_in,&ready.process.approach,&ready.process.cut,&ready.process.retract,&*ready.transit_out})
+  for(const auto* p:{&ready.transit_in,&ready.process.approach,&ready.process.cut,&ready.process.retract})
     display.trajectory.push_back(p->trajectory_);
+  if(!ready.retain_residual_exit) display.trajectory.push_back(ready.transit_out->trajectory_);
   display_traj_pub_->publish(display);
   check();
   stored_plans_.emplace(id,std::move(stored));

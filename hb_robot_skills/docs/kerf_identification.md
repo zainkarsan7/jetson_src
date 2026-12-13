@@ -40,10 +40,19 @@ Configuration remains in `config/kerf_identification.yaml`, selected through
 acceptance threshold **0.8**. The voltage band and all verdict thresholds are
 unchanged by the ownership revision.
 
-P is spatial process support, G is assessed gap-cell support, and S=min(P,G).
+P is spatial process support and G is assessed gap-cell support. The default
+`support_policy: gap_weighted` uses **S = 0.8 G + 0.2 P**, configured by
+`gap_weight: 0.8`; `minimum` restores the previous S=min(P,G) rule. Complete
+gap support can therefore pass despite out-of-band or missing voltage. Missing
+coverage contributes uncertainty, not an invented reading: the lower bound is
+the measured weighted support, and the upper bound adds the weighted uncovered
+fractions. Green requires lower >= 0.8, red requires upper < 0.8, otherwise grey.
+The policy and weight travel with each identification so the BT independently
+checks the same rule.
 Green means supported kerf, red means assessed insufficient support, and grey
-means insufficient observations. With three assessed laser cells, two supporting
-a gap and one reporting no edge produce G=2/3, below 0.8: a recut candidate.
+means insufficient observations. Verdict intervals split at laser-cell boundaries:
+with two supporting cells and one reporting no edge, the latter remains a recut
+candidate even when averaging the whole bin would pass.
 A missing reading is not a zero-width measurement or a measured no-edge result.
 
 The BT and InspectCut share the same operational evaluation: green bins remain
@@ -68,6 +77,17 @@ This selects the inspection endpoint only. The BT still validates current
 geometry, plans the residual from actual current state using the parent plan,
 and requires the existing recut/relocalization approvals. Collision checks,
 tilt constraints and watchdog durations remain unchanged.
+
+The BT attempts all residual intervals from one inspection before inspecting
+again. Every interval has its own approval and at most one forward-only retry
+after fresh, corroborated arc loss or height SEARCH_END. The retry increment is
+`flange_retry_extra_inboard_m` (also used for web residuals), clamped within the
+residual; recuts do not repeat the original flange back-cut. After two eligible
+process failures, advancing requires confirmed torch OFF, height HOME and a
+collision-checked exit along the retained path plus return to the saved station.
+The result explicitly marks `process_retry_exhausted`; route completion is not
+cut success. The interval stays unresolved until post-batch inspection. Other
+faults, cancellation and stale feedback retain normal containment.
 
 ## Diagnostics
 
@@ -154,3 +174,76 @@ reignites, and does not certify edge clearance. Forward-cut faults, stale IO,
 session changes, cancellation and other faults keep their ordinary stop path.
 The existing loss grace, watchdogs, approval and collision checks remain.
 
+
+
+## Retrospective evidence and repeated measurements (2026-12-13)
+
+Raw `KerfProcessHistory` is retained unchanged. Inference maps each valid IO
+sample to measured FK at the source joint timestamps, including a pose rejected
+only for delivery age. It interpolates between bracketing poses, never
+extrapolates or substitutes a commanded trajectory. OFF/recovery motion and
+state transitions cannot bridge process coverage. Unbracketed data stays missing.
+The analog-only centered median filters isolated spikes inside one unchanged
+process episode; it never filters output, arc transfer, or live height control.
+
+Parameters in `kerf_identification.yaml`:
+- `process.retrospective_mapping: true` (false restores strict legacy mapping)
+- `process.max_pose_bracket_s: 0.5`
+- `process.max_delivery_lag_s: 2.0`
+- `voltage.median_window_s: 0.3` (0 disables filtering)
+- `laser.accumulate_scans: true`
+- `laser.min_assessed_readings: 5`
+
+Laser consensus still requires the configured three positive readings and 0.6
+positive fraction; both positive and no-edge readings count toward the five
+assessed readings. Invalid sensor returns do not count. Valid completed sweeps
+accumulate only for matching cut, geometry, pose, local context, feature, and
+exact spatial cell bounds. Repeated publications replace, not add votes. A later
+cut invalidates older laser counts only in its attempted intervals. A new
+workpiece or welding operation needs a new cut/geometry identity; the software
+cannot infer an unreported physical modification. The cache lasts for the
+InspectCut process lifetime, not across server restarts.
+
+InspectCut parameter `laser_line.max_measurement_passes` defaults to 2 (range
+1–3). The approval and preview include this bounded maximum of the same validated
+station/sweep/return route. Repeat only when actionable UNKNOWN bins lack gap
+coverage; qualified NO_SUPPORT does not trigger another pass. Within one action,
+raw cell values/counts accumulate, retaining exact medians. Across completed
+inspections, the inferred diagnostic width is a count-weighted aggregate of
+per-sweep medians, not a reconstructed raw median.
+
+If bounded acquisition still leaves actionable UNKNOWN bins because measured
+P/G coverage is missing, hold at the saved station and report ACQUISITION_FAILED
+with `measurement_intervals`. Completed registered laser counts are retained for
+a later inspection; no recut is dispatched from missing data. Measured negative
+bins remain recut candidates once measurement completes. Existing endpoint
+exceptions remain in force. Cancellations/motion or registration failures do not
+retain their incomplete scan as valid. Approval and live watchdogs are unchanged.
+Neither process nor gap support establishes through-thickness separation.
+
+
+## Measured flange re-entry join (2026-12-13)
+
+The configured first entry and forward-only re-entry leave a small interval
+without a torch-on centreline traverse. A pierce may remove that material, but
+the process model does not infer a pierce footprint or invent voltage coverage.
+When the current complete full-flange history contains a measured backward leg,
+an OFF connection, and the completed forward retry near the configured entry
+positions, its measured join bounds may use fully qualified laser G=1 to resolve
+missing P. Partial recuts, webs, incomplete histories and nominal-only recipes do
+not qualify. Observed entry endpoints must be within 0.5 mm of their configured
+positions; a join never extrapolates onto the rest of the feature.
+
+InspectCut receives `flange_retry_extra_inboard_m` from the same launch argument
+as CutProfile. Zero disables the join exception. The original `flange_lead_in_m`
+continues to define the edge regions. Joined bins retain measured P and coverage;
+only their decision uses S=G while P is incomplete. Fully measured bad P, sparse
+G, and measured no-gap G retain normal scoring. Ordinary middle gaps are unchanged.
+
+Exact measured bounds are encoded as `;reentry_join_v1:s0:s1` in the existing
+support-policy metadata. Python inference and the native BT evaluator both split
+at these boundaries and validate the same scoring rule. No message schema changes.
+`KERF REENTRY JOIN` logs the recipe match, and `KERF REENTRY JOIN ACCEPTED` lists
+the accepted intervals. Marker/overlay labels show `JOIN:G`. This is operational
+kerf support, not through-thickness verification. Live watchdogs, voltage limits,
+motion approval and all motion trajectories are unchanged.

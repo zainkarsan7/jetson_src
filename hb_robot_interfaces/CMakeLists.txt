@@ -76,6 +76,10 @@ ament_export_dependencies(rosidl_default_runtime rclcpp)
 # find_package(<dependency> REQUIRED)
 
 if(BUILD_TESTING)
+  add_executable(cut_interval_description_test test/cut_interval_description_test.cpp)
+  target_include_directories(cut_interval_description_test PRIVATE include)
+  target_compile_features(cut_interval_description_test PRIVATE cxx_std_17)
+  add_test(NAME cut_interval_description_test COMMAND cut_interval_description_test)
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files

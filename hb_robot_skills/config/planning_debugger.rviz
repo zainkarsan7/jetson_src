@@ -1,0 +1,322 @@
+Panels:
+- Class: rviz_common/Displays
+  Name: Displays
+Visualization Manager:
+  Class: ''
+  Displays:
+  - Alpha: 0.5
+    Cell Size: 1
+    Class: rviz_default_plugins/Grid
+    Color: 160; 160; 164
+    Enabled: true
+    Line Style:
+      Line Width: 0.029999999329447746
+      Value: Lines
+    Name: Grid
+    Normal Cell Count: 0
+    Offset:
+      X: 0
+      Y: 0
+      Z: 0
+    Plane: XY
+    Plane Cell Count: 10
+    Reference Frame: <Fixed Frame>
+    Value: true
+  - Class: moveit_rviz_plugin/PlanningScene
+    Enabled: true
+    Move Group Namespace: ''
+    Name: Fixture Scene
+    Planning Scene Topic: /cut_planning_debugger/scene
+    Robot Description: robot_description
+    Scene Geometry:
+      Scene Alpha: 0.4
+      Scene Color: 50; 230; 50
+      Scene Display Time: 0.20000000298023224
+      Show Scene Geometry: true
+      Voxel Coloring: Z-Axis
+      Voxel Rendering: Occupied Voxels
+    Scene Robot:
+      Attached Body Color: 150; 50; 150
+      Links:
+        All Links Enabled: true
+        Expand Joint Details: false
+        Expand Link Details: false
+        Expand Tree: false
+        HB_carriage:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        Link Tree Style: Links in Alphabetic Order
+        camera_base:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        camera_body:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        camera_visor:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        robot_mount:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        unilidar_imu:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        unilidar_lidar:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        ur10e_base:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        ur10e_base_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        ur10e_base_link_inertia:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ur10e_bracket_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ur10e_flange:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        ur10e_forearm_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ur10e_ft_frame:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        ur10e_shoulder_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ur10e_tool0:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        ur10e_torch_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ur10e_upper_arm_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ur10e_wrist_1_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ur10e_wrist_2_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ur10e_wrist_3_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        world:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+      Robot Alpha: 1
+      Show Robot Collision: false
+      Show Robot Visual: true
+    Value: true
+  - Class: moveit_rviz_plugin/Trajectory
+    Color Enabled: false
+    Enabled: true
+    Interrupt Display: true
+    Links:
+      All Links Enabled: true
+      Expand Joint Details: false
+      Expand Link Details: false
+      Expand Tree: false
+      HB_carriage:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+      Link Tree Style: Links in Alphabetic Order
+      camera_base:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      camera_body:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      camera_visor:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      robot_mount:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      unilidar_imu:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+      unilidar_lidar:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+      ur10e_base:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+      ur10e_base_link:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+      ur10e_base_link_inertia:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      ur10e_bracket_link:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      ur10e_flange:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+      ur10e_forearm_link:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      ur10e_ft_frame:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+      ur10e_shoulder_link:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      ur10e_tool0:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+      ur10e_torch_link:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      ur10e_upper_arm_link:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      ur10e_wrist_1_link:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      ur10e_wrist_2_link:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      ur10e_wrist_3_link:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+        Value: true
+      world:
+        Alpha: 1
+        Show Axes: false
+        Show Trail: false
+    Loop Animation: true
+    Name: Selected Route (choose feature and phase topic)
+    Robot Alpha: 0.5
+    Robot Color: 150; 50; 150
+    Robot Description: robot_description
+    Show Robot Collision: false
+    Show Robot Visual: true
+    Show Trail: false
+    State Display Time: 3x
+    Trail Step Size: 1
+    Trajectory Topic: /cut_planning_debugger/preview
+    Use Sim Time: false
+    Value: true
+  - Class: rviz_default_plugins/MarkerArray
+    Enabled: true
+    Name: Graph - amber candidates red rejected green validated
+    Value: true
+    Topic:
+      Value: /cut_planning_debugger/graph
+      Reliability Policy: Reliable
+      Durability Policy: Transient Local
+      History Policy: Keep Last
+      Depth: 1
+  - Class: rviz_default_plugins/MarkerArray
+    Enabled: true
+    Name: Laser candidates - target axes and failed waypoint
+    Value: true
+    Topic:
+      Value: /cut_planning_debugger/laser_candidates
+      Reliability Policy: Reliable
+      Durability Policy: Transient Local
+      History Policy: Keep Last
+      Depth: 1
+  - Class: moveit_rviz_plugin/RobotState
+    Enabled: false
+    Name: Last IK candidate robot
+    Robot Description: robot_description
+    Robot State Topic: /cut_planning_debugger/candidate_robot
+    Robot Alpha: 0.4
+    Show Robot Visual: true
+  Global Options:
+    Background Color: 40; 40; 40
+    Fixed Frame: world
+    Frame Rate: 15
+  Tools:
+  - Class: rviz_default_plugins/Interact
+  - Class: rviz_default_plugins/MoveCamera
+  - Class: rviz_default_plugins/Select
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 3.0
+      Focal Point:
+        X: 0.0
+        Y: 0.8
+        Z: 0.0
+      Pitch: 0.4
+      Yaw: 0.8
+Window Geometry:
+  Width: 1200
+  Height: 850

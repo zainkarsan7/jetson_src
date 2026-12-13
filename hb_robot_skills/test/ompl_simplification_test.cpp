@@ -5,6 +5,7 @@
 #include "hb_robot_skills/motion/ompl_simplification.hpp"
 #include "hb_robot_skills/motion/guided_transit_bridge.hpp"
 #include "hb_robot_skills/motion/checked_joint_path.hpp"
+#include "hb_robot_skills/motion/trajectory_splice.hpp"
 using namespace hb_robot_skills::motion;
 class OmplSimplificationTest:public ::testing::Test {
 protected:
@@ -34,6 +35,22 @@ TEST_F(OmplSimplificationTest, LowersTravelAndKeepsExactEndpointsAndStrictTime) 
   EXPECT_EQ(p.front().positions,input.trajectory_.joint_trajectory.points.front().positions);
   EXPECT_EQ(p.back().positions,input.trajectory_.joint_trajectory.points.back().positions);
   for(size_t i=1;i<p.size();++i) EXPECT_GT(rclcpp::Duration(p[i].time_from_start).nanoseconds(),rclcpp::Duration(p[i-1].time_from_start).nanoseconds());
+}
+
+TEST_F(OmplSimplificationTest, SimplifiedStationRouteCannotInheritMovingStartVelocity) {
+  input.start_state_.joint_state.velocity={.3,-.2};
+  const auto original=input;
+  const auto out=simplifyOmplTransit(input,"arm",options,rclcpp::get_logger("test"));
+  ASSERT_LT(guidedRouteCost(out),guidedRouteCost(input));
+  EXPECT_EQ(out.start_state_.joint_state.velocity,(std::vector<double>{0.,0.}));
+  for(const auto* point:{&out.trajectory_.joint_trajectory.points.front(),
+                        &out.trajectory_.joint_trajectory.points.back()}) {
+    ASSERT_EQ(point->velocities.size(),2u);
+    for(double v:point->velocities) EXPECT_NEAR(v,0.,1e-12);
+  }
+  EXPECT_NO_THROW(reverseStoppedTrajectory(out.trajectory_));
+  EXPECT_EQ(input.start_state_,original.start_state_);
+  EXPECT_EQ(input.trajectory_,original.trajectory_);
 }
 TEST_F(OmplSimplificationTest, CannotShortcutThroughObstacleOrIgnoreApplicationRejection) {
   auto scene=options.scene->diff();scene->decoupleParent();

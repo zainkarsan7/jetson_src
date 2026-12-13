@@ -37,7 +37,7 @@ def fixture():
     p.geometry_version=2;p.pose_version=3;p.sweep_completed=p.registration_valid=True
     for i in range(40):
      b=KerfLaserBin();b.interval=CutInterval(segment_id='web',s0=i/40,s1=(i+1)/40);b.sample_cells=3
-     b.cell_valid_readings=[1,1,1];b.cell_no_edge_readings=[0,0,0];b.cell_median_width_m=[.0016]*3;p.bins.append(b)
+     b.cell_valid_readings=[5,5,5];b.cell_no_edge_readings=[0,0,0];b.cell_median_width_m=[.0016]*3;p.bins.append(b)
     ob.header.stamp=stamp(20);ob.rgb.header.stamp=ob.header.stamp;ob.depth.header.stamp=ob.header.stamp
     return ob,h,p
 
@@ -60,16 +60,21 @@ class LocalInferenceTests(unittest.TestCase):
         self.assertTrue(all(b.verdict==b.UNKNOWN for b in result.bins))
         results,out,_=self.call('laser',self.laser,enabled=TOPICS)
         self.assertEqual(results[-1].identification,'KERF')
+        self.assertAlmostEqual(results[-1].gap_weight,.5)
+        self.assertEqual(self.core.engine.voltage_policy,'above_idle')
         self.assertTrue(all(b.verdict==b.KERF for b in results[-1].bins))
         self.assertIn('/inspect_cut_server/diagnostics/pixel_overlay/compressed',out)
         self.laser.bins[10].cell_valid_readings=[0,0,0]
-        self.laser.bins[10].cell_no_edge_readings=[1,1,1]
+        self.laser.bins[10].cell_no_edge_readings=[5,5,5]
         self.laser.bins[10].cell_median_width_m=[float('nan')]*3
         results,_,_=self.call('laser',self.laser)
         self.assertEqual(results[-1].bins[10].verdict,2)
         self.assertEqual(results[-1].bins[9].verdict,1)
         self.assertFalse(rclpy.ok())
-    def test_backcut_partial_process_reaches_serialized_verdict_and_overlay(self):
+    def test_legacy_backcut_partial_process_does_not_veto_complete_laser_gap(self):
+        self.core.engine.support_policy="gap_weighted"
+        self.core.engine.gap_weight=.8
+        self.core.engine.score_formula="S=0.80G+0.20P"
         self.h.motion_finished=False;self.h.samples=self.h.samples[:6]
         for i,sample in enumerate(self.h.samples):sample.tcp_position.x=-.04+.003-i*.0005
         self.frames()
@@ -77,23 +82,80 @@ class LocalInferenceTests(unittest.TestCase):
         result=results[-1]
         green=[b for b in result.bins if b.verdict==b.KERF]
         self.assertGreater(len(green),0)
-        self.assertAlmostEqual(sum(b.s1-b.s0 for b in green)*.08,.0025)
-        self.assertAlmostEqual(min(b.s0 for b in green)*.08,.0005)
-        self.assertAlmostEqual(max(b.s1 for b in green)*.08,.003)
-        self.assertNotEqual(result.identification,'KERF')
+        self.assertAlmostEqual(sum(b.s1-b.s0 for b in green),1.)
+        self.assertAlmostEqual(sum((b.s1-b.s0)*b.process_support for b in green if math.isfinite(b.process_support))*.08,.0025)
+        self.assertEqual(result.support_policy,'gap_weighted');self.assertAlmostEqual(result.gap_weight,.8)
+        self.assertEqual(result.identification,'KERF')
         self.assertTrue(all(abs(a.s1-b.s0)<1e-8 for a,b in zip(result.bins,result.bins[1:])))
         self.assertIn('/inspect_cut_server/diagnostics/pixel_overlay/compressed',out)
         self.assertTrue(any('KERF SPATIAL SUPPORT' in text for _,text in logs))
         self.assertFalse(any(level=='warning' for level,_ in logs))
         self.assertFalse(rclpy.ok())
+    def test_legacy_complete_laser_missing_process_tail_passes_without_filling_p(self):
+        self.core.engine.support_policy="gap_weighted"
+        self.core.engine.gap_weight=.8
+        self.core.engine.score_formula="S=0.80G+0.20P"
+        self.h.motion_finished=False
+        self.h.samples=self.h.samples[:76] # 75 mm observed process, last 5 mm missing.
+        self.frames()
+        results,out,logs=self.call('laser',self.laser,enabled=TOPICS)
+        result=results[-1]
+        self.assertEqual(result.identification,'KERF')
+        unassessed=[b for b in result.bins if b.process_coverage==0]
+        self.assertTrue(unassessed)
+        self.assertGreater(sum(b.s1-b.s0 for b in unassessed),0.)
+        self.assertTrue(all(b.verdict==b.KERF and math.isnan(b.process_support) and
+                            b.gap_support==1 and abs(b.combined_support-.8)<1e-8 for b in unassessed))
+        self.assertIn('/inspect_cut_server/diagnostics/pixel_overlay/compressed',out)
+        self.assertFalse(any(level=='warning' for level,_ in logs))
     def test_no_image_trace_and_known_no_process_recut_full_line(self):
         self.h.arm_cut_requested=False;self.h.samples=[]
         self.ob.rgb.data=bytes([180])*(320*240*3)
         self.ob.depth.data=np.full((240,320),.314,dtype=np.float32).tobytes()
         result=self.frames()
-        self.assertTrue(all(not b.trace_located and b.verdict==b.NO_SUPPORT for b in result.bins))
+        self.assertTrue(all(not b.trace_located for b in result.bins))
+        for b in result.bins:
+            self.assertEqual(b.verdict,b.NO_SUPPORT)  # Web has no flange entry region.
+            self.assertNotEqual(b.reason,'extremity_10pct_unknown_unassessed')
         self.assertEqual(result.bins[0].s0,0.);self.assertEqual(result.bins[-1].s1,1.)
         self.assertTrue(all(b.process_coverage>.999 and b.process_support==0 for b in result.bins))
+        for b in self.laser.bins:
+            b.cell_valid_readings=[0,0,0];b.cell_no_edge_readings=[5,5,5];b.cell_median_width_m=[float('nan')]*3
+        result=self.call('laser',self.laser)[0][-1]
+        self.assertTrue(all(b.verdict==b.NO_SUPPORT for b in result.bins))
+    def test_shared_inboard_override_is_recorded_in_original_feature_coordinates(self):
+        from kerf_operational_support import edge_fraction
+        self.core=InProcessKerf(str(Path(__file__).resolve().parents[1]/'config/kerf_identification.yaml'),.009)
+        self.ob.feature_name=self.h.feature_id=self.laser.feature_id='top_flange'
+        for message in (self.ob,self.h):
+            for interval in message.attempted_intervals: interval.segment_id='top_flange'
+        for b in self.laser.bins:b.interval.segment_id='top_flange'
+        result=self.frames()
+        self.assertAlmostEqual(edge_fraction(result.support_policy),.009/.08)
+        result=self.call('laser',self.laser)[0][-1]
+        self.assertEqual(result.identification,'KERF')
+        self.assertAlmostEqual(result.feature_length_m,.08)
+        self.assertTrue(any(abs(b.s1-.1125)<1e-10 for b in result.bins))
+        self.assertTrue(any(abs(b.s0-.8875)<1e-10 for b in result.bins))
+        self.assertFalse(rclpy.ok())
+    def test_sparse_laser_counts_accumulate_on_rescan_without_duplicate_votes(self):
+        self.frames()
+        for b in self.laser.bins:
+            b.cell_valid_readings=[2,2,2];b.cell_no_edge_readings=[1,1,1]
+        result=self.call('laser',self.laser)[0][-1]
+        self.assertTrue(all(b.gap_coverage==0 for b in result.bins))
+        result=self.call('laser',self.laser)[0][-1]
+        self.assertTrue(all(b.gap_coverage==0 for b in result.bins))
+        self.ob.inspection_id=43;self.ob.header.stamp=stamp(30)
+        self.call('observation',self.ob)
+        self.ob.header.stamp=stamp(31);self.call('observation',self.ob)
+        self.ob.header.stamp=stamp(32);self.call('observation',self.ob)
+        self.laser.inspection_id=43
+        for b in self.laser.bins:b.cell_no_edge_readings=[0,0,0]
+        result=self.call('laser',self.laser)[0][-1]
+        self.assertTrue(all(b.gap_coverage==1 and b.gap_support==1 for b in result.bins))
+        self.assertEqual(result.identification,'KERF')
+        self.assertFalse(rclpy.ok())
     def test_missing_history_is_unknown_not_measured_zero(self):
         result=self.call('observation',self.ob)[0][-1]
         self.assertTrue(all(b.verdict==b.UNKNOWN for b in result.bins))

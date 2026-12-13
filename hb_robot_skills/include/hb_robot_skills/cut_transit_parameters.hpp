@@ -31,6 +31,7 @@ inline motion::TransitPlannerOptions cutTransitSearchParameters(rclcpp::Node& no
            !unique.insert(id).second) throw std::invalid_argument("Unknown or duplicate transit.fallback_planners entry: "+id);
     }
     options.fallback_planners=requested;
+    options.workpiece_clearance_m=number("transit.workpiece_clearance_m",0.010,true);
     options.direct_ptp_time_s=number("transit.ptp_time_s",3.0);
     // Optional post-processing budget, not a control/watchdog timeout. Zero
     // disables simplification; collision/application validation still applies.

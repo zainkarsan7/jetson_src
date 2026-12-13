@@ -187,6 +187,8 @@ def generate_launch_description():
                  "require_plan_approval": True,
                  "skip_inspection_motion": False,
                  "enable_geometric_kerf_evidence": True,
+                 "flange_lead_in_m": ParameterValue(LaunchConfiguration("flange_lead_in_m"),value_type=float),
+                 "flange_retry_extra_inboard_m": ParameterValue(LaunchConfiguration("flange_retry_extra_inboard_m"),value_type=float),
                  "kerf_support_policy": ParameterValue(LaunchConfiguration("kerf_identification"),value_type=bool),
                  "kerf_diagnostics": ParameterValue(LaunchConfiguration("kerf_diagnostics"),value_type=bool),
                  "kerf_diagnostics_verbosity": ParameterValue(LaunchConfiguration("kerf_diagnostics_verbosity"),value_type=int),

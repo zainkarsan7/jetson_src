@@ -21,3 +21,11 @@ KerfIdentificationBin[] bins
 float64 acceptance_threshold
 bool laser_complete
 bool process_complete
+# Empty means legacy minimum for older/default-constructed evidence. These fields
+# make the producer's scoring rule explicit to the BT and recorded diagnostics.
+# Support indices are not calibrated probabilities or cut-through verification.
+string support_policy
+float64 gap_weight
+# Length of the original inspected feature, after any web end clearance.
+# Used only to consolidate executable repair intervals; raw bins stay unchanged.
+float64 feature_length_m

@@ -290,8 +290,8 @@ class TorchController{
        
     }
 
-    // Only the explicitly dispatched initial flange back-cut may consume an
-    // arc-loss event locally. It still shuts down immediately; all IO/command
+    // Only explicitly armed canned-entry, tail or residual attempts may consume
+    // an arc-loss event locally. They still shut down immediately; all IO/command
     // failures retain their ordinary FAULT path and unchanged deadlines.
     void setEntryLossCallback(std::function<void()> callback) {
         std::lock_guard<std::mutex> lock(mutex_);entry_loss_callback_=std::move(callback);

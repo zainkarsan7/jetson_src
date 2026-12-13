@@ -6,6 +6,7 @@
 #include <cmath>
 #include <sstream>
 #include <string>
+#include "hb_robot_skills/motion/workpiece_transit_scene.hpp"
 
 namespace hb_robot_skills::motion {
 
@@ -25,7 +26,10 @@ inline bool checkedStationaryState(moveit::core::RobotState& state,
   request.group_name=group; request.contacts=true; request.max_contacts=10;
   collision_detection::CollisionResult result;
   scene->checkCollision(request,result,state);
-  if (!result.collision) return true;
+  if (!result.collision) {
+    failure=stateFeasibilityFailure(scene,state);
+    return failure.empty();
+  }
   std::ostringstream detail; detail<<"collision";
   for (const auto& entry:result.contacts) {
     detail<<" pair="<<entry.first.first<<"/"<<entry.first.second;
@@ -64,7 +68,10 @@ inline bool checkedJointPath(const moveit_msgs::msg::RobotTrajectory& trajectory
     request.group_name=group; request.contacts=true; request.max_contacts=1;
     collision_detection::CollisionResult result;
     scene->checkCollision(request,result,state);
-    if (!result.collision) return true;
+    if (!result.collision) {
+      const auto feasible=stateFeasibilityFailure(scene,state);
+      return feasible.empty() || reject(feasible+where.str());
+    }
     if (!result.contacts.empty()) where<<" pair="<<result.contacts.begin()->first.first
         <<"/"<<result.contacts.begin()->first.second;
     return reject("collision"+where.str());

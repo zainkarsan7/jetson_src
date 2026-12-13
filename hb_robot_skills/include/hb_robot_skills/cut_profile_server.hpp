@@ -78,7 +78,8 @@ namespace hb_robot_skills{
                         };
 
             MotionOutcome waitForPlanApproval(
-                const std::shared_ptr<GoalHandleCutProfile> goal_handle
+                const std::shared_ptr<GoalHandleCutProfile> goal_handle,
+                const std::string& description
             );
 
 
@@ -198,12 +199,15 @@ bool latchObservedMotionStop(const char* reason);
             bool localization_started=false;
             bool superseded=false;
             bool retained_residual=false;
+            bool residual_hold_reached=false;
+            bool ignition_requested=false, pre_ignition_failure=false;
         };
         void prepareFlangeLeadIns(StoredPlan&);
         void stopFlangeBacktrack();
         bool prepareFlangeReentry(motion::ExecutableCut&, const std::string&,
-            const std::shared_ptr<GoalHandleCutProfile>&, bool tail_return=false);
+            const std::shared_ptr<GoalHandleCutProfile>&, bool tail_return=false, bool residual_exit=false);
         std::atomic<bool> flange_entry_interrupted_{false}, flange_tail_active_{false};
+        std::atomic<bool> residual_arc_active_{false};
         void planRetainedResidual(const CutProfile::Goal& goal, CutProfile::Result& result,
             const TaskState& versions, const moveit::core::RobotState& actual,
             const planning_scene::PlanningSceneConstPtr& scene,
@@ -293,6 +297,7 @@ bool latchObservedMotionStop(const char* reason);
         
         double transit_velocity_scaling_ = 0.05;
         double transit_acceleration_scaling_ = 0.01;
+        std::unique_ptr<PrivateScenePlanner> transit_scene_planner_;
 
         std::atomic<bool> cut_stop_requested_{false};
         bool setFlapClosed(bool closed, const std::function<bool()>& canceled);

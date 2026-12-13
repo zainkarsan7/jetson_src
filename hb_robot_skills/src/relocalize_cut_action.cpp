@@ -1,6 +1,7 @@
 #include "hb_robot_skills/cut_profile_server.hpp"
 #include "hb_robot_skills/workpiece_commit_validation.hpp"
 #include "hb_robot_skills/motion/stopped_transit_join.hpp"
+#include "hb_robot_skills/scene_refresh_retry.hpp"
 #include <moveit/robot_state/conversions.h>
 #include <algorithm>
 #include <cmath>
@@ -125,6 +126,13 @@ std::string CutProfileServer::relocalizationMotionFailure(const TaskState& expec
 }
 
 void CutProfileServer::initializeRelocalization() {
+  if(!has_parameter("relocalization.scene_refresh_attempts"))
+    declare_parameter<int>("relocalization.scene_refresh_attempts",3);
+  if(!has_parameter("relocalization.scene_refresh_retry_delay_ms"))
+    declare_parameter<int>("relocalization.scene_refresh_retry_delay_ms",250);
+  const auto attempts=static_cast<int>(get_parameter("relocalization.scene_refresh_attempts").as_int());
+  const auto delay=get_parameter("relocalization.scene_refresh_retry_delay_ms").as_int();
+  SceneRefreshPolicy{attempts,std::chrono::milliseconds(delay)}.validate();
   if(!has_parameter("relocalize_cut")) declare_parameter<bool>("relocalize_cut",false);
   relocalize_cut_=get_parameter("relocalize_cut").as_bool();
   if(relocalize_cut_ && cut_planning_mode_!=CutPlanningMode::Independent)
@@ -230,9 +238,38 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
       cut_stop_requested_=false;
     }
     const auto scene=[&] {
-      if(!planning_scene_monitor_->requestPlanningSceneState("/get_planning_scene"))
-        throw std::runtime_error("Cannot refresh local parent planning scene");
+      const SceneRefreshPolicy policy{
+          static_cast<int>(get_parameter("relocalization.scene_refresh_attempts").as_int()),
+          std::chrono::milliseconds(get_parameter("relocalization.scene_refresh_retry_delay_ms").as_int())};
+      const auto guard=[&] {
+        if(stationary_session) {
+          if(control_canceled()) throw std::runtime_error("Planning scene refresh canceled/invalidated");
+          relocalizer_->checkStationarySupervision(*stationary_session,phase.c_str());
+        } else if(canceled()) throw std::runtime_error("Planning scene refresh admission invalidated");
+      };
+      const auto started=std::chrono::steady_clock::now();
+      const auto refreshed=retrySceneRefresh(policy,
+          [&] { return planning_scene_monitor_->requestPlanningSceneState("/get_planning_scene"); },
+          guard,
+          [&](std::chrono::milliseconds delay) {
+            const auto deadline=std::chrono::steady_clock::now()+delay;
+            while(std::chrono::steady_clock::now()<deadline) {
+              guard();
+              std::this_thread::sleep_until(std::min(deadline,std::chrono::steady_clock::now()+20ms));
+            }
+          },
+          [&](const char* stage,int attempt) {
+            RCLCPP_INFO(get_logger(),
+                "[RELOCALIZE SCENE REFRESH] feature=%s phase=%s stage=%s attempt=%d/%d elapsed_ms=%.1f retained_measurement=%d recapture=0",
+                stored.station->context.feature_id.c_str(),phase.c_str(),stage,attempt,policy.attempts,
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count(),
+                int(stationary_session.has_value() && stored.local_context.localized));
+          });
+      if(!refreshed.confirmed)
+        throw std::runtime_error("Cannot refresh local parent planning scene: bounded retries exhausted (attempts="+
+            std::to_string(refreshed.attempts)+")");
       planning_scene_monitor::LockedPlanningSceneRO locked(planning_scene_monitor_);
+      guard();
       return localCutScene(locked->diff(),CutLocalContext{});
     };
     const auto publish=[&](const std::vector<CutRelocalizer::Plan>& plans,bool retain=false) {
@@ -265,9 +302,13 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
         if(canceled() || !relocalizer_->pathValid(*p,parent,stored.local_context))
           throw std::runtime_error("Retained recut trajectory no longer valid");
       }
+      for(const auto* p:{&cut.transit_in,&*cut.transit_out})
+        if(!relocalizer_->transitPathValid(*p,parent,stored.local_context))
+          throw std::runtime_error("Retained recut transit no longer satisfies workpiece clearance");
       const auto markers=localCutMarkers(move_group_->getRobotModel(),plasma_link_,cut,
           stored.local_context,result->plan_id,stored.intervals,now());
-      publish({cut.transit_in,cut.process.approach,cut.process.cut,cut.process.retract,*cut.transit_out},true);
+      if(cut.retain_residual_exit) publish({cut.transit_in,cut.process.approach,cut.process.cut,cut.process.retract},true);
+      else publish({cut.transit_in,cut.process.approach,cut.process.cut,cut.process.retract,*cut.transit_out},true);
       local_cut_markers_pub_->publish(markers);local_context_pub_->publish(stored.local_context);
       if(canceled()) throw std::runtime_error("Retained recut handoff canceled/invalidated");
       result->local_context=stored.local_context;result->success=true;
@@ -298,7 +339,7 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
           "[RELOCALIZE STATION ENTRY] feature=%s plan=%s source=measured_current_state destination=saved_station; new connector requires approval",
           stored.station->context.feature_id.c_str(),result->plan_id.c_str());
     }
-    if(!relocalizer_->pathValid(station_transit,parent,CutLocalContext{}))
+    if(!relocalizer_->transitPathValid(station_transit,parent,CutLocalContext{}))
       throw std::runtime_error("Station transit no longer valid");
     publish({station_transit});
     {
@@ -325,7 +366,7 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
     const auto* jmg=start.getJointModelGroup(planning_group_);
     if(!actual || actual->distance(start,jmg)>0.02 ||
         (already_at_station && actual->distance(station_state,jmg)>=0.005) || canceled() ||
-        !relocalizer_->pathValid(station_transit,parent,CutLocalContext{}))
+        !relocalizer_->transitPathValid(station_transit,parent,CutLocalContext{}))
       throw std::runtime_error("Station start/scene changed after approval");
     if(!setFlapClosed(false,control_canceled)) throw std::runtime_error("Cannot open camera flap");
     // Write ahead: a canceled/timed-out relocalization may need robot recovery,
@@ -423,7 +464,10 @@ void CutProfileServer::relocalizeCut(const std::shared_ptr<RelocalizeHandle>& ha
             if(!relocalizer_->pathValid(*p,parent,context))
               throw std::runtime_error("Nominal fallback route no longer collision-valid");
           CutRelocalizer::Plan home;home.start_state_=context.home_start;home.trajectory_=context.home_trajectory;
-          if(!relocalizer_->pathValid(home,parent,context,true))
+          for(const auto* p:{&nominal.transit_in,&*nominal.transit_out})
+            if(!relocalizer_->transitPathValid(*p,parent,context))
+              throw std::runtime_error("Nominal fallback transit violates workpiece clearance");
+          if(!relocalizer_->transitPathValid(home,parent,context,true))
             throw std::runtime_error("Nominal fallback station-to-home route no longer valid");
         };
         validate_nominal();

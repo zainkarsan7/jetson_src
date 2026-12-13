@@ -3,6 +3,7 @@
 #include "hb_robot_skills/motion/guided_transit_bridge.hpp"
 #include "hb_robot_skills/motion/planning_budget.hpp"
 #include "hb_robot_skills/motion/trajectory_splice.hpp"
+#include "hb_robot_skills/motion/stationary_state.hpp"
 #include <ompl/base/spaces/RealVectorStateSpace.h>
 #include <ompl/base/ScopedState.h>
 #include <ompl/geometric/PathGeometric.h>
@@ -61,7 +62,8 @@ MoveGroup::Plan simplifyOmplTransit(const MoveGroup::Plan& input,const std::stri
     const auto* q=sample->as<ob::RealVectorStateSpace::StateType>();
     for(size_t j=0;j<n;++j) state.setVariablePosition(jt.joint_names[j],q->values[j]);
     state.update();
-    return state.satisfiesBounds() && !options.scene->isStateColliding(state,group);
+    return state.satisfiesBounds() && options.scene->isStateFeasible(state) &&
+        !options.scene->isStateColliding(state,group);
   });
   si->setStateValidityCheckingResolution(std::min(0.01,
       options.guided_check_step_rad/std::max(space->getMaximumExtent(),1e-9)));
@@ -142,6 +144,8 @@ MoveGroup::Plan simplifyOmplTransit(const MoveGroup::Plan& input,const std::stri
     output.points.front().positions=jt.points.front().positions;output.points.back().positions=jt.points.back().positions;
   }
   state.setVariablePositions(jt.joint_names,jt.points.front().positions);state.update();
+  state=stationaryState(state);
+  moveit::core::robotStateToRobotStateMsg(state,candidate.start_state_);
   robot_trajectory::RobotTrajectory trajectory(model,group);
   trajectory.setRobotTrajectoryMsg(state,candidate.trajectory_);
   trajectory_processing::IterativeParabolicTimeParameterization timing;

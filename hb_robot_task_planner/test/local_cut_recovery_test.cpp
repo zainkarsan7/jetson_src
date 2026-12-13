@@ -3,6 +3,29 @@
 #include "../src/bt_executor.cpp"
 #include <gtest/gtest.h>
 
+TEST(ResidualBatch, PhysicalMergeRetainsLargeSupportedIslandAndAllRepairEvidence) {
+  std::vector<recovery::Interval> input;
+  for(const auto& pair:std::vector<std::pair<double,double>>{{0,.024691},{.179012,.240741},{.265432,.413580},
+      {.419753,.438272},{.462963,.475309},{.481481,.518519},{.530864,.543210},{.567901,.574074},
+      {.580247,.592593},{.611111,.617284},{.623457,.629630},{.660494,.666667}}) {
+    recovery::Interval i;i.segment_id="web";i.s0=pair.first;i.s1=pair.second;input.push_back(i);
+  }
+  const auto out=recovery::consolidateRepairs(input,.106522005,.004);
+  ASSERT_EQ(out.size(),2u);EXPECT_DOUBLE_EQ(out[0].s0,0);EXPECT_DOUBLE_EQ(out[0].s1,.024691);
+  EXPECT_DOUBLE_EQ(out[1].s0,.179012);EXPECT_DOUBLE_EQ(out[1].s1,.666667);
+  EXPECT_EQ(input.size(),12u);EXPECT_EQ(recovery::consolidateRepairs(input,.106522005,0).size(),12u);
+  EXPECT_EQ(recovery::consolidateRepairs(input,0,.004).size(),12u);
+}
+
+TEST(ResidualBatch, InterruptedOrRejectedIntervalDoesNotClearSiblings) {
+  recovery::FeatureRecoveryState f;f.residual_batch_active=true;
+  recovery::Interval a,b;a.segment_id=b.segment_id="web";a.s0=.1;a.s1=.2;b.s0=.7;b.s1=.8;
+  f.residual_batch_pending={a,b};f.planned_interval=a;
+  ASSERT_TRUE(f.consumeResidual(true));ASSERT_EQ(f.residual_batch_pending.size(),1u);
+  EXPECT_DOUBLE_EQ(f.residual_batch_pending.front().s0,.7);EXPECT_EQ(f.residual_batch_unresolved.size(),1u);
+  EXPECT_FALSE(f.consumeResidual(true));EXPECT_EQ(f.residual_batch_pending.size(),1u);
+}
+
 TEST(InspectionProjection, FreezeExecutedGeometryAndIgnoreLaterUnexecutedLocalization) {
   auto c=std::make_shared<Context>();c->cut_id="cut";c->recovery_feature="web";
   c->estimate.profile_name="IPN_160";c->estimate.pose.orientation.w=1;
@@ -141,6 +164,24 @@ TEST(LocalCutRecovery, PreviouslyCutFeatureStillRequiresInspectionAndRetainsCorr
   EXPECT_EQ(c->feature_recovery["web"].last_motion_epoch,42u);
   EXPECT_EQ(c->local_contexts.at("web").context_id,"measured");
   EXPECT_TRUE(featureReadyForInspection(c));EXPECT_FALSE(c->precut_recovered);
+}
+
+TEST(LocalCutRecovery, ConfirmedRecoveryKeepsPendingResidualsAndTheirParent) {
+  auto c=interruptedLocalFeature(true);
+  auto& f=c->feature_recovery.at("web");
+  f.residual_batch_active=true;
+  recovery::Interval failed;failed.segment_id="web";failed.s0=.2;failed.s1=.3;
+  auto next=failed;next.s0=.5;next.s1=.6;
+  f.planned_interval=failed;f.residual_batch_pending={failed,next};
+  ASSERT_TRUE(markFeatureRecovered(c));
+  EXPECT_TRUE(f.residual_batch_active);
+  ASSERT_EQ(f.residual_batch_pending.size(),1u);
+  EXPECT_DOUBLE_EQ(f.residual_batch_pending.front().s0,.5);
+  ASSERT_EQ(f.residual_batch_unresolved.size(),1u);
+  EXPECT_DOUBLE_EQ(f.residual_batch_unresolved.front().s0,.2);
+  EXPECT_EQ(f.original_plan_id,"adjusted");
+  EXPECT_EQ(c->local_contexts.at("web").context_id,"measured");
+  EXPECT_FALSE(c->execution_uncertain);
 }
 
 TEST(LocalCutRecovery, StationCompletionPreservesCorrectionAndRequiresInspection) {
@@ -354,10 +395,11 @@ TEST(LocalCutTree, OptionalMeasurementPrecedesOriginalAndRecutAndFailurePrevents
   for(const bool enabled:{false,true}) for(const bool successful:{false,true}) {
     BT::BehaviorTreeFactory factory;
     std::vector<std::string> calls;bool executed=false,verified=false,localized=!enabled;
+    factory.registerSimpleCondition("ResidualBatchActive",[](BT::TreeNode&) {return BT::NodeStatus::FAILURE;});
     for(const std::string name:{"InspectProfile","AwaitPlanningReference","WorkpiecePoseValid",
         "CaptureCutEnvironment","PlanCut","SelectRecoveryFeature","AwaitExecutionReady",
         "CutLocalizationReady","RelocalizeCut","ExecuteCut","FeatureReadyForInspection",
-        "InspectKerf","ValidateKerf","KerfAccepted","ResidualDetected","PlanRecut",
+        "InspectKerf","ValidateKerf","KerfAccepted","ResidualDetected","BeginResidualBatch","PlanRecut",
         "ExecuteRecut","AllActiveFeaturesAccepted"}) {
       factory.registerSimpleAction(name,[&,name](BT::TreeNode&) {
         calls.push_back(name);bool ok=true;
@@ -376,6 +418,10 @@ TEST(LocalCutTree, OptionalMeasurementPrecedesOriginalAndRecutAndFailurePrevents
           return std::make_unique<hb_robot_task_planner::ForEachPending>(name,config,[&]{return !verified;});
         });
     factory.registerBuilder<hb_robot_task_planner::ForEachPending>("ForEachResidual",
+        [&](const auto& name,const auto& config) {
+          return std::make_unique<hb_robot_task_planner::ForEachPending>(name,config,[&]{return !verified;});
+        });
+    factory.registerBuilder<hb_robot_task_planner::ForEachPending>("ForEachResidualBatch",
         [&](const auto& name,const auto& config) {
           return std::make_unique<hb_robot_task_planner::ForEachPending>(name,config,[&]{return !verified;});
         });
@@ -453,6 +499,55 @@ TEST(KerfOperationalVerdict, NegativeBinsSurviveUnknownNeighborsAndStaySeparateA
   EXPECT_DOUBLE_EQ(intervals[1].s0,.8);EXPECT_DOUBLE_EQ(intervals[1].s1,1.);
 }
 
+TEST(KerfOperationalVerdict, GapWeightedPolicyAcceptsGapDespiteBadOrUnknownVoltage) {
+  recovery::Evidence e;e.use_kerf_support=true;e.cut_id="cut";e.required_segments={"web"};
+  hb_robot_interfaces::msg::KerfIdentification id;id.cut_id="cut";id.feature_id="web";
+  id.source_plan_id="actual";id.source_execution_version=8;id.inspection_id=42;id.frames=3;
+  id.acceptance_threshold=.8;id.laser_complete=true;id.support_policy="gap_weighted";id.gap_weight=.8;
+  hb_robot_interfaces::msg::KerfIdentificationBin b;b.s0=0;b.s1=1;b.gap_coverage=b.gap_support=1;
+  b.process_coverage=1;b.process_support=0;b.combined_support=.8;b.verdict=b.KERF;
+  id.bins={b};e.identifications={id};
+  auto verdict=recovery::evaluateOperationalSupport(e);
+  EXPECT_EQ(verdict.status,recovery::State::KERF_ACCEPTED);EXPECT_TRUE(verdict.residuals.empty());
+  e.identifications[0].bins[0].process_coverage=0;
+  e.identifications[0].bins[0].process_support=NAN;
+  EXPECT_EQ(recovery::evaluateOperationalSupport(e).status,recovery::State::KERF_ACCEPTED);
+  e.identifications[0].laser_complete=false;
+  EXPECT_EQ(recovery::evaluateOperationalSupport(e).status,recovery::State::RECUT_REQUIRED);
+  e.identifications[0].laser_complete=true;e.identifications[0].support_policy="minimum";
+  EXPECT_EQ(recovery::evaluateOperationalSupport(e).status,recovery::State::RECUT_REQUIRED);
+  e.identifications[0].support_policy=""; // Legacy serialized/default evidence retains min semantics.
+  EXPECT_EQ(recovery::evaluateOperationalSupport(e).status,recovery::State::RECUT_REQUIRED);
+}
+
+TEST(KerfOperationalVerdict, GapWeightedConsumerRetainsInteriorNoGapAndMissingGapIntervals) {
+  recovery::Evidence e;e.use_kerf_support=true;e.cut_id="cut";e.required_segments={"web"};
+  hb_robot_interfaces::msg::KerfIdentification id;id.cut_id="cut";id.feature_id="web";
+  id.source_plan_id="actual";id.source_execution_version=8;id.inspection_id=42;id.frames=3;
+  id.acceptance_threshold=.8;id.laser_complete=true;id.support_policy="gap_weighted";id.gap_weight=.8;
+  for(int i=0;i<5;++i) {
+    hb_robot_interfaces::msg::KerfIdentificationBin b;b.s0=i/5.;b.s1=(i+1)/5.;
+    b.process_coverage=b.process_support=1;b.gap_support=(i==1 || i==3)?0.:1.;
+    b.gap_coverage=i==3?0.:1.;b.combined_support=.8*b.gap_support+.2;
+    b.verdict=i==1?b.NO_SUPPORT:i==3?b.UNKNOWN:b.KERF;
+    if(i==3) b.gap_support=NAN;
+    id.bins.push_back(b);
+  }
+  e.identifications={id};auto verdict=recovery::evaluateOperationalSupport(e);
+  ASSERT_EQ(verdict.status,recovery::State::RECUT_REQUIRED);ASSERT_EQ(verdict.residuals.size(),2u);
+  EXPECT_DOUBLE_EQ(verdict.residuals[0].s0,.2);EXPECT_DOUBLE_EQ(verdict.residuals[0].s1,.4);
+  EXPECT_DOUBLE_EQ(verdict.residuals[1].s0,.6);EXPECT_DOUBLE_EQ(verdict.residuals[1].s1,.8);
+  // A green enum cannot override the consumer's independent score evaluation.
+  e.identifications[0].bins[1].verdict=1;
+  EXPECT_EQ(recovery::evaluateOperationalSupport(e).residuals.size(),2u);
+  e.identifications[0].bins[1].combined_support=1.;
+  EXPECT_EQ(recovery::evaluateOperationalSupport(e).reason,"weighted_support_score_mismatch");
+  e.identifications[0]=id;e.identifications[0].support_policy="typo";
+  EXPECT_EQ(recovery::evaluateOperationalSupport(e).reason,"invalid_support_policy");
+  e.identifications[0]=id;e.identifications[0].gap_weight=NAN;
+  EXPECT_EQ(recovery::evaluateOperationalSupport(e).reason,"invalid_support_policy");
+}
+
 TEST(LocalCutRecovery, ExplicitNominalFallbackIsAcceptedButUnapprovedStationIsNot) {
   auto c=interruptedLocalFeature();c->batch_interrupted=false;c->execution_uncertain=false;
   c->plan_id="nominal";c->recovery_feature="web";
@@ -463,4 +558,39 @@ TEST(LocalCutRecovery, ExplicitNominalFallbackIsAcceptedButUnapprovedStationIsNo
   EXPECT_TRUE(applyLocalCutResult(c,result));
   EXPECT_EQ(c->plan_id,"global_approved");EXPECT_FALSE(c->local_contexts.at("web").localized);
   EXPECT_TRUE(c->local_contexts.at("web").nominal_fallback_approved);
+}
+
+TEST(LocalCutRecovery, ConfirmedPreIgnitionFailureReturnsUncutFeatureAfterRecovery) {
+  auto c=interruptedLocalFeature();
+  Cut::Result r;r.plan_id="adjusted";r.executed=true;r.interrupted=true;
+  r.pre_ignition_failure=true;r.execution_version=42;
+  EXPECT_TRUE(recordOriginalCutExecution(c,r));
+  EXPECT_FALSE(c->feature_recovery["web"].original_executed);
+  EXPECT_EQ(c->feature_recovery["web"].last_motion_epoch,42u);
+  ASSERT_TRUE(markFeatureRecovered(c));
+  EXPECT_TRUE(c->precut_recovered);EXPECT_FALSE(featureReadyForInspection(c));
+  EXPECT_EQ(c->feature_plans.front().plan_id,"nominal");
+  EXPECT_EQ(c->feature_plans.front().status,Context::FeaturePlanEntry::Status::Ready);
+}
+TEST(LocalCutRecovery, MissingIgnitionProofOrPriorCutStillRequiresInspection) {
+  for(bool prior:{false,true}) {
+    auto c=interruptedLocalFeature(prior);
+    Cut::Result r;r.plan_id="adjusted";r.executed=true;r.interrupted=true;
+    r.pre_ignition_failure=prior;r.execution_version=43;
+    EXPECT_FALSE(recordOriginalCutExecution(c,r));
+    EXPECT_TRUE(c->feature_recovery["web"].original_executed);
+    ASSERT_TRUE(markFeatureRecovered(c));EXPECT_TRUE(featureReadyForInspection(c));
+    EXPECT_FALSE(c->precut_recovered);
+  }
+}
+TEST(ResidualBatch, ApprovalProvenanceSurvivesClearingInspectionEvidence) {
+  recovery::FeatureRecoveryState f;
+  recovery::Interval a,b;a.segment_id=b.segment_id="web";a.s0=.1;a.s1=.2;b.s0=.21;b.s1=.3;
+  f.residual_batch_sources={a,b};f.residual_batch_feature_length_m=.1;
+  auto merged=a;merged.s1=.3;f.planned_interval=merged;
+  f.evidence={};f.verdict={};
+  const auto label=recovery::describeCutIntervals(std::vector<recovery::Interval>{f.planned_interval},
+      &f.residual_batch_sources,f.residual_batch_feature_length_m);
+  EXPECT_NE(label.find("merged from 2 residuals"),std::string::npos);
+  EXPECT_NE(label.find("20.0 mm"),std::string::npos);
 }

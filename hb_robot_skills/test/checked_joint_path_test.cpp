@@ -28,9 +28,9 @@ protected:
     for(double q:values) {trajectory_msgs::msg::JointTrajectoryPoint p;p.positions={q};t.joint_trajectory.points.push_back(p);}
     return t;
   }
-  void obstacle(double x) {
+  void obstacle(double x,const std::string& id="workpiece") {
     moveit_msgs::msg::CollisionObject object;
-    object.header.frame_id="base";object.id="workpiece";object.operation=object.ADD;
+    object.header.frame_id="base";object.id=id;object.operation=object.ADD;
     shape_msgs::msg::SolidPrimitive box;box.type=box.BOX;box.dimensions={.02,.1,.1};
     geometry_msgs::msg::Pose pose;pose.position.x=x;pose.orientation.w=1;
     object.primitives.push_back(box);object.primitive_poses.push_back(pose);
@@ -87,4 +87,39 @@ TEST_F(CheckedJointPathTest, HoldRefreshDoesNotConcealRealCollision) {
   EXPECT_NE(why.find("tip"),std::string::npos);
   EXPECT_NE(why.find("workpiece"),std::string::npos);
   EXPECT_NE(why.find("depth_mm="),std::string::npos);
+}
+
+TEST_F(CheckedJointPathTest, TransitWorkpieceMarginLeavesProcessSceneAndOtherObstaclesIntact) {
+  obstacle(0,"wk_workpiece_collision");obstacle(.5,"table");std::string why;
+  const auto original=scene->getWorld()->getObject("wk_workpiece_collision");
+  const auto transit=hb_robot_skills::motion::workpieceTransitScene(scene,.010);
+  EXPECT_TRUE(checkedJointPath(path({.035}),scene,"arm",why)); // 5 mm real separation.
+  EXPECT_FALSE(checkedJointPath(path({.035}),transit,"arm",why));
+  EXPECT_NE(why.find("workpiece_transit_clearance"),std::string::npos);
+  EXPECT_NE(why.find("required_mm=10"),std::string::npos);
+  EXPECT_TRUE(checkedJointPath(path({.045}),transit,"arm",why));
+  EXPECT_FALSE(checkedJointPath(path({.5}),transit,"arm",why));
+  EXPECT_NE(why.find("table"),std::string::npos);
+  EXPECT_EQ(scene->getWorld()->getObject("wk_workpiece_collision"),original);
+  EXPECT_EQ(hb_robot_skills::motion::workpieceTransitScene(scene,0),scene);
+}
+TEST_F(CheckedJointPathTest, ClearanceCannotBeBypassedByProcessAllowedCollisionMatrix) {
+  obstacle(0,"wk_workpiece_collision");
+  scene->getAllowedCollisionMatrixNonConst().setEntry("tip","wk_workpiece_collision",true);
+  std::string why;EXPECT_TRUE(checkedJointPath(path({0}),scene,"arm",why));
+  const auto transit=hb_robot_skills::motion::workpieceTransitScene(scene,.010);
+  EXPECT_FALSE(checkedJointPath(path({0}),transit,"arm",why));
+  EXPECT_NE(why.find("workpiece_transit_clearance"),std::string::npos);
+  EXPECT_FALSE(checkedJointPath(path({-.05,.05}),transit,"arm",why,.002));
+  EXPECT_NE(why.find("workpiece_transit_clearance"),std::string::npos);
+}
+TEST_F(CheckedJointPathTest, TransitPreservesExistingFeasibilityAndItsSceneSnapshot) {
+  obstacle(0,"wk_workpiece_collision");
+  scene->setStateFeasibilityPredicate([](const auto& q,bool){return q.getVariablePosition("slide")<1.;});
+  const auto transit=hb_robot_skills::motion::workpieceTransitScene(scene,.010);
+  std::string why;EXPECT_FALSE(checkedJointPath(path({1.2}),transit,"arm",why));
+  EXPECT_EQ(why,"state_feasibility segment=0 fraction=0");
+  obstacle(1.8,"wk_workpiece_collision");
+  EXPECT_FALSE(checkedJointPath(path({.035}),transit,"arm",why));
+  EXPECT_TRUE(checkedJointPath(path({.035}),scene,"arm",why));
 }

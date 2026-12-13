@@ -18,21 +18,28 @@
             </SequenceStar>
           </Fallback>
           <FeatureReadyForInspection/>
-          <InspectKerf/>
-          <ValidateKerf/>
-          <!-- Repeat only completed, reinspected recuts. Failures still contain;
-               each ExecuteRecut opens its own operator approval window. -->
-          <ForEachResidual>
+          <Fallback>
+            <ResidualBatchActive/>
+            <SequenceStar><InspectKerf/><ValidateKerf/></SequenceStar>
+          </Fallback>
+          <!-- Attempt every current interval before reinspecting. Each interval
+               owns approval and one bounded process retry; safety failures contain. -->
+          <ForEachResidualBatch>
             <SequenceStar>
-              <ResidualDetected/>
-              <PlanRecut/>
-              <AwaitExecutionReady/>
-              <Fallback><CutLocalizationReady/><RelocalizeCut/></Fallback>
-              <ExecuteRecut/>
+              <BeginResidualBatch/>
+              <ForEachResidual>
+                <SequenceStar>
+                  <ResidualDetected/>
+                  <PlanRecut/>
+                  <AwaitExecutionReady/>
+                  <Fallback><CutLocalizationReady/><RelocalizeCut/></Fallback>
+                  <ExecuteRecut/>
+                </SequenceStar>
+              </ForEachResidual>
               <InspectKerf/>
               <ValidateKerf/>
             </SequenceStar>
-          </ForEachResidual>
+          </ForEachResidualBatch>
         </SequenceStar>
       </ForEachRecoveryFeature>
       <AllActiveFeaturesAccepted/>

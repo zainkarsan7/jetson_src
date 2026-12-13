@@ -173,6 +173,10 @@ struct ExecutableCut{
     double applied_flange_back_cut_m = 0.0;
     double applied_flange_reentry_m = 0.0;
     bool flange_retry_used = false;
+      // A recut interval owns one retry independently of the original flange
+      // entry. Exhaustion is a process outcome, never cut-through evidence.
+      bool residual_arc_retry = false, residual_retry_exhausted = false;
+    bool retain_residual_exit = false;
     bool flange_tail_eligible = true;
     std::optional<moveit::planning_interface::MoveGroupInterface::Plan> flange_tail, flange_tail_return;
 };

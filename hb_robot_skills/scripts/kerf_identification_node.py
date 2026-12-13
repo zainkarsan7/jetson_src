@@ -14,8 +14,16 @@ from kerf_surface_support import Config
 class KerfIdentificationNode(Node):
     def __init__(self):
         super().__init__('kerf_identification')
-        defaults = {'acceptance_threshold': .8, 'bin_size_m': .002, 'voltage.enabled': False,
-                    'voltage.source': 'raw_analog', 'voltage.target': 4., 'voltage.half_width': 2.}
+        defaults = {'acceptance_threshold': .8, 'support_policy': 'extremity_inboard', 'flange_lead_in_m': .008, 'flange_retry_extra_inboard_m': .001, 'gap_weight': .5,
+                    'laser.min_gap_readings': 3, 'laser.min_gap_fraction': .6,
+                    'laser.min_assessed_readings': 5, 'laser.accumulate_scans': True,
+                    'process.retrospective_mapping': True, 'process.max_pose_bracket_s': .5,
+                    'process.max_delivery_lag_s': 2., 'voltage.median_window_s': .3,
+                    'bin_size_m': .002, 'voltage.enabled': False,
+                    'voltage.source': 'raw_analog', 'voltage.target': 4., 'voltage.half_width': 2.,
+                    'voltage.policy': 'above_idle', 'voltage.noise_floor_v': .2, 'voltage.max_v': 10.,
+                    'endpoint_unknown_max_m': .004, 'endpoint_process_unknown_max_m': .006,
+                    'flange_endpoint_unlocated_max_m': .010}
         defaults.update({'surface.'+f.name: getattr(Config(), f.name) for f in dataclasses.fields(Config)})
         parameters = {key: self.declare_parameter(key, value).value for key, value in defaults.items()}
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL)

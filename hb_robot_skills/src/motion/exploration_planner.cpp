@@ -184,8 +184,10 @@ namespace hb_robot_skills::motion{
 
         std::optional<ViewSolution> ExplorationPlanner::solveCandidate(const moveit::core::RobotState& seed_state,
             const ViewCandidate& candidate,
-            const ExplorationRequest& request
+            const ExplorationRequest& request,
+            bool* bounds_rejected
         )const{
+            if(bounds_rejected) *bounds_rejected=false;
             moveit::core::RobotState state(seed_state);
             std::vector<double> consistency_limits(joint_model_group_->getVariableCount(),
             request.joint_delta);
@@ -203,6 +205,7 @@ namespace hb_robot_skills::motion{
             state.update();
 
             if(!state.satisfiesBounds(joint_model_group_)){
+                if(bounds_rejected) *bounds_rejected=true;
                 return std::nullopt;
             }
             ViewSolution solution(state);
@@ -230,20 +233,35 @@ namespace hb_robot_skills::motion{
             for (const auto& candidate : candidates) {
                 if (stopped && stopped()) { result.stopped = true; return result; }
                 if (view_valid && !view_valid(candidate.candidate_pose)) {
-                    ++result.view_rejected;
+                    ++result.view_rejected;++result.target_view_rejected;
                     continue;
                 }
                 for (const auto& seed : seeds) {
                     if (stopped && stopped()) { result.stopped = true; return result; }
                     ++result.ik_attempts;
-                    auto solution = solveCandidate(seed, candidate, request);
-                    if (!solution) { ++result.ik_failed; continue; }
+                    bool bounds_rejected=false;
+                    auto solution = solveCandidate(seed, candidate, request,&bounds_rejected);
+                    if (!solution) {
+                        ++result.ik_failed;
+                        if(bounds_rejected) ++result.joint_bounds_rejected;else ++result.ik_no_solution;
+                        continue;
+                    }
+                    if (!scene->isStateFeasible(solution->robot_state)) {
+                        ++result.collision_rejected;++result.feasibility_rejected;continue;
+                    }
                     if (scene->isStateColliding(solution->robot_state, planning_group_)) {
                         ++result.collision_rejected;
+                        if(result.first_collision_pair.empty()) {
+                            collision_detection::CollisionRequest req;collision_detection::CollisionResult res;
+                            req.group_name=planning_group_;req.contacts=true;req.max_contacts=1;
+                            scene->checkCollision(req,res,solution->robot_state);
+                            if(!res.contacts.empty()) result.first_collision_pair=
+                                res.contacts.begin()->first.first+"/"+res.contacts.begin()->first.second;
+                        }
                         continue;
                     }
                     if (view_valid && !view_valid(solution->cam_pose)) {
-                        ++result.view_rejected;
+                        ++result.view_rejected;++result.solved_view_rejected;
                         continue;
                     }
                     const bool duplicate = std::any_of(result.views.begin(), result.views.end(),
@@ -336,7 +354,7 @@ namespace hb_robot_skills::motion{
                         Eigen::Quaterniond(candidate.candidate_pose.linear()))>0.02) {
                     ++result.stats.ik_failed; return std::nullopt;
                 }
-                if (scene->isStateColliding(solution->robot_state, planning_group_)) {
+                if (!scene->isStateFeasible(solution->robot_state) || scene->isStateColliding(solution->robot_state, planning_group_)) {
                     ++result.stats.collision_rejected; return std::nullopt;
                 }
                 if (state_valid && !state_valid(index,solution->robot_state)) {
@@ -947,7 +965,7 @@ bool NBVPlanner::sampleConstraint(const moveit_msgs::msg::Constraints& constrain
                     ik_candidate.update();
 
                     if(!ik_candidate.satisfiesBounds(joint_model_group_)) {++bounds_failed;continue;}
-                    if(p_scene->isStateColliding(ik_candidate,planning_group_)) {++collision_failed;continue;}
+                    if(!p_scene->isStateFeasible(ik_candidate)||p_scene->isStateColliding(ik_candidate,planning_group_)) {++collision_failed;continue;}
                     if(!p_scene->isStateConstrained(ik_candidate,constraints)) {++constraints_failed;continue;}
 
 

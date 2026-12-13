@@ -7,6 +7,7 @@
 #include "hb_robot_skills/isolated_callback_node.hpp"
 #include "hb_robot_skills/stationary_platform_guard.hpp"
 #include "hb_robot_skills/private_scene_planner.hpp"
+#include "hb_robot_skills/laser_planning_diagnostics.hpp"
 #include <geometry_msgs/msg/quaternion_stamped.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <moveit/planning_pipeline/planning_pipeline.h>
@@ -21,6 +22,8 @@ public:
   using std::runtime_error::runtime_error;
 };
 struct LaserLineConfig;
+struct LaserSweepPlan;
+struct LaserStationSearch;
 namespace local_registration { enum class CorrectionMode; }
 class CutRelocalizer {
 public:
@@ -33,10 +36,23 @@ public:
     Plan station_to_entry;
     Plan exit_to_station;
     hb_perception::ProfileCutFeature feature;
+    sensor_msgs::msg::CameraInfo camera_info;
     std::optional<geometry_msgs::msg::QuaternionStamped> baseline_attitude;
   };
+  // Explicit offline input, not a ROS parameter that can disable production
+  // supervision. Used only by the standalone planning debugger.
+  struct PlanningInputs {
+    sensor_msgs::msg::CameraInfo camera_info;
+    Eigen::Isometry3d link_from_optical=Eigen::Isometry3d::Identity();
+  };
   CutRelocalizer(const rclcpp::Node::SharedPtr& node, Group& group,
-                double velocity, double acceleration);
+                double velocity, double acceleration,
+                std::optional<PlanningInputs> planning_inputs=std::nullopt);
+  using StationObserver=std::function<void(const State&,const std::string&,const std::string&)>;
+  void setPlanningObservers(StationObserver station, LaserSweepObserver laser,
+      std::function<void(const hb_robot_interfaces::msg::InspectionLaserRoute&)> route) {
+    station_observer_=std::move(station);laser_observer_=std::move(laser);route_observer_=std::move(route);
+  }
   ~CutRelocalizer();
   using MeasurementToken = StationaryPlatformHistory::Token;
   MeasurementToken stationarySession() const;
@@ -60,11 +76,22 @@ public:
       const std::function<bool()>& canceled);
   bool pathValid(const Plan& plan, const planning_scene::PlanningSceneConstPtr& baseline,
                  const CutLocalContext& context, bool conservative=false) const;
+  bool transitPathValid(const Plan& plan, const planning_scene::PlanningSceneConstPtr& baseline,
+                 const CutLocalContext& context, bool conservative=false) const;
   void rememberReference(const hb_robot_interfaces::msg::WorkpieceReference& reference);
 private:
+  std::optional<PlanningInputs> planning_inputs_;
+  StationObserver station_observer_;
+  LaserSweepObserver laser_observer_;
+  std::function<void(const hb_robot_interfaces::msg::InspectionLaserRoute&)> route_observer_;
   void prepareLaserStation(const CutLocalContext&,const hb_perception::ProfileCutFeature&,
       const State& station,const State& entry,const State& exit,
       const planning_scene::PlanningSceneConstPtr& baseline,const std::function<bool()>& canceled);
+  void publishLaserStation(const LaserSweepPlan&,const CutLocalContext&,const State&,
+      const planning_scene::PlanningSceneConstPtr&);
+  void searchLaserFirst(const hb_perception::ProfileCutFeature&,const hb_robot_interfaces::msg::ProfileEstimate&,
+      const State&,const State&,const State&,const planning_scene::PlanningSceneConstPtr&,
+      const LaserStationSearch&,const std::function<bool()>&);
   Plan plan(const State&, const State&, const planning_scene::PlanningSceneConstPtr&,
             const std::string& planner, double velocity, double acceleration,
             const std::function<bool()>& canceled);

@@ -71,6 +71,18 @@ TEST(FlangeEntryIO, FirmwareArcLossNeedsArmingAndFreshTransferLow) {
   EXPECT_TRUE(f.torch->interruptEntryArcLoss());EXPECT_EQ(f.entry_events,1);
   EXPECT_FALSE(f.torch->hasFault());
 }
+TEST(ResidualEntryIO, EachOfTwoArmedAttemptsStopsAndConfirmsOffWithoutGenericFault) {
+  EntryIO f;
+  for(int attempt=1;attempt<=2;++attempt) {
+    ASSERT_TRUE(f.begin());f.torch->armEntryArcLoss(true);f.transfer=false;
+    ASSERT_TRUE(f.wait([&]{return f.entry_events==attempt;}));
+    EXPECT_FALSE(f.torch->hasFault());EXPECT_EQ(f.fault_events,0);
+    f.torch->armEntryArcLoss(false);
+    EXPECT_EQ(f.torch->requestShutdown(1500ms),TorchCommandResult::CONFIRMED);
+    EXPECT_TRUE(f.torch->finishCut());EXPECT_FALSE(f.output);
+  }
+  EXPECT_EQ(f.entry_events,2); // The caller's two-attempt loop owns exhaustion.
+}
 TEST(FlangeEntryIO, CompletingBackCutDisarmsRetryBeforeForwardTraverse) {
   EntryIO f;ASSERT_TRUE(f.begin());f.torch->armEntryArcLoss(true);
   ASSERT_TRUE(f.torch->completeEntryBacktrack());f.transfer=false;

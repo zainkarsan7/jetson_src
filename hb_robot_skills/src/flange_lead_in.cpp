@@ -10,8 +10,11 @@ void CutProfileServer::prepareFlangeLeadIns(StoredPlan& stored) {
     const auto feature=std::find_if(stored.geometry.cut_features.begin(),stored.geometry.cut_features.end(),
         [&](const auto& f){return f.name==cut.name;});
     if(feature==stored.geometry.cut_features.end()) throw std::runtime_error("flange_entry_feature_missing");
-    changed=motion::addFlangeLeadIn(cut,feature->type,move_group_->getRobotModel(),planning_group_,plasma_link_,
-        transit_velocity_scaling_,transit_acceleration_scaling_) || changed;
+    std::optional<std::pair<double,double>> residual_interval;
+    if(stored.intervals.size()==1 && stored.intervals.front().segment_id==cut.name)
+      residual_interval=std::make_pair(stored.intervals.front().s0,stored.intervals.front().s1);
+    changed=motion::addCutEntry(cut,feature->type,move_group_->getRobotModel(),planning_group_,plasma_link_,
+        transit_velocity_scaling_,transit_acceleration_scaling_,residual_interval) || changed;
   }
   planning_scene::PlanningScenePtr scene;
   {planning_scene_monitor::LockedPlanningSceneRO locked(planning_scene_monitor_);
@@ -55,8 +58,13 @@ void CutProfileServer::prepareFlangeLeadIns(StoredPlan& stored) {
     if(cut.flange_tail) preview.trajectory.push_back(cut.flange_tail->trajectory_);
     if(cut.flange_tail_return) preview.trajectory.push_back(cut.flange_tail_return->trajectory_);
     preview.trajectory.push_back(cut.process.retract.trajectory_);
-    if(cut.transit_out) preview.trajectory.push_back(cut.transit_out->trajectory_);
-    if(cut.canonical_process) RCLCPP_WARN(get_logger(),
+    if(cut.transit_out&&!cut.retain_residual_exit) preview.trajectory.push_back(cut.transit_out->trajectory_);
+    if(cut.residual_arc_retry) RCLCPP_WARN(get_logger(),
+        "[RECUT RETRY PLAN] feature=%s plan=%s entry_policy=%s inboard_mm=%.3f back_cut_mm=%.3f reentry_mm=%.3f retry_available=%d max_retries=1; approval covers entry and single forward-only retry on retained path, checked torch-OFF exit on exhaustion; next interval requires approval",
+        cut.name.c_str(),stored.executable.plan_id.c_str(),cut.applied_flange_lead_in_m>0?"full_flange_inboard":"residual_forward_only",
+        1000*cut.applied_flange_lead_in_m,1000*cut.applied_flange_back_cut_m,1000*cut.applied_flange_reentry_m,
+        int(cut.flange_reentry_forward.has_value()));
+    else if(cut.canonical_process) RCLCPP_WARN(get_logger(),
         "[FLANGE ENTRY] feature=%s plan=%s inboard_mm=%.3f back_cut_mm=%.3f reentry_mm=%.3f retry_available=%d max_retries=1; approval covers initial pierce/back-cut and conditional forward-only re-entry; inspection follows sequence",
         cut.name.c_str(),stored.executable.plan_id.c_str(),1000*cut.applied_flange_lead_in_m,
         1000*cut.applied_flange_back_cut_m,1000*cut.applied_flange_reentry_m,int(cut.flange_reentry_forward.has_value()));
@@ -70,14 +78,14 @@ void CutProfileServer::stopFlangeBacktrack() {
   if(flange_entry_interrupted_.exchange(true)) return;
   height_phase_.store(HeightPhase::ENTRY_STOP);
   if(flange_tail_active_) RCLCPP_WARN(get_logger(),"[FLANGE TAIL STOP] terminal tail transfer lost; stopping arm/output, then checked return to saved endpoint; edge clearance NOT verified");
-  else RCLCPP_WARN(get_logger(),"[FLANGE ENTRY STOP] back-cut transfer lost; stopping arm and output before bounded re-entry; watchdogs remain active");
+  else RCLCPP_WARN(get_logger(),"[PROCESS ARC STOP] scope=%s transfer lost/not established; stopping arm and output before bounded recovery; watchdogs remain active",residual_arc_active_?"recut_interval":"flange_back_cut");
   if(torch_controller_) torch_controller_->requestOutputOff();
   stopHeightAsync();
   if(move_group_) move_group_->stop();
 }
 
 bool CutProfileServer::prepareFlangeReentry(motion::ExecutableCut& cut,const std::string& plan_id,
-    const std::shared_ptr<GoalHandleCutProfile>& goal,bool tail_return) {
+    const std::shared_ptr<GoalHandleCutProfile>& goal,bool tail_return,bool residual_exit) {
   // Never clear a cut stop, a TaskState latch or a generic torch fault here.
   const auto generation=stop_generation_.load();
   const auto session=height_cycle_session_.load();
@@ -93,7 +101,7 @@ bool CutProfileServer::prepareFlangeReentry(motion::ExecutableCut& cut,const std
         task.state.cut_environment_id!=execution_state_.cut_environment_id ||
         !heightCommunicationValid(h) || h.session!=session ||
         (h.fault && !(allow_arc_fault && h.state=="FAULT" &&
-            (h.fault==9 || (h.fault==1 && own_height_stop)))) ||
+            (h.fault==9 || (h.fault==4 && cut.residual_arc_retry) || (h.fault==1 && own_height_stop)))) ||
         !torch_controller_ || !torch_controller_->hasFreshIO() || torch_controller_->hasFault()) return true;
     const auto io=torch_controller_->snapshot();
     return io.command_on || io.output_on!=std::optional<bool>(false) ||
@@ -101,7 +109,8 @@ bool CutProfileServer::prepareFlangeReentry(motion::ExecutableCut& cut,const std
   };
   try {
     if(tail_return ? (!cut.flange_tail || !cut.flange_tail_return) :
-        (!cut.flange_reentry_forward || !cut.canonical_process || !cut.flange_backtrack || !flange_entry_interrupted_))
+        (!cut.flange_reentry_forward || !cut.canonical_process ||
+         (!cut.residual_arc_retry && !cut.flange_backtrack) || !flange_entry_interrupted_))
       throw std::runtime_error("flange_connection_not_prepared");
     if(invalid() || !waitForRobotStationary(3000ms,300ms) || invalid())
       throw std::runtime_error("stop_or_supervision_not_confirmed");
@@ -123,9 +132,9 @@ bool CutProfileServer::prepareFlangeReentry(motion::ExecutableCut& cut,const std
       std::this_thread::sleep_for(20ms);before=heightSnapshot();
     }
     if(invalid() || !before.referenced ||
-        (before.fault!=0 && before.fault!=9 && !(before.fault==1 && own_height_stop)))
+        (before.fault!=0 && before.fault!=9 && !(before.fault==4 && cut.residual_arc_retry) && !(before.fault==1 && own_height_stop)))
       throw std::runtime_error("height_not_stopped_or_unrelated_fault");
-    if(before.fault==9 || (before.fault==1 && own_height_stop)) {
+    if(before.fault==9 || (before.fault==4 && cut.residual_arc_retry) || (before.fault==1 && own_height_stop)) {
       if(before.state!="FAULT") throw std::runtime_error("unexpected_height_fault_state");
       uint32_t id=0;
       if(!requestHeightCommand(height_reset_client_,invalid,id)) throw std::runtime_error("height_reset_request");
@@ -147,7 +156,9 @@ bool CutProfileServer::prepareFlangeReentry(motion::ExecutableCut& cut,const std
     // canonical LIN is reconstructed; no new IK branch or free-space planner.
     const auto actual=move_group_->getCurrentState(.5);
     if(!actual || invalid()) throw std::runtime_error("robot_state_unavailable");
-    auto connection=tail_return ?
+    auto connection=cut.residual_arc_retry && !tail_return ?
+        motion::residualArcConnection(cut,*actual,move_group_->getRobotModel(),
+            planning_group_,plasma_link_,transit_velocity_scaling_,transit_acceleration_scaling_,residual_exit) : tail_return ?
         motion::flangeTailReturnConnection(cut,*actual,move_group_->getRobotModel(),
             planning_group_,plasma_link_,transit_velocity_scaling_,transit_acceleration_scaling_) :
         motion::flangeReentryConnection(cut,*actual,move_group_->getRobotModel(),
@@ -162,10 +173,14 @@ bool CutProfileServer::prepareFlangeReentry(motion::ExecutableCut& cut,const std
     if(!prepareCuttingScene(scene)) throw std::runtime_error("scene_normalization");
     std::string reason;
     if(!motion::checkedJointPath(connection.trajectory_,scene,planning_group_,reason) ||
-        !motion::checkedJointPath(tail_return?cut.process.retract.trajectory_:cut.flange_reentry_forward->trajectory_,scene,planning_group_,reason))
+        !motion::checkedJointPath((tail_return||residual_exit)?cut.process.retract.trajectory_:cut.flange_reentry_forward->trajectory_,scene,planning_group_,reason))
       throw std::runtime_error("collision_or_bounds: "+reason);
     if(invalid() || !heightAtHomeAndReady()) throw std::runtime_error("reentry_admission_changed");
-    if(tail_return) RCLCPP_INFO(get_logger(),"[FLANGE TAIL RETURN] feature=%s plan=%s torch=OFF height=HOME destination=saved_endpoint retract=retained",cut.name.c_str(),plan_id.c_str());
+    if(cut.residual_arc_retry && !tail_return) RCLCPP_WARN(get_logger(),
+        "[RECUT ARC RECOVERY] feature=%s plan=%s phase=%s first_inboard_mm=%.3f extra_inboard_mm=%.3f reentry_from_interval_start_mm=%.3f torch=OFF height=HOME path=retained checked=1 inspection_between_attempts=0",
+        cut.name.c_str(),plan_id.c_str(),residual_exit?"exhausted_exit":"single_reentry",1000*cut.applied_flange_lead_in_m,
+        1000*cut.parameters.flange_retry_extra_inboard_m,1000*cut.applied_flange_reentry_m);
+    else if(tail_return) RCLCPP_INFO(get_logger(),"[FLANGE TAIL RETURN] feature=%s plan=%s torch=OFF height=HOME destination=saved_endpoint retract=retained",cut.name.c_str(),plan_id.c_str());
     else RCLCPP_WARN(get_logger(),
         "[FLANGE ENTRY REENTRY] feature=%s plan=%s retry=1/1 first_inboard_mm=%.3f extra_mm=%.3f reentry_mm=%.3f sequence=height_home,torch_off_connection,pierce,forward_only inspection_between_attempts=0",
         cut.name.c_str(),plan_id.c_str(),1000*cut.applied_flange_lead_in_m,
@@ -178,7 +193,7 @@ bool CutProfileServer::prepareFlangeReentry(motion::ExecutableCut& cut,const std
       ~RecoveryMotionGuard(){active.store(previous);}
     } recovery_guard(recovery_motion_active_);
     if(recovery_guard.previous) throw std::runtime_error("recovery_motion_already_active");
-    if(executeMotion(connection,goal,cut.name+(tail_return ? ": tail return (torch OFF, height HOME)" : ": entry retry connection (torch OFF, height HOME)"))!=MotionOutcome::SUCCESS || invalid())
+    if(executeMotion(connection,goal,cut.name+(residual_exit ? ": unresolved recut exit (torch OFF, height HOME)" : tail_return ? ": tail return (torch OFF, height HOME)" : ": entry retry connection (torch OFF, height HOME)"))!=MotionOutcome::SUCCESS || invalid())
       throw std::runtime_error("reentry_connection_failed");
     return true;
   } catch(const std::exception& e) {

@@ -3,6 +3,7 @@
 #include "hb_robot_skills/motion/checked_joint_path.hpp"
 #include "hb_robot_skills/motion/guided_transit_bridge.hpp"
 #include "hb_robot_skills/motion/planning_budget.hpp"
+#include "hb_robot_skills/motion/stationary_state.hpp"
 #include <moveit/robot_trajectory/robot_trajectory.h>
 #include <moveit/trajectory_processing/iterative_time_parameterization.h>
 
@@ -26,11 +27,13 @@ namespace hb_robot_skills::motion {
 std::optional<MoveGroup::Plan> planGuidedPTP(
     MoveGroup& group,
     const rclcpp::Logger& logger,
-    const moveit::core::RobotState& start_state,
-    const moveit::core::RobotState& target_state,
+    const moveit::core::RobotState& start_input,
+    const moveit::core::RobotState& target_input,
     const TransitPlannerOptions& options,
     GuidedPTPDiagnostics* diagnostics)
 {
+    const auto start_state=stationaryState(start_input);
+    const auto target_state=stationaryState(target_input);
     if (diagnostics) *diagnostics = {};
     using State = moveit::core::RobotState;
     using Plan = MoveGroup::Plan;
@@ -146,6 +149,7 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
         [&](const State& state) -> bool
     {
         return state.satisfiesBounds(jmg) &&
+               options.scene->isStateFeasible(state) &&
                !options.scene->isStateColliding(
                    state, planning_group);
     };
@@ -757,8 +761,30 @@ std::optional<MoveGroup::Plan> planGuidedPTP(
 
 std::optional<MoveGroup::Plan> planTransit(
     MoveGroup& group, const rclcpp::Logger& logger,
-    const moveit::core::RobotState& start_state, const moveit::core::RobotState& target_state,
-    const TransitPlannerOptions& options){
+    const moveit::core::RobotState& start_input, const moveit::core::RobotState& target_input,
+    const TransitPlannerOptions& requested_options){
+
+    const auto start_state=stationaryState(start_input);
+    const auto target_state=stationaryState(target_input);
+    auto options=requested_options;
+    options.scene=workpieceTransitScene(options.scene,options.workpiece_clearance_m);
+    if(options.request_plan_in_scene) {
+        options.request_plan=[request=options.request_plan_in_scene,scene=options.scene](auto& g,auto& p) {
+            return request(g,p,scene);
+        };
+    } else if(options.workpiece_clearance_m>0.) {
+        throw std::invalid_argument("Transit clearance requires a planner using the private transit scene");
+    }
+    if(options.workpiece_clearance_m>0.) {
+        for(const auto& endpoint: {std::make_pair("start",&start_state),std::make_pair("goal",&target_state)}) {
+            auto state=*endpoint.second;state.update();
+            const auto failure=stateFeasibilityFailure(options.scene,state);
+            if(!failure.empty()) {
+                RCLCPP_WARN(logger,"[TRANSIT CLEARANCE REJECT] endpoint=%s predicate=%s",endpoint.first,failure.c_str());
+                return std::nullopt;
+            }
+        }
+    }
 
     using Plan = MoveGroup::Plan;
 
@@ -788,26 +814,8 @@ std::optional<MoveGroup::Plan> planTransit(
         {"ompl", "RRTstarkConfigDefault",   5.0, 2},
     };
 
-    //////////////////////////////////////////////////
-    // MAKE A LOCAL SCENE COPY TO PLAN AGAINST, PAD THE TORCH LINK
-    //////////////////////////////////////////////////
-    // planning_scene::PlanningScenePtr transit_scene =
-    // options.scene->diff();
-
-    // transit_scene->decoupleParent();
-
-    // constexpr double padding_m = 0.010;
-
-    // auto* collision_env =
-    //     transit_scene->getCollisionEnvNonConst();
-
-    // collision_env->setLinkPadding(
-    //     "ur10e_torch_link", padding_m);
-
-    // collision_env->setLinkPadding(
-    //     "ur10e_bracket_link", padding_m);
-
-    //////////////////////////////////////////////////
+    // The private feasibility predicate enforces workpiece clearance for IK,
+    // sampling, simplification and final interpolation. Cutting scenes stay exact.
 
     // Match CutGraphPlanner::transitCost().
     constexpr double preferred_travel = 1.0;
@@ -1099,11 +1107,13 @@ std::optional<MoveGroup::Plan> planTransit(
 
 std::optional<MoveGroup::Plan> planTransit(
     MoveGroup& group, const rclcpp::Logger& logger,
-    const moveit::core::RobotState& start_state, const moveit::core::RobotState& target_state,
+    const moveit::core::RobotState& start_input, const moveit::core::RobotState& target_input,
     const TransitValidator& validate, bool compare_all_fallbacks,
     const std::function<moveit::core::MoveItErrorCode(MoveGroup&, MoveGroup::Plan&)>& request_plan,
     const planning_scene::PlanningSceneConstPtr& simplification_scene)
 {
+    const auto start_state=stationaryState(start_input);
+    const auto target_state=stationaryState(target_input);
     using Plan = MoveGroup::Plan;
 
     struct Metrics {

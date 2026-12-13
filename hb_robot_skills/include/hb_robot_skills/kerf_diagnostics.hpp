@@ -91,13 +91,14 @@ inline std::string kerfBinTable(const hb_robot::recovery::Evidence& evidence,
     const hb_robot::recovery::Evidence* previous=nullptr) {
   std::ostringstream out;out<<std::setprecision(9);
   if(evidence.use_kerf_support) {
-    out<<"SUPPORT_BIN\tfeature\ts0\ts1\tverdict\tP\tG\tS\tP_coverage\tG_coverage\ttrace_located\ttrace_offset_m\treason\n";
+    out<<"SUPPORT_BIN\tfeature\ts0\ts1\tverdict\tP\tG\tS\tP_coverage\tG_coverage\ttrace_located\ttrace_offset_m\treason\tpolicy\tgap_weight\tthreshold\n";
     for(const auto& id:evidence.identifications) for(const auto& b:id.bins)
       out<<"SUPPORT_BIN\t"<<id.feature_id<<'\t'<<b.s0<<'\t'<<b.s1<<'\t'
          <<(b.verdict==b.KERF?"KERF":b.verdict==b.NO_SUPPORT?"NO_SUPPORT":"UNKNOWN")<<'\t'
          <<b.process_support<<'\t'<<b.gap_support<<'\t'<<b.combined_support<<'\t'
          <<b.process_coverage<<'\t'<<b.gap_coverage<<'\t'<<b.trace_located<<'\t'
-         <<b.trace_offset_m<<'\t'<<b.reason<<'\n';
+         <<b.trace_offset_m<<'\t'<<b.reason<<'\t'<<id.support_policy<<'\t'
+         <<hb_robot::recovery::kerfGapWeight(id.support_policy,id.gap_weight,b.s0,b.s1)<<'\t'<<id.acceptance_threshold<<'\n';
     return out.str();
   }
   out<<"BIN\tindex\tfeature\ts0\ts1\tclass\tobserved\topen\tresidual\trule_confidence\tthrough_thickness\tupdate\n";

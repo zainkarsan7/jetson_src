@@ -83,7 +83,13 @@ struct KerfInProcess::Impl {
     if(!module.p) throw std::runtime_error("Loading local kerf inference: "+pythonError());
     PyRef cls(PyObject_GetAttrString(module.p,"InProcessKerf"));
     PyRef cfg(PyUnicode_FromString(config.c_str()));
-    engine=cls.p?PyObject_CallFunctionObjArgs(cls.p,cfg.p,nullptr):nullptr;
+    const double inboard=node.has_parameter("flange_lead_in_m") ? node.get_parameter("flange_lead_in_m").as_double() : node.declare_parameter<double>("flange_lead_in_m",.008);
+    PyRef edge(PyFloat_FromDouble(inboard));
+    const double retry=node.has_parameter("flange_retry_extra_inboard_m") ? node.get_parameter("flange_retry_extra_inboard_m").as_double() : node.declare_parameter<double>("flange_retry_extra_inboard_m",.001);
+    PyRef extra(PyFloat_FromDouble(retry));
+    engine=cls.p?PyObject_CallFunctionObjArgs(cls.p,cfg.p,edge.p,extra.p,nullptr):nullptr;
+    RCLCPP_INFO(logger,"[KERF REENTRY INPUT] extra_inboard_m=%.6f source=shared_launch_parameter live_watchdogs=unchanged",retry);
+    RCLCPP_INFO(logger,"[KERF REGION INPUT] flange_lead_in_m=%.6f source=shared_launch_parameter",inboard);
     if(!engine) throw std::runtime_error("Initializing local kerf inference: "+pythonError());
     const auto qos=rclcpp::QoS(1).best_effort().transient_local();
     auto add=[&](const std::string& name,const std::string& topic,const std::string& type){

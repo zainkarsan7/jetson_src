@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -30,10 +31,15 @@ public:
     last_stamp_ = 0;
     received_ = 0;
     max_velocity_ = 0;
+    resets_ = 0;
+    max_age_ms_ = max_gap_ms_ = 0;
+    last_rejection_.clear();
     reject("waiting_for_fresh_joint_states");
   }
 
   void reject(const std::string& reason) {
+    ++resets_;
+    last_rejection_ = reason;
     quiet_ = false;
     quiet_samples_ = 0;
     reason_ = reason;
@@ -50,11 +56,14 @@ public:
         })) return;
 
     ++received_;
+    if(last_received_ != Time{})
+      max_gap_ms_ = std::max(max_gap_ms_,std::chrono::duration<double,std::milli>(received-last_received_).count());
     const bool delivery_gap = last_stamp_ > 0 &&
       (received-last_received_ > std::chrono::nanoseconds(freshness_ns) ||
        stamp-last_stamp_ > freshness_ns);
     last_received_ = received;
     const auto age = ros_now-stamp;
+    max_age_ms_ = std::max(max_age_ms_,static_cast<double>(age)/1e6);
     if (stamp <= 0 || stamp <= ros_started_ || received < started_) {
       reject("feedback_predates_confirmation"); return;
     }
@@ -85,6 +94,7 @@ public:
       reject("robot_still_moving"); return;
     }
     if (!quiet_ || delivery_gap) {
+      if(delivery_gap) { ++resets_; last_rejection_="joint_state_delivery_gap"; }
       quiet_since_ = received;
       quiet_stamp_ = stamp;
       quiet_samples_ = 0;
@@ -112,6 +122,14 @@ public:
   std::uint64_t received() const { return received_; }
   std::uint64_t quietSamples() const { return quiet_samples_; }
   double maxVelocity() const { return max_velocity_; }
+  std::string diagnostics() const {
+    std::ostringstream out;
+    out << "last_reset=" << last_rejection_ << " resets=" << resets_
+        << " max_source_age_ms=" << max_age_ms_ << " max_callback_gap_ms=" << max_gap_ms_
+        << " quiet_receipt_ms=" << (quiet_ ? std::chrono::duration<double,std::milli>(last_received_-quiet_since_).count() : 0.)
+        << " quiet_source_ms=" << (quiet_ ? static_cast<double>(last_stamp_-quiet_stamp_)/1e6 : 0.);
+    return out.str();
+  }
 
 private:
   std::vector<std::string> joints_;
@@ -121,5 +139,8 @@ private:
   bool quiet_=false;
   double max_velocity_=0;
   std::string reason_="not_initialized";
+  std::string last_rejection_;
+  std::uint64_t resets_=0;
+  double max_age_ms_=0, max_gap_ms_=0;
 };
 } // namespace hb_robot_skills

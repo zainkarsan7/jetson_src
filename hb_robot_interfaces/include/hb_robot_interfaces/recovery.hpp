@@ -2,6 +2,7 @@
 #include <hb_robot_interfaces/msg/kerf_evidence.hpp>
 #include <hb_robot_interfaces/msg/task_state.hpp>
 #include <hb_robot_interfaces/supervision_policy.hpp>
+#include <hb_robot_interfaces/kerf_support_score.hpp>
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -55,7 +56,7 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
   std::set<std::string> scope(e.required_segments.begin(),e.required_segments.end()),seen;
   if(!e.use_kerf_support || scope.empty() || scope.size()!=e.required_segments.size() || scope.count(""))
     return fail("invalid_support_scope");
-  size_t unknown=0,negative=0,green=0,count=0,unassessed=0;
+  size_t unknown=0,negative=0,green=0,count=0,unassessed=0,join_supported=0;
   for(const auto& id:e.identifications) {
     if(!scope.count(id.feature_id) || !seen.insert(id.feature_id).second || id.cut_id!=e.cut_id ||
        id.geometry_version!=e.geometry_version || id.pose_version!=e.pose_version ||
@@ -63,20 +64,77 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
        id.source_plan_id.empty() || !id.source_execution_version ||
        !std::isfinite(id.acceptance_threshold) || id.acceptance_threshold<=.5 || id.acceptance_threshold>1.)
       return fail("support_identity_mismatch");
-    // UNKNOWN retains its evidence meaning. An explicit disposition can
-    // exclude a terminal run, never an interior bin or measured negative.
-    const auto excluded=[](const auto& b){return b.verdict==b.UNKNOWN && !b.trace_located &&
-        b.reason=="endpoint_unassessed_excluded";};
-    const auto anchor=[&](const auto& b){return b.verdict==b.KERF && b.trace_located &&
-        fraction(b.process_support) && fraction(b.gap_support) &&
-        b.process_support>=id.acceptance_threshold-1e-9 && b.gap_support>=id.acceptance_threshold-1e-9;};
+    if(!validKerfSupportPolicy(id.support_policy,id.gap_weight))
+      return fail("invalid_support_policy");
+    const auto join=kerfReentryJoin(id.support_policy);
+    if(join.present && ((id.feature_id!="top_flange" && id.feature_id!="bottom_flange") ||
+        !id.laser_complete || !id.process_complete || id.frames<3 ||
+        !std::isfinite(id.feature_length_m) || id.feature_length_m<=0. ||
+        (join.s1-join.s0)*id.feature_length_m>.021))
+      return fail("invalid_reentry_join_scope");
+    const auto bounds=[&](const auto& b){return kerfSupportBounds(id.support_policy,id.gap_weight,
+        b.process_support,b.process_coverage,b.gap_support,b.gap_coverage,b.s0,b.s1);};
+    const auto supported=[&](const auto& b){
+      const bool pp=fraction(b.process_support),gg=fraction(b.gap_support);
+      return fraction(b.process_coverage) && fraction(b.gap_coverage) &&
+          (pp || (std::isnan(b.process_support) && b.process_coverage==0.)) &&
+          (gg || (std::isnan(b.gap_support) && b.gap_coverage==0.)) &&
+          (!pp || b.process_support<=b.process_coverage+1e-8) &&
+          (!gg || b.gap_support<=b.gap_coverage+1e-8) &&
+          bounds(b).lower>=id.acceptance_threshold-1e-9;
+    };
+    // Legacy UNKNOWN-only dispositions never hide measured negatives.
+    // The separate bounded flange-edge disposition below is explicit.
+    const auto excluded=[&](const auto& b){
+      if(b.verdict!=b.UNKNOWN) return false;
+      if(b.reason=="endpoint_unassessed_excluded") return !b.trace_located;
+      // Gap-confirmed endpoints may be image-located. Missing P remains NaN;
+      // neither bad process evidence nor incomplete gap evidence qualifies.
+      return b.reason=="endpoint_gap_confirmed_process_unassessed" &&
+          fraction(b.process_coverage) && b.process_coverage<=1e-9 &&
+          (std::isnan(b.process_support) || b.process_support==0.) &&
+          fraction(b.gap_support) && b.gap_support>=1.-1e-9 &&
+          fraction(b.gap_coverage) && b.gap_coverage>=1.-1e-9;
+    };
+    const auto anchor=[&](const auto& b){return b.verdict==b.KERF && b.trace_located && supported(b);};
+    const auto green_bin=[&](const auto& b){return b.verdict==b.KERF && supported(b);};
+    std::set<size_t> flange_edge_bins;
+    if(!kerfExtremityPolicy(id.support_policy) && (id.feature_id=="top_flange" || id.feature_id=="bottom_flange") &&
+        id.laser_complete && id.process_complete && id.frames>=3) {
+      for(bool reverse:{false,true}) {
+        std::vector<size_t> pending;
+        for(size_t k=0;k<id.bins.size();++k) {
+          const size_t i=reverse?id.bins.size()-1-k:k;const auto& b=id.bins[i];
+          if(green_bin(b)) {
+            if(b.trace_located) {flange_edge_bins.insert(pending.begin(),pending.end());break;}
+            continue;
+          }
+          const double distance=reverse?1.-b.s0:b.s1;
+          if(b.reason=="flange_endpoint_unlocated_unassessed" && !b.trace_located &&
+              (b.verdict==b.UNKNOWN || b.verdict==b.NO_SUPPORT) && distance<=.2+1e-10)
+            pending.push_back(i);
+          else break;
+        }
+      }
+    }
     std::set<size_t> endpoint_bins;
-    if(id.laser_complete && id.process_complete && id.frames>=3) {
+    if(!kerfExtremityPolicy(id.support_policy) && id.laser_complete && id.process_complete && id.frames>=3) {
       size_t lo=0,hi=id.bins.size();
       while(lo<hi && excluded(id.bins[lo])) ++lo;
       if(lo<hi && anchor(id.bins[lo])) for(size_t i=0;i<lo;++i) endpoint_bins.insert(i);
       while(hi>lo && excluded(id.bins[hi-1])) --hi;
       if(hi>lo && anchor(id.bins[hi-1])) for(size_t i=hi;i<id.bins.size();++i) endpoint_bins.insert(i);
+    }
+    std::set<size_t> regional_endpoints;
+    if(kerfExtremityPolicy(id.support_policy) && id.laser_complete && id.process_complete && id.frames>=3) {
+      const bool interior_supported=std::any_of(id.bins.begin(),id.bins.end(),[&](const auto& b){
+        return b.s0>=kerfEdgeFraction(id.support_policy)-1e-10 && b.s1<=1.-kerfEdgeFraction(id.support_policy)+1e-10 && validKerfSupportInterval(id.support_policy,b.s0,b.s1) && green_bin(b);
+      });
+      if(interior_supported) for(size_t i=0;i<id.bins.size();++i) {
+        const auto& b=id.bins[i];
+        if(b.verdict==b.UNKNOWN && (b.reason=="extremity_10pct_unknown_unassessed" || b.reason=="extremity_unknown_unassessed") && kerfExtremityInterval(b.s0,b.s1,kerfEdgeFraction(id.support_policy)))
+          regional_endpoints.insert(i);
+      }
     }
     double end=0;size_t bin_index=0;
     for(const auto& b:id.bins) {
@@ -86,18 +144,25 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
          !fraction(b.process_coverage)||!fraction(b.gap_coverage) ||
          (b.verdict!=b.KERF && b.verdict!=b.NO_SUPPORT && b.verdict!=b.UNKNOWN))
         return fail("malformed_support_bin");
+      if(!validKerfSupportInterval(id.support_policy,b.s0,b.s1)) return fail("support_bin_crosses_region_boundary");
       end=b.s1;++count;
       const bool pp=fraction(b.process_support),gg=fraction(b.gap_support);
       if((pp && b.process_support>b.process_coverage+1e-8) ||
          (gg && b.gap_support>b.gap_coverage+1e-8)) return fail("support_exceeds_coverage");
-      const bool accepted=pp && gg && b.process_support>=id.acceptance_threshold-1e-9 &&
-          b.gap_support>=id.acceptance_threshold-1e-9 && id.laser_complete;
-      const bool rejected=(pp && b.process_support+1-b.process_coverage<id.acceptance_threshold-1e-9) ||
-          (gg && b.gap_support+1-b.gap_coverage<id.acceptance_threshold-1e-9);
+      const bool accepted=supported(b) && id.laser_complete;
+      const bool rejected=bounds(b).upper<id.acceptance_threshold-1e-9;
+      if((kerfBasePolicy(id.support_policy)=="gap_weighted" || kerfExtremityPolicy(id.support_policy)) &&
+          ((!pp && !(std::isnan(b.process_support) && b.process_coverage==0.)) ||
+           (!gg && !(std::isnan(b.gap_support) && b.gap_coverage==0.)) ||
+           !fraction(b.combined_support) || std::abs(b.combined_support-bounds(b).lower)>1e-8))
+        return fail("weighted_support_score_mismatch");
       // Keep the measured P/G and enum intact. Only the workflow disposition
       // changes: every bin not established as green becomes a candidate.
-      if(accepted && b.verdict==b.KERF) {++green;continue;}
-      if(endpoint_bins.count(index) && !accepted && !rejected) {++unassessed;continue;}
+      if(accepted && b.verdict==b.KERF) {++green;if(b.reason=="flange_reentry_join_gap_confirmed")++join_supported;continue;}
+      // Explicit flange-edge disposition preserves measured negatives; it does
+      // not manufacture KERF evidence. Interior/located negatives never qualify.
+      if(flange_edge_bins.count(index) && !accepted) {++unassessed;continue;}
+      if((endpoint_bins.count(index) || regional_endpoints.count(index)) && !accepted && !rejected) {++unassessed;continue;}
       v.residuals.push_back(interval);
       if(rejected && b.verdict==b.NO_SUPPORT) ++negative;else ++unknown;
     }
@@ -108,7 +173,7 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
   v.status=v.residuals.empty()?State::KERF_ACCEPTED:State::RECUT_REQUIRED;
   v.reason="operational_kerf_support: bins="+std::to_string(count)+" kerf_bins="+std::to_string(green)+
       " no_support_bins="+std::to_string(negative)+" unknown_bins="+std::to_string(unknown)+
-      " unassessed_endpoint_bins="+std::to_string(unassessed)+" recut_bins="+std::to_string(v.residuals.size())+
+      " reentry_gap_bins="+std::to_string(join_supported)+" unassessed_endpoint_bins="+std::to_string(unassessed)+" recut_bins="+std::to_string(v.residuals.size())+
       " policy=red_or_unknown_except_declared_unassessed_endpoints through_thickness=NOT_ASSESSED";
   return v;
 }
@@ -209,6 +274,21 @@ inline std::vector<Interval> repairIntervals(std::vector<Interval> input,
   return result;
 }
 
+// Consolidation is a motion policy, not a change to measured bin evidence.
+inline std::vector<Interval> consolidateRepairs(std::vector<Interval> input,
+    double feature_length_m,double gap_m) {
+  if(!std::isfinite(gap_m)||gap_m<0||gap_m>.02) throw std::invalid_argument("Invalid recut merge gap");
+  input=repairIntervals(std::move(input));
+  if(!std::isfinite(feature_length_m)||feature_length_m<=0||gap_m==0) return input;
+  std::vector<Interval> out;
+  for(const auto& i:input) {
+    if(!out.empty()&&out.back().segment_id==i.segment_id&&
+        (i.s0-out.back().s1)*feature_length_m<=gap_m+1e-9) out.back().s1=std::max(out.back().s1,i.s1);
+    else out.push_back(i);
+  }
+  return out;
+}
+
 struct FeatureRecoveryState {
   std::string original_plan_id, recut_plan_id;
   uint64_t last_motion_epoch = 0;
@@ -221,6 +301,23 @@ struct FeatureRecoveryState {
   Interval planned_interval;
   // Write ahead of submission: an uncertain result must never enable replay.
   std::vector<Interval> attempted;
+  // One inspection seeds a finite residual sweep. These are pending attempts,
+  // not accepted evidence; reinspection happens only after the sweep finishes.
+  bool residual_batch_active = false;
+  std::vector<Interval> residual_batch_pending, residual_batch_unresolved;
+  // Immutable approval provenance for this batch; execution clears evidence.
+  std::vector<Interval> residual_batch_sources;
+  double residual_batch_feature_length_m = 0.;
+  // Remove an attempted/rejected interval without throwing away its siblings.
+  bool consumeResidual(bool unresolved) {
+    const auto it=std::find_if(residual_batch_pending.begin(),residual_batch_pending.end(),[&](const auto& i) {
+      return i.segment_id==planned_interval.segment_id && std::abs(i.s0-planned_interval.s0)<1e-9 &&
+          std::abs(i.s1-planned_interval.s1)<1e-9;
+    });
+    if(!residual_batch_active || it==residual_batch_pending.end()) return false;
+    if(unresolved) residual_batch_unresolved.push_back(*it);
+    residual_batch_pending.erase(it);return true;
+  }
   bool accepted(const State& s,const std::string& cut,const std::string& feature) const {
     return evidence.local_context_id==local_context_id && recovery::accepted(
         evaluateFeature(evidence,s,cut,feature,last_motion_epoch).status);

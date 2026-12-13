@@ -159,10 +159,9 @@ public:
         const auto& values=values_[i][cell];const bool covered=values.size()>=config_.min_readings;
         b.covered_cells+=covered;
         b.assessed_cells+=covered||b.cell_no_edge_readings[cell]>=config_.min_readings;
-        if(b.cell_no_edge_readings[cell]<config_.min_readings) b.cell_no_edge_readings[cell]=0;
         b.cell_s.push_back(b.interval.s0+(cell+.5)/config_.cells*(b.interval.s1-b.interval.s0));
         b.cell_valid_readings.push_back(values.size());
-        b.cell_median_width_m.push_back(covered?laserMedian(values):std::numeric_limits<double>::quiet_NaN());
+        b.cell_median_width_m.push_back(laserMedian(values));
         all.insert(all.end(),values.begin(),values.end());
       }
       b.observed_fraction=double(b.covered_cells)/config_.cells;

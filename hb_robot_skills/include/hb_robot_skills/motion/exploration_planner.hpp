@@ -105,6 +105,9 @@ class ExplorationPlanner{
             std::vector<ViewSolution> views;
             std::size_t candidates = 0, ik_attempts = 0, ik_failed = 0;
             std::size_t collision_rejected = 0, view_rejected = 0, joint_rejected = 0, duplicates = 0;
+            std::size_t ik_no_solution = 0, joint_bounds_rejected = 0, feasibility_rejected = 0;
+            std::size_t target_view_rejected = 0, solved_view_rejected = 0;
+            std::string first_collision_pair;
             bool stopped = false;
         };
         struct SweepSamplingResult {
@@ -179,7 +182,8 @@ class ExplorationPlanner{
         std::optional<ViewSolution> solveCandidate(
             const moveit::core::RobotState& seed_state,
             const ViewCandidate& candidate,
-            const ExplorationRequest& request
+            const ExplorationRequest& request,
+            bool* bounds_rejected = nullptr
         )const;
         /**
          * score the ik solution

@@ -9,6 +9,9 @@ string cut_id
 # Empty for a full cut. Recut uses original feature geometry and a stored parent.
 string parent_plan_id
 CutInterval[] intervals
+# Residual batch only: finish at the checked cut endpoint with torch OFF and
+# height HOME. Retain the complete escape-to-station route for recovery.
+bool retain_residual_exit
 uint64 geometry_version
 uint64 pose_version
 uint64 scene_version
@@ -22,6 +25,9 @@ string parent_plan_id
 string[] required_segments
 bool executed
 bool interrupted
+# Positive proof for a failed execution that never requested ignition. Default
+# false preserves recovery/inspection when process outcome is unknown.
+bool pre_ignition_failure
 uint32 completed_segments
 string active_segment
 uint64 execution_version
@@ -30,6 +36,10 @@ uint64 execution_version
 string batch_id
 CutFeaturePlan[] feature_plans
 bool approval_rejected
+# True only after the bounded recut process attempts were exhausted and a
+# checked torch-OFF/height-HOME exit completed (local residual hold or station).
+# success then describes route completion; this interval remains unresolved.
+bool process_retry_exhausted
 ---
 #Feedback
 string stage

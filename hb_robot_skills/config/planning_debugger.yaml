@@ -1,0 +1,24 @@
+cut_planning_debugger:
+  ros__parameters:
+    # Production planner algorithms and limits. Separate, motion-free executable.
+    inspection_home_state: inspection_haulotte
+    planning_group: manipulator
+    plasma_link: ur10e_torch_link
+    measurement_strategy: laser_line
+    planning_budget_s: 600.0
+    transit_planning_timeout_s: 30.0
+    standoff: 0.01
+    approach_dist: 0.05
+    retract_dist: 0.05
+    torch_diameter: 0.025
+    pos_tol: 0.003
+    ang_tol: 0.15
+    cut_speed_m_s: 0.008
+    web_cut_speed_m_s: 0.015
+    flange_lead_in_m: 0.008
+    flange_back_cut_enabled: true
+    flange_back_cut_m: 0.008
+    flange_retry_extra_inboard_m: 0.001
+    flange_lead_out_m: 0.003
+    # Used ONLY for explicitly allowed generated workpiece fixtures.
+    generated_workpiece_half_length_m: 0.5

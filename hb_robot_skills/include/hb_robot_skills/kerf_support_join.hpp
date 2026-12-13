@@ -28,6 +28,33 @@ inline std::string kerfRecutSummary(const hb_robot_interfaces::msg::KerfEvidence
   }
   return out.str();
 }
+// Missing telemetry/sample coverage is a measurement request, not evidence of
+// failed cutting. Reuse the evaluator's exclusions so edge handling is identical.
+inline std::vector<hb_robot::recovery::Interval> kerfMeasurementIntervals(
+    const hb_robot_interfaces::msg::KerfEvidence& e,bool gap_only=false) {
+  const auto residuals=hb_robot::recovery::evaluateOperationalSupport(e).residuals;
+  std::vector<hb_robot::recovery::Interval> pending;
+  for(const auto& id:e.identifications) for(const auto& bin:id.bins) {
+    if(bin.verdict!=bin.UNKNOWN ||
+        !(bin.gap_coverage<1.-1e-8 || (!gap_only && bin.process_coverage<1.-1e-8))) continue;
+    for(const auto& r:residuals) if(r.segment_id==id.feature_id &&
+        std::min(r.s1,bin.s1)>std::max(r.s0,bin.s0)+1e-10) {
+      hb_robot::recovery::Interval interval;
+      interval.segment_id=id.feature_id;interval.s0=bin.s0;interval.s1=bin.s1;
+      pending.push_back(interval);break;
+    }
+  }
+  return hb_robot::recovery::repairIntervals(pending);
+}
+inline std::string kerfMeasurementSummary(const hb_robot_interfaces::msg::KerfEvidence& e) {
+  std::ostringstream out;out<<std::fixed<<std::setprecision(6);
+  const auto intervals=kerfMeasurementIntervals(e);
+  for(size_t i=0;i<intervals.size();++i) {
+    if(i) out<<"; ";
+    out<<intervals[i].segment_id<<"[s0="<<intervals[i].s0<<",s1="<<intervals[i].s1<<"]";
+  }
+  return intervals.empty()?"none":out.str();
+}
 inline bool kerfStationRecutRequired(const hb_robot_interfaces::msg::KerfEvidence& e) {
   return e.use_kerf_support && e.required_segments.size()==1 && !kerfRecutIntervals(e).empty();
 }

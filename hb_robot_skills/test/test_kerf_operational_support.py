@@ -28,6 +28,71 @@ def fixtures():
     return ob,h
 
 class OperationalTests(unittest.TestCase):
+    def test_gap_weighted_support_is_not_voltage_veto_or_missing_sensor_normalization(self):
+        gap=dict(g=1.,g_coverage=1.)
+        for p,pc,score in [(0.,1.,.8),(.81,1.,.962),(.98,1.,.996),(0.,0.,.8)]:
+            result=decide(dict(p=p,p_coverage=pc),gap,policy='gap_weighted')
+            self.assertEqual(result['verdict'],1)
+            self.assertAlmostEqual(result['score'],score)
+        good_process=dict(p=1.,p_coverage=1.)
+        self.assertEqual(decide(good_process,dict(g=0.,g_coverage=1.),policy='gap_weighted')['verdict'],2)
+        missing=decide(good_process,dict(g=0.,g_coverage=0.),policy='gap_weighted')
+        self.assertEqual(missing['verdict'],0)
+        self.assertAlmostEqual(missing['score'],.2)
+        self.assertAlmostEqual(missing['score_upper'],1.)
+
+    def test_out_of_band_measured_cut_passes_with_laser_and_metadata_preserves_low_p(self):
+        ob,h=fixtures()
+        for sample in h.samples: sample.analog_input_value=6.8
+        p,complete=process_coverage([h],ob,1)
+        self.assertTrue(complete)
+        base=[dict(s0=0.,s1=1.)]
+        g=[dict(g=1.,g_coverage=1.,_good=[(0.,1.)],_known=[(0.,1.)])]
+        out=refine_partial_support(base,p,g,policy='gap_weighted')
+        self.assertEqual(out[0]['verdict'],1)
+        self.assertAlmostEqual(out[0]['p'],0.)
+        self.assertAlmostEqual(out[0]['score'],.8)
+        self.assertEqual(out[0]['_process_good'],[])
+
+    def test_gap_weighted_cell_holes_are_not_averaged_into_good_neighbors(self):
+        ob,_=fixtures()
+        base=[dict(s0=0.,s1=1.)]
+        p=[dict(p=1.,p_coverage=1.,_good=[(0.,1.)],_known=[(0.,1.)])]
+        profile=O(inspection_id=17,cut_id='c',feature_id='web',source_plan_id='plan',source_execution_version=5,
+            geometry_version=2,pose_version=3,local_context_id='local',sweep_completed=True,registration_valid=True,
+            bins=[O(interval=O(segment_id='web',s0=0.,s1=1.),sample_cells=3,
+                cell_valid_readings=[3,0,3],cell_no_edge_readings=[0,3,0],cell_median_width_m=[.002,float('nan'),.002])])
+        g,_=laser_coverage(profile,ob,1)
+        out=refine_partial_support(base,p,g,policy='gap_weighted')
+        self.assertEqual([b['verdict'] for b in out],[1,2,1])
+        self.assertAlmostEqual(out[1]['s0'],1/3);self.assertAlmostEqual(out[1]['s1'],2/3)
+        profile.bins[0].cell_no_edge_readings[1]=0
+        g,_=laser_coverage(profile,ob,1)
+        self.assertEqual([b['verdict'] for b in refine_partial_support(base,p,g,policy='gap_weighted')],[1,0,1])
+        # Even a 10% gap hole that would pass a full-bin mean must remain red.
+        g=[dict(g=.9,g_coverage=1.,_good=[(0.,.45),(.55,1.)],_known=[(0.,1.)])]
+        out=refine_partial_support(base,p,g,policy='gap_weighted')
+        self.assertEqual([b['verdict'] for b in out],[1,2,1])
+
+    def test_weighted_prior_retains_only_measured_spans_without_inventing_process(self):
+        base=[dict(s0=0.,s1=1.)]
+        p=[dict(p=0.,p_coverage=0.)]
+        g=[dict(g=1.,g_coverage=1.,_good=[(0.,1.)],_known=[(0.,1.)])]
+        prior=refine_partial_support(base,p,g,policy='gap_weighted')
+        out=refine_partial_support(base,p,[dict(g=0.,g_coverage=0.)],prior=prior,
+                                   attempted=[(.2,.3)],policy='gap_weighted')
+        self.assertEqual([b['verdict'] for b in out],[1,0,1])
+        self.assertTrue(all(b['p_coverage']==0 and np.isnan(b['p']) for b in out))
+        self.assertAlmostEqual(out[0]['score'],.8)
+        self.assertAlmostEqual(out[1]['s0'],.2);self.assertAlmostEqual(out[1]['s1'],.3)
+
+    def test_weight_and_threshold_are_configurable_and_invalid_policies_rejected(self):
+        args=(dict(p=0.,p_coverage=1.),dict(g=1.,g_coverage=1.))
+        self.assertEqual(decide(*args,policy='gap_weighted',gap_weight=.7)['verdict'],2)
+        self.assertEqual(decide(*args,policy='minimum')['verdict'],2)
+        for kwargs in (dict(policy='typo'),dict(gap_weight=float('nan')),dict(gap_weight=.4),dict(threshold=0.)):
+            with self.assertRaises(ValueError): decide(*args,**kwargs)
+
     def test_partial_backcut_keeps_measured_portion_without_filling_the_bridge(self):
         ob,h=fixtures();h.motion_finished=False
         # 3 mm inboard -> 0.5 mm near the edge, then loss of transfer. At the
@@ -223,7 +288,7 @@ class OperationalTests(unittest.TestCase):
         p=O(inspection_id=17,cut_id='c',feature_id='web',source_plan_id='plan',source_execution_version=5,
             geometry_version=2,pose_version=3,local_context_id='local',sweep_completed=True,registration_valid=True,
             bins=[O(interval=O(segment_id='web',s0=0.,s1=1.),sample_cells=3,
-                cell_valid_readings=[1,1,0],cell_no_edge_readings=[0,0,1],cell_median_width_m=[.03,.05,float('nan')])])
+                cell_valid_readings=[3,3,0],cell_no_edge_readings=[0,0,3],cell_median_width_m=[.03,.05,float('nan')])])
         bins,valid=laser_coverage(p,ob,1);self.assertTrue(valid);self.assertAlmostEqual(bins[0]['g'],2/3)
         self.assertEqual(bins[0]['g_coverage'],1)
         p.bins[0].cell_no_edge_readings[2]=0
@@ -240,5 +305,76 @@ class OperationalTests(unittest.TestCase):
         self.assertGreater(np.median(trace['axial_mm'][5:35]),11.)
         self.assertFalse(trace['observed'][0]);self.assertFalse(trace['observed'][-1])
         self.assertTrue(trace['observed'][20])
+
+
+class ProcessAccountingTests(unittest.TestCase):
+    def test_off_recovery_is_neither_good_nor_known_process(self):
+        ob,h=fixtures()
+        for s in h.samples:s.output_on=s.transfer=s.cutting_state=False
+        bins,complete=process_coverage([h],ob,40)
+        self.assertTrue(complete)
+        self.assertTrue(all(b['p']==0 and b['p_coverage']==0 for b in bins))
+
+    def test_stale_cut_then_off_return_keeps_hole_missing(self):
+        ob,h=fixtures()
+        for s in h.samples:
+            if .03<=s.tcp_position.x<=.05:s.position_valid=False
+        recovery=deepcopy(h.samples[::-1])
+        for i,s in enumerate(recovery):
+            t=20+i*.1;s.stamp=stamp(t);s.io_stamp=s.joint_stamp=stamp(t-.01)
+            s.position_valid=True;s.output_on=s.transfer=s.cutting_state=False
+            s.analog_input_value=.02
+        h.samples+=recovery
+        bins,_=process_coverage([h],ob,40)
+        self.assertEqual(bins[20]['p_coverage'],0)
+        self.assertEqual(bins[20]['p'],0)
+        self.assertGreater(bins[5]['p'],.99)
+        result=decide(bins[20],dict(g=1.,g_coverage=1.),policy='gap_weighted',gap_weight=.5)
+        self.assertEqual(result['verdict'],0)
+        self.assertTrue(np.isnan(result['p']))
+
+    def test_recut_supersedes_old_negative_only_inside_attempted_interval(self):
+        ob,h=fixtures();old=deepcopy(h);old.plan_id='old';old.execution_version=4
+        old.arm_cut_requested=False;old.samples=[]
+        h.attempted_intervals=[O(segment_id='web',s0=.2,s1=.8)]
+        for s in h.samples:s.position_valid=False
+        forward,_=process_coverage([old,h],ob,10)
+        reverse,_=process_coverage([h,old],ob,10)
+        self.assertEqual(forward,reverse)
+        self.assertEqual(forward[4]['p_coverage'],0)
+        self.assertAlmostEqual(forward[0]['p_coverage'],1)
+        self.assertAlmostEqual(forward[9]['p_coverage'],1)
+
+    def test_prior_positive_is_preserved_across_stale_recut(self):
+        ob,h=fixtures();old=deepcopy(h);old.plan_id='old';old.execution_version=4
+        for s in h.samples:s.position_valid=False
+        bins,_=process_coverage([h,old],ob,40)
+        self.assertTrue(all(b['p']>.99 and b['p_coverage']>.99 for b in bins))
+
+    def test_output_on_transfer_failure_is_still_measured_negative(self):
+        ob,h=fixtures()
+        for s in h.samples:s.transfer=False
+        bins,_=process_coverage([h],ob,40)
+        self.assertTrue(all(b['p']==0 and b['p_coverage']>.99 for b in bins))
+
+    def test_output_on_below_floor_remains_measured_negative(self):
+        ob,h=fixtures()
+        for s in h.samples:s.analog_input_value=.2
+        bins,_=process_coverage([h],ob,40,voltage_policy='above_idle',noise_floor=.2,max_voltage=10.)
+        self.assertTrue(all(b['p']==0 and b['p_coverage']>.99 for b in bins))
+
+    def test_short_stale_pose_hole_is_not_skipped_during_interpolation(self):
+        ob,h=fixtures();h.samples=h.samples[:3]
+        for i,s in enumerate(h.samples):
+            s.joint_stamp=stamp(2+i*.1);s.io_stamp=stamp(2.3+i*.1)
+            s.stamp=stamp(2.31+i*.1);s.tcp_position.x=i*.001
+        # Fresh source samples on either side, one stale middle position.
+        h.samples[0].stamp=stamp(2.01);h.samples[0].io_stamp=stamp(2.)
+        h.samples[2].stamp=stamp(2.21);h.samples[2].io_stamp=stamp(2.2)
+        joined=list(aligned_process_samples(h,ns(ob.header.stamp)))
+        self.assertEqual(len(joined),3)
+        self.assertIsNone(joined[1][1]);self.assertIsNone(joined[1][2])
+        bins,_=process_coverage([h],ob,40)
+        self.assertEqual(sum(b['p_coverage'] for b in bins),0)
 
 if __name__=='__main__': unittest.main()

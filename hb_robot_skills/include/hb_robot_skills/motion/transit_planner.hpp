@@ -16,6 +16,10 @@ namespace hb_robot_skills::motion {
 using MoveGroup = moveit::planning_interface::MoveGroupInterface;
 using TransitValidator = std::function<bool(const MoveGroup::Plan&)>;
 
+// Transit APIs plan stopped-to-stopped motions. Input states contribute joint
+// positions/attachments, not measured or inherited trajectory derivatives.
+// Callers still own the physical stop, live-start validation and approval.
+
 struct TransitPlannerOptions {
     double velocity_scaling = 0.10;
     double acceleration_scaling = 0.10;
@@ -63,6 +67,11 @@ struct TransitPlannerOptions {
 
     // Full planning-scene snapshot for validation.
     planning_scene::PlanningSceneConstPtr scene;
+    // Workpiece-only clearance for transit phases. Zero preserves the generic
+    // planner behavior; cutting callers configure 10 mm. Never pads cut legs.
+    double workpiece_clearance_m = 0.;
+    std::function<moveit::core::MoveItErrorCode(MoveGroup&, MoveGroup::Plan&,
+        const planning_scene::PlanningSceneConstPtr&)> request_plan_in_scene;
     // Optional private-scene request path. Empty retains the existing remote
     // MoveGroup pipeline. Validation alone does not change the planner's scene.
     std::function<moveit::core::MoveItErrorCode(MoveGroup&, MoveGroup::Plan&)> request_plan;
