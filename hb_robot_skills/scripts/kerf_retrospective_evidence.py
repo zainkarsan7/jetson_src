@@ -179,43 +179,102 @@ def accumulated_laser_cells(current, profiles, histories, ob):
 def measured_reentry_join(histories, ob, inboard_m, extra_m, *, target=4., half_width=2.,
                           voltage_policy='above_idle', noise_floor=.2, max_voltage=10.,
                           retrospective=True, max_pose_bracket_s=.5, max_delivery_lag_s=2.,
-                          voltage_median_window_s=.3):
-    """Identify the actual full-flange back-cut / OFF / forward retry sequence.
+                          voltage_median_window_s=.3, provenance=None):
+    """Recover a measured full-flange join across untouched later recuts.
 
-    No nominal-only exemption: require completed current history, both measured
-    cutting legs, and an observed OFF interval. Join endpoints are measured good
-    process endpoints near the configured entry/re-entry (within 0.5 mm each).
-    This returns geometry, not positive process evidence. G must still qualify.
+    The source history, not an earlier green verdict, establishes the join.
+    Require the current completed history and identical corrected geometry.
+    Later dispatched intervals invalidate overlapping joins. Current measured
+    G must still qualify independently; this never fills missing P.
+    """
+    from kerf_operational_support import xyz as vector, pose_matrix
+    import numpy as np
+    detail=provenance if provenance is not None else {}
+    detail.clear();detail['reason']='no_eligible_measured_join'
+    if (not retrospective or ob.feature_name not in ('top_flange','bottom_flange') or
+            not all(math.isfinite(x) for x in (inboard_m,extra_m)) or
+            not 0<inboard_m<=.02 or not 0<extra_m<=.02):return None
+    # Select the latest snapshot per attempt, independently of arrival order.
+    attempts={}
+    for h in histories:
+        if (h.cut_id!=ob.cut_id or h.feature_id!=ob.feature_name or
+                h.geometry_version!=ob.geometry_version or h.pose_version!=ob.pose_version or
+                h.header.frame_id!=ob.header.frame_id or ns(h.header.stamp)>=ns(ob.header.stamp) or
+                h.execution_version>ob.source_execution_version):continue
+        key=(h.execution_version,h.plan_id)
+        if key not in attempts or ns(h.header.stamp)>ns(attempts[key].header.stamp):attempts[key]=h
+    current=attempts.get((ob.source_execution_version,ob.source_plan_id))
+    if current is None or not (current.feature_geometry_valid and current.attempt_finished and not current.truncated):
+        detail['reason']='current_history_missing_or_incomplete';return None
+
+    def same_geometry(a,b):
+        # Numerical identity of the retained cut geometry, not a spatial gate.
+        values_a=np.r_[vector(a.feature_start),vector(a.feature_end),vector(a.feature_inward),pose_matrix(a.cut_pose).ravel()]
+        values_b=np.r_[vector(b.feature_start),vector(b.feature_end),vector(b.feature_inward),pose_matrix(b.cut_pose).ravel()]
+        return (a.feature_geometry_valid and b.feature_geometry_valid and
+                np.isfinite(values_a).all() and np.isfinite(values_b).all() and
+                np.allclose(values_a,values_b,rtol=0.,atol=1e-8))
+
+    ordered=sorted(attempts.values(),key=lambda h:(h.execution_version,ns(h.header.stamp),h.plan_id))
+    options=dict(target=target,half_width=half_width,voltage_policy=voltage_policy,
+        noise_floor=noise_floor,max_voltage=max_voltage,max_pose_bracket_s=max_pose_bracket_s,
+        max_delivery_lag_s=max_delivery_lag_s,voltage_median_window_s=voltage_median_window_s)
+    for source in reversed(ordered):
+        if source.execution_version==current.execution_version and source.plan_id!=current.plan_id:continue
+        if not same_geometry(source,current):
+            detail['reason']='corrected_geometry_changed';continue
+        join=_measured_reentry_join_from_history(source,ob,inboard_m,extra_m,**options)
+        if join is None:continue
+        later=[h for h in ordered if h.execution_version>source.execution_version]
+        invalidated=False
+        for h in later:
+            if not h.arm_cut_requested:continue
+            intervals=[x for x in h.attempted_intervals if x.segment_id==ob.feature_name]
+            if (not same_geometry(source,h) or not intervals or
+                    any(not (math.isfinite(x.s0) and math.isfinite(x.s1) and 0<=x.s0<x.s1<=1) for x in intervals)):
+                detail['reason']='later_attempt_geometry_or_interval_unknown';invalidated=True;break
+            if any(min(join[1],x.s1)>max(join[0],x.s0)+1e-10 for x in intervals):
+                detail['reason']='later_cut_overlaps_join';invalidated=True;break
+        if invalidated:continue
+        detail.update(reason='measured_join_retained' if later else 'measured_current_join',
+            source_plan_id=source.plan_id,source_execution_version=source.execution_version,
+            source_stamp_ns=ns(source.header.stamp),current_plan_id=current.plan_id,
+            current_execution_version=current.execution_version,retained=bool(later),
+            later_attempts=len(later),source_motion_finished=bool(source.motion_finished))
+        return join
+    return None
+
+
+def _measured_reentry_join_from_history(h, ob, inboard_m, extra_m, *, target, half_width,
+        voltage_policy, noise_floor, max_voltage, max_pose_bracket_s, max_delivery_lag_s,
+        voltage_median_window_s):
+    """Qualify the local recipe as soon as its measured forward leg exists.
+
+    A closed history may end in any later torch/process fault. Neither whole-cut
+    completion nor later active episodes can revoke an already measured join.
+    This establishes geometry only; the caller still requires measured G=1.
     """
     from kerf_operational_support import xyz as vector, pose_matrix
     from kerf_surface_support import process_voltage_supported
     import numpy as np
-    if (not retrospective or ob.feature_name not in ('top_flange','bottom_flange') or
-            not all(math.isfinite(x) for x in (inboard_m,extra_m)) or
-            not 0<inboard_m<=.02 or not 0<extra_m<=.02):return None
-    candidates=[h for h in histories if h.cut_id==ob.cut_id and h.feature_id==ob.feature_name and
-        h.plan_id==ob.source_plan_id and h.execution_version==ob.source_execution_version and
-        h.geometry_version==ob.geometry_version and h.pose_version==ob.pose_version and
-        h.header.frame_id==ob.header.frame_id and ns(h.header.stamp)<ns(ob.header.stamp)]
-    if not candidates:return None
-    h=max(candidates,key=lambda x:ns(x.header.stamp))
-    if not (h.feature_geometry_valid and h.attempt_finished and h.motion_finished and
+    if not (h.feature_geometry_valid and h.attempt_finished and
             not h.truncated and h.arm_cut_requested and len(h.attempted_intervals)==1):return None
     attempted=h.attempted_intervals[0]
     if attempted.segment_id!=ob.feature_name or abs(attempted.s0)>1e-8 or abs(attempted.s1-1)>1e-8:return None
     a,b,inward=vector(h.feature_start),vector(h.feature_end),vector(h.feature_inward)
     delta=b-a; length=float(np.linalg.norm(delta))
     if length<=2*(inboard_m+extra_m):return None
-    inverse=np.linalg.inv(pose_matrix(h.cut_pose)); episodes=[]; current=None; off_since=False
+    inverse=np.linalg.inv(pose_matrix(h.cut_pose)); completed=[]; current=None; off_since=False
     for t,pose,io in retrospective_samples(h,ns(ob.header.stamp),max_pose_bracket_s=max_pose_bracket_s,
             max_delivery_lag_s=max_delivery_lag_s,voltage_median_window_s=voltage_median_window_s):
         active=io is not None and io.output_on and io.transfer and io.cutting_state
         if not active:
+            if current is not None and len(current['s'])>=2:completed.append(current)
             current=None
             if io is not None and not io.output_on:off_since=True
             continue
         if current is None:
-            current={'s':[],'off_before':off_since};episodes.append(current);off_since=False
+            current={'s':[],'off_before':off_since};off_since=False
         if pose is None or not (io.analog_valid and io.analog_domain==1 and math.isfinite(io.analog_input_value) and
                 process_voltage_supported(io.analog_input_value,target,half_width,voltage_policy,noise_floor,max_voltage)):continue
         p=inverse[:3,:3]@vector(pose.tcp_position)+inverse[:3,3];axis=inverse[:3,:3]@vector(pose.torch_axis)
@@ -224,10 +283,13 @@ def measured_reentry_join(histories, ob, inboard_m, extra_m, *, target=4., half_
         distance=float((a-p)@inward)/incidence;hit=p+distance*axis;s=float((hit-a)@delta)/(length*length)
         if abs(hit[2])>.02 or not -.02<=distance<=.10 or not -.01<=s<=1.05:continue
         current['s'].append(s)
-    episodes=[e for e in episodes if len(e['s'])>=2]
-    if len(episodes)!=2 or not episodes[1]['off_before']:return None
-    back,forward=[e['s'] for e in episodes];lo,hi=max(back),min(forward)
-    if ((back[0]-back[-1])*length<.0005 or (forward[-1]-forward[0])*length<.0005 or
-            abs(lo*length-inboard_m)>.0005 or abs(hi*length-inboard_m-extra_m)>.0005 or
-            not 0<lo<hi<.5 or (hi-lo)*length>extra_m+.001):return None
-    return lo,hi
+        # Stop at the first measured local recipe. Looking at the whole
+        # forward leg (or counting all later episodes) lets an unrelated later
+        # interruption erase evidence that was already established here.
+        if len(current['s'])<2 or not current['off_before'] or not completed:continue
+        back,forward=completed[-1]['s'],current['s'];lo,hi=max(back),min(forward)
+        if ((back[0]-back[-1])*length<.0005 or (forward[-1]-forward[0])*length<.0005 or
+                abs(lo*length-inboard_m)>.0005 or abs(hi*length-inboard_m-extra_m)>.0005 or
+                not 0<lo<hi<.5 or (hi-lo)*length>extra_m+.001):continue
+        return lo,hi
+    return None

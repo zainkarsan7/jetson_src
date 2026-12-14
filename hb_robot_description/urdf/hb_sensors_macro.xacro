@@ -1,5 +1,6 @@
 <?xml version="1.0"?>
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+<xacro:arg name="baumer_calibration_file" default="$(find hb_robot_description)/urdf/baumer_mount_calibration.yaml"/>
 <xacro:macro name="hb_sensors" params="ur_type">
 <xacro:include filename="$(find hb_robot_description)/urdf/azure_kinect.urdf.xacro"/>
 <!-- <joint name="tool0_to_kinect" type="fixed">
@@ -23,14 +24,23 @@
 
 <!-- Baumer CAD mount: +X forward toward the target, +Z along the laser line.
      Laser inspection constrains roll about +X so +Z crosses the kerf.
-     The CAD transform below is preserved; no optical-frame rotation is added.
+     The CAD transform is preserved; optional measured-axis correction defaults to zero.
      No sensor housing collision geometry is claimed here; add the measured
      housing and confirm the measuring origin before enabling laser inspection. -->
+<!-- Keep the measured CAD mount unchanged, then rotate its measuring axes
+     about the same origin. One shared model serves IK, TF and evidence mapping. -->
+<xacro:property name="baumer_calibration" value="${xacro.load_yaml('$(arg baumer_calibration_file)')}"/>
+<link name="baumer_cad_link"/>
 <link name="baumer_link"/>
 <joint name="camera_base_to_baumer" type="fixed">
     <parent link="${ur_type}_tool0"/>
-    <child link="baumer_link"/>
+    <child link="baumer_cad_link"/>
     <origin xyz="-0.020 0.057 0.193" rpy="${-pi/2} ${-pi/4} ${pi/2}"/>
+</joint>
+<joint name="baumer_calibration" type="fixed">
+    <parent link="baumer_cad_link"/>
+    <child link="baumer_link"/>
+    <origin xyz="0 0 0" rpy="0 ${float(baumer_calibration['calibration_tilt_deg'])*pi/180.0} ${float(baumer_calibration['calibration_cross_tilt_deg'])*pi/180.0}"/>
 </joint>
 
 <link name="unilidar_lidar"/>

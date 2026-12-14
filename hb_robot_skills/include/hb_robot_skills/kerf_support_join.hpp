@@ -32,10 +32,13 @@ inline std::string kerfRecutSummary(const hb_robot_interfaces::msg::KerfEvidence
 // failed cutting. Reuse the evaluator's exclusions so edge handling is identical.
 inline std::vector<hb_robot::recovery::Interval> kerfMeasurementIntervals(
     const hb_robot_interfaces::msg::KerfEvidence& e,bool gap_only=false) {
-  const auto residuals=hb_robot::recovery::evaluateOperationalSupport(e).residuals;
+  const auto verdict=hb_robot::recovery::evaluateOperationalSupport(e);
+  auto residuals=verdict.residuals;
+  residuals.insert(residuals.end(),verdict.measurements.begin(),verdict.measurements.end());
   std::vector<hb_robot::recovery::Interval> pending;
   for(const auto& id:e.identifications) for(const auto& bin:id.bins) {
-    if(bin.verdict!=bin.UNKNOWN ||
+    if(bin.verdict!=bin.UNKNOWN) continue;
+    if(!hb_robot::recovery::kerfGapLedPolicy(id.support_policy) &&
         !(bin.gap_coverage<1.-1e-8 || (!gap_only && bin.process_coverage<1.-1e-8))) continue;
     for(const auto& r:residuals) if(r.segment_id==id.feature_id &&
         std::min(r.s1,bin.s1)>std::max(r.s0,bin.s0)+1e-10) {
@@ -54,6 +57,11 @@ inline std::string kerfMeasurementSummary(const hb_robot_interfaces::msg::KerfEv
     out<<intervals[i].segment_id<<"[s0="<<intervals[i].s0<<",s1="<<intervals[i].s1<<"]";
   }
   return intervals.empty()?"none":out.str();
+}
+inline bool kerfMeasurementBlocksRecut(const hb_robot_interfaces::msg::KerfEvidence& e) {
+  const bool gap_led=std::all_of(e.identifications.begin(),e.identifications.end(),
+      [](const auto& id){return hb_robot::recovery::kerfGapLedPolicy(id.support_policy);});
+  return !kerfMeasurementIntervals(e).empty() && (!gap_led || kerfRecutIntervals(e).empty());
 }
 inline bool kerfStationRecutRequired(const hb_robot_interfaces::msg::KerfEvidence& e) {
   return e.use_kerf_support && e.required_segments.size()==1 && !kerfRecutIntervals(e).empty();

@@ -1,25 +1,18 @@
 kerf_identification:
   ros__parameters:
     acceptance_threshold: 0.8
-    # S = gap_weight*G + (1-gap_weight)*P. Missing coverage gives score bounds;
-    # never renormalize onto the available sensor. Equal process/gap weights
-    # require combined support; either channel alone scores at most 0.5.
-    # Individual measured no-gap cells remain residuals. Not cut-through proof.
-    # Set minimum to restore the previous min(P,G) rule.
-    # Resolve f=flange_lead_in_m/original_feature_length for each flange.
-    # Original s=[0,f] and [1-f,1]: S=0.8G+0.2P; middle: gap_weight below.
-    # Split crossing bins at f and 1-f. Webs and overlapping ends use middle only.
-    # Resolved fraction is carried in KerfIdentification.support_policy. Complete UNKNOWN endpoints are unassessed,
-    # excluded from automatic recuts only with supported interior evidence.
-    # Measured negative gap evidence stays actionable. No cut-through claim.
-    # Set gap_weighted to restore uniform weighting and the legacy edge rules.
-    # Flange ends use flange_lead_in_m / original feature length; webs use middle policy.
-    support_policy: extremity_inboard
+    # Qualified laser G=1 identifies a surface gap, independently of P.
+    # Fully assessed G=0 returns a recut candidate; missing G stays pending.
+    # P, raw/filtered voltage and weighted S remain diagnostic, not fabricated.
+    # Known no-gap intervals can proceed despite unresolved intervals elsewhere.
+    # Unassessed original flange ends use f=flange_lead_in_m/feature_length.
+    # Exempt those ends only after qualified interior gap evidence; never green
+    # them or exempt measured negatives. Webs have no end exemption.
+    # Set extremity_inboard to replay the previous weighted-score policy.
+    support_policy: gap_led_inboard
     flange_lead_in_m: 0.008  # Standalone/offline default; skills launch supplies the cutting entry value.
-    # Same launch value as CutProfile. A measured full-flange back-cut/OFF/re-entry
-    # sequence may use G=1 across its tiny join when P is missing. Raw P stays
-    # unchanged; no-gap/sparse G and fully assessed bad P keep normal scoring.
-    # Resolved measured bounds travel in support_policy for BT/bag validation.
+    # Same launch value as CutProfile. Retained for legacy weighted-policy
+    # replay; gap-led acceptance does not depend on a measured re-entry join.
     flange_retry_extra_inboard_m: 0.001
     gap_weight: 0.5
     # Qualify each disjoint laser sample cell before calculating spatial G.

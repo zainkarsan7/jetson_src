@@ -44,6 +44,7 @@ inline bool sameVersions(const State& a, const State& b) {
 struct Verdict {
   uint8_t status = State::INVALID_OBSERVATION;
   std::vector<Interval> residuals;
+  std::vector<Interval> measurements; // Gap-led unresolved evidence, never automatic recuts.
   std::string reason = "not_evaluated";
 };
 // Evidence interpretation only, never motion authorization. Unknown support is
@@ -81,7 +82,8 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
           (gg || (std::isnan(b.gap_support) && b.gap_coverage==0.)) &&
           (!pp || b.process_support<=b.process_coverage+1e-8) &&
           (!gg || b.gap_support<=b.gap_coverage+1e-8) &&
-          bounds(b).lower>=id.acceptance_threshold-1e-9;
+          (kerfGapLedPolicy(id.support_policy)?kerfQualifiedGap(b.gap_support,b.gap_coverage):
+              bounds(b).lower>=id.acceptance_threshold-1e-9);
     };
     // Legacy UNKNOWN-only dispositions never hide measured negatives.
     // The separate bounded flange-edge disposition below is explicit.
@@ -126,7 +128,7 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
       if(hi>lo && anchor(id.bins[hi-1])) for(size_t i=hi;i<id.bins.size();++i) endpoint_bins.insert(i);
     }
     std::set<size_t> regional_endpoints;
-    if(kerfExtremityPolicy(id.support_policy) && id.laser_complete && id.process_complete && id.frames>=3) {
+    if(kerfExtremityPolicy(id.support_policy) && id.laser_complete && (id.process_complete || kerfGapLedPolicy(id.support_policy)) && id.frames>=3) {
       const bool interior_supported=std::any_of(id.bins.begin(),id.bins.end(),[&](const auto& b){
         return b.s0>=kerfEdgeFraction(id.support_policy)-1e-10 && b.s1<=1.-kerfEdgeFraction(id.support_policy)+1e-10 && validKerfSupportInterval(id.support_policy,b.s0,b.s1) && green_bin(b);
       });
@@ -150,12 +152,16 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
       if((pp && b.process_support>b.process_coverage+1e-8) ||
          (gg && b.gap_support>b.gap_coverage+1e-8)) return fail("support_exceeds_coverage");
       const bool accepted=supported(b) && id.laser_complete;
-      const bool rejected=bounds(b).upper<id.acceptance_threshold-1e-9;
+      const bool rejected=kerfGapLedPolicy(id.support_policy)?
+          kerfMeasuredNoGap(b.gap_support,b.gap_coverage):bounds(b).upper<id.acceptance_threshold-1e-9;
       if((kerfBasePolicy(id.support_policy)=="gap_weighted" || kerfExtremityPolicy(id.support_policy)) &&
           ((!pp && !(std::isnan(b.process_support) && b.process_coverage==0.)) ||
            (!gg && !(std::isnan(b.gap_support) && b.gap_coverage==0.)) ||
            !fraction(b.combined_support) || std::abs(b.combined_support-bounds(b).lower)>1e-8))
         return fail("weighted_support_score_mismatch");
+      if(kerfGapLedPolicy(id.support_policy) && id.laser_complete &&
+          b.verdict!=(accepted?b.KERF:rejected?b.NO_SUPPORT:b.UNKNOWN))
+        return fail("gap_led_verdict_mismatch");
       // Keep the measured P/G and enum intact. Only the workflow disposition
       // changes: every bin not established as green becomes a candidate.
       if(accepted && b.verdict==b.KERF) {++green;if(b.reason=="flange_reentry_join_gap_confirmed")++join_supported;continue;}
@@ -163,6 +169,9 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
       // not manufacture KERF evidence. Interior/located negatives never qualify.
       if(flange_edge_bins.count(index) && !accepted) {++unassessed;continue;}
       if((endpoint_bins.count(index) || regional_endpoints.count(index)) && !accepted && !rejected) {++unassessed;continue;}
+      if(kerfGapLedPolicy(id.support_policy) && (!rejected || !id.laser_complete)) {
+        v.measurements.push_back(interval);++unknown;continue;
+      }
       v.residuals.push_back(interval);
       if(rejected && b.verdict==b.NO_SUPPORT) ++negative;else ++unknown;
     }
@@ -170,11 +179,13 @@ inline Verdict evaluateOperationalSupport(const Evidence& e) {
     if(id.bins.empty() || std::abs(end-1.)>1e-8) return fail("incomplete_support_bin_scope");
   }
   if(seen!=scope) return fail("missing_support_feature");
-  v.status=v.residuals.empty()?State::KERF_ACCEPTED:State::RECUT_REQUIRED;
+  v.status=!v.residuals.empty()?State::RECUT_REQUIRED:
+      !v.measurements.empty()?State::INCONCLUSIVE:State::KERF_ACCEPTED;
   v.reason="operational_kerf_support: bins="+std::to_string(count)+" kerf_bins="+std::to_string(green)+
       " no_support_bins="+std::to_string(negative)+" unknown_bins="+std::to_string(unknown)+
       " reentry_gap_bins="+std::to_string(join_supported)+" unassessed_endpoint_bins="+std::to_string(unassessed)+" recut_bins="+std::to_string(v.residuals.size())+
-      " policy=red_or_unknown_except_declared_unassessed_endpoints through_thickness=NOT_ASSESSED";
+      " measurement_bins="+std::to_string(v.measurements.size())+
+      " policy=per_identification known_recuts_independent_of_pending_measurements=1 through_thickness=NOT_ASSESSED";
   return v;
 }
 // Pure evaluator: SUCCESS of a BT evaluator means evaluation ran, not separation.

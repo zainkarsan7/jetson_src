@@ -14,7 +14,7 @@ from kerf_surface_support import Config
 class KerfIdentificationNode(Node):
     def __init__(self):
         super().__init__('kerf_identification')
-        defaults = {'acceptance_threshold': .8, 'support_policy': 'extremity_inboard', 'flange_lead_in_m': .008, 'flange_retry_extra_inboard_m': .001, 'gap_weight': .5,
+        defaults = {'acceptance_threshold': .8, 'support_policy': 'gap_led_inboard', 'flange_lead_in_m': .008, 'flange_retry_extra_inboard_m': .001, 'gap_weight': .5,
                     'laser.min_gap_readings': 3, 'laser.min_gap_fraction': .6,
                     'laser.min_assessed_readings': 5, 'laser.accumulate_scans': True,
                     'process.retrospective_mapping': True, 'process.max_pose_bracket_s': .5,

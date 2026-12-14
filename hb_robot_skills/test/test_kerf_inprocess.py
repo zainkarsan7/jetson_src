@@ -54,6 +54,71 @@ class LocalInferenceTests(unittest.TestCase):
             self.ob.header.stamp=stamp(20+i)
             results,_,_=self.call('observation',self.ob,[self.h] if i==0 else [])
         return results[-1]
+    def test_measured_join_survives_partial_recut_and_reinspection(self):
+        self._exercise_join_lifecycle(False)
+
+    def test_later_process_fault_preserves_join_through_recut_and_reinspection(self):
+        self._exercise_join_lifecycle(True)
+
+    def _exercise_join_lifecycle(self,later_fault):
+        self.core.engine.support_policy="extremity_inboard"
+        from kerf_operational_support import reentry_join
+        self.ob.feature_name=self.h.feature_id=self.laser.feature_id='top_flange'
+        for message in (self.ob,self.h):
+            for interval in message.attempted_intervals:interval.segment_id='top_flange'
+        for b in self.laser.bins:b.interval.segment_id='top_flange'
+        template=copy.deepcopy(self.h.samples[0]);self.h.samples=[];t=2.
+        for positions,on in [([.008,.007,.006,.005,.004],True),
+                ([.004,.006,.008,.009],False),(np.linspace(.009,.080,72),True)]:
+            for x in positions:
+                s=copy.deepcopy(template);s.stamp=s.io_stamp=s.joint_stamp=stamp(t);t+=.1
+                s.tcp_position.x=-.04+float(x)
+                s.output_on=s.transfer=s.cutting_state=on;s.analog_input_value=4.5 if on else 0.
+                self.h.samples.append(s)
+        if later_fault:
+            self.h.motion_finished=False
+            for j in range(4):
+                s=copy.deepcopy(self.h.samples[-1]);s.stamp=s.io_stamp=s.joint_stamp=stamp(t);t+=.1
+                s.tcp_position.x=.03+j*.001
+                s.output_on=s.transfer=s.cutting_state=j>0
+                self.h.samples.append(s)
+        self.frames()
+        first=self.call('laser',self.laser)[0][-1]
+        join=reentry_join(first.support_policy);self.assertIsNotNone(join)
+        accepted=[b for b in first.bins if b.reason=='flange_reentry_join_gap_confirmed']
+        self.assertTrue(accepted);self.assertTrue(all(b.process_coverage<1 and b.verdict==1 for b in accepted))
+
+        partial=copy.deepcopy(self.h);partial.header.stamp=stamp(30.)
+        partial.plan_id='partial_recut';partial.execution_version+=1
+        partial.attempted_intervals[0].s0=.35;partial.attempted_intervals[0].s1=.375
+        partial.samples=[]
+        for i,x in enumerate(np.linspace(.028,.030,5)):
+            s=copy.deepcopy(template);s.stamp=s.io_stamp=s.joint_stamp=stamp(31.+.1*i)
+            s.tcp_position.x=-.04+float(x);s.analog_input_value=4.5;partial.samples.append(s)
+        self.ob.source_plan_id=partial.plan_id;self.ob.source_execution_version=partial.execution_version
+        self.ob.inspection_id=43;self.ob.attempted_intervals=partial.attempted_intervals
+        for i in range(3):
+            self.ob.header.stamp=stamp(40.+i)
+            self.call('observation',self.ob,[partial] if i==0 else [])
+        self.laser.inspection_id=43;self.laser.source_plan_id=partial.plan_id
+        self.laser.source_execution_version=partial.execution_version
+        result,_,logs=self.call('laser',self.laser);result=result[-1]
+        self.assertEqual(reentry_join(result.support_policy),join)
+        accepted=[b for b in result.bins if b.reason=='flange_reentry_join_gap_confirmed']
+        self.assertTrue(accepted)
+        self.assertTrue(all(b.verdict==1 and b.gap_support==1 and b.combined_support==1 and b.process_coverage<1 for b in accepted))
+        self.assertTrue(any('retained=1' in text and 'source_plan=plan ' in text and 'current_plan=partial_recut' in text for _,text in logs))
+        # New measured no-gap cells override retained green evidence and join provenance.
+        for b in self.laser.bins:
+            if min(b.interval.s1,join[1])>max(b.interval.s0,join[0]):
+                b.cell_valid_readings=[0,0,0];b.cell_no_edge_readings=[100,100,100]
+                b.cell_median_width_m=[float('nan')]*3
+        result=self.call('laser',self.laser)[0][-1]
+        join_bins=[b for b in result.bins if min(b.s1,join[1])>max(b.s0,join[0])+1e-9]
+        self.assertTrue(join_bins);self.assertTrue(all(b.verdict==2 for b in join_bins))
+        self.assertFalse(rclpy.ok())
+
+
     def test_no_ros_context_needed_and_laser_is_local(self):
         self.assertFalse(rclpy.ok())
         result=self.frames();self.assertEqual(result.frames,3)
@@ -115,7 +180,7 @@ class LocalInferenceTests(unittest.TestCase):
         result=self.frames()
         self.assertTrue(all(not b.trace_located for b in result.bins))
         for b in result.bins:
-            self.assertEqual(b.verdict,b.NO_SUPPORT)  # Web has no flange entry region.
+            self.assertEqual(b.verdict,b.UNKNOWN)  # Gap-led verdict waits for assessed laser cells.
             self.assertNotEqual(b.reason,'extremity_10pct_unknown_unassessed')
         self.assertEqual(result.bins[0].s0,0.);self.assertEqual(result.bins[-1].s1,1.)
         self.assertTrue(all(b.process_coverage>.999 and b.process_support==0 for b in result.bins))

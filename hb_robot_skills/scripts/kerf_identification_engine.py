@@ -1,4 +1,4 @@
-from kerf_operational_support import exclude_extremity_unknowns, is_extremity_policy, edge_fraction, resolve_region_policy, with_reentry_join
+from kerf_operational_support import exclude_extremity_unknowns, is_extremity_policy, edge_fraction, resolve_region_policy, with_reentry_join, is_gap_led_policy
 from kerf_retrospective_evidence import measured_reentry_join
 #!/usr/bin/env python3
 """Passive bounded RGB-D/process kerf identification; no services/actions to hardware."""
@@ -49,7 +49,7 @@ class KerfIdentificationEngine:
                          (self.cfg.trace_strategy,self.cfg.depth_temporal_tolerance_mm,
                           'diagnostic only' if self.cfg.trace_strategy=='depth' else 'the legacy location gate'))
         self.acceptance = float(parameters.get('acceptance_threshold', .8))
-        self.support_policy = str(parameters.get('support_policy', 'extremity_inboard'))
+        self.support_policy = str(parameters.get('support_policy', 'gap_led_inboard'))
         self.flange_lead_in_m = float(parameters.get('flange_lead_in_m', .008))
         resolve_region_policy('extremity_inboard','top_flange',1.,self.flange_lead_in_m)
         self.flange_retry_extra_inboard_m=float(parameters.get('flange_retry_extra_inboard_m', .001))
@@ -67,7 +67,13 @@ class KerfIdentificationEngine:
                               if is_extremity_policy(self.support_policy) or self.support_policy=='extremity_inboard' else
                               'S=%.2fG+%.2fP' % (self.gap_weight,1-self.gap_weight)
                               if self.support_policy=='gap_weighted' else 'S=min(P,G)')
-        if self.support_policy=='extremity_inboard':
+        if self.support_policy=='gap_led_inboard' or is_gap_led_policy(self.support_policy):
+            self.score_formula='verdict=qualified G | S=weighted diagnostic'
+            self.logger.info('[KERF GAP POLICY] qualified_G_one=KERF assessed_G_zero=NO_SUPPORT '
+                'missing_G=measurement_pending missing_P_cannot_veto_gap=1 '
+                'weighted_S=diagnostic known_recut_intervals_returned_independently=1 '
+                'unassessed_flange_ends=configured_inboard_distance interior_unknown=measurement_pending')
+        if self.support_policy in ('extremity_inboard','gap_led_inboard'):
             self.logger.info('[KERF REGION CONFIG] edge_length_source=flange_lead_in_m inboard_mm=%.3f original_feature_length=per_observation webs=middle_only overlapping_ends=middle_only' % (1000*self.flange_lead_in_m))
         if is_extremity_policy(self.support_policy):
             self.logger.info('[KERF REGION POLICY] original_feature_s: edge=[0,0.1]U[0.9,1] '
@@ -87,15 +93,16 @@ class KerfIdentificationEngine:
             raise ValueError('flange_endpoint_unlocated_max_m must be in [0, .02]')
         if not math.isfinite(self.endpoint_process_unknown_max_m) or not 0 <= self.endpoint_process_unknown_max_m <= .02:
             raise ValueError('endpoint_process_unknown_max_m must be in [0, .02]; zero disables this exclusion')
-        self.logger.info('[KERF ENDPOINT POLICY] unlocated_unknown_limit_mm=%.1f '
-                         'gap_confirmed_missing_process_limit_mm=%.1f; complete_acquisition=required '
-                         'adjacent_located_kerf=required interior_unknown=recut measured_negative=recut '
-                         'excluded_endpoints=grey_unassessed' %
-                         (self.endpoint_unknown_max_m*1000,self.endpoint_process_unknown_max_m*1000))
-        self.logger.info('[KERF FLANGE EDGE POLICY] unlocated_limit_mm=%.1f max_fraction_each_end=0.20; '
-                         'complete_acquisition=required located_kerf_anchor=required '
-                         'unlocated_red_or_unknown=unassessed interior_and_located_negative=recut raw_P_G_verdict=retained' %
-                         (self.flange_endpoint_unlocated_max_m*1000))
+        if not (self.support_policy=='gap_led_inboard' or is_gap_led_policy(self.support_policy)):
+            self.logger.info('[KERF ENDPOINT POLICY] unlocated_unknown_limit_mm=%.1f '
+                             'gap_confirmed_missing_process_limit_mm=%.1f; complete_acquisition=required '
+                             'adjacent_located_kerf=required interior_unknown=recut measured_negative=recut '
+                             'excluded_endpoints=grey_unassessed' %
+                             (self.endpoint_unknown_max_m*1000,self.endpoint_process_unknown_max_m*1000))
+            self.logger.info('[KERF FLANGE EDGE POLICY] unlocated_limit_mm=%.1f max_fraction_each_end=0.20; '
+                             'complete_acquisition=required located_kerf_anchor=required '
+                             'unlocated_red_or_unknown=unassessed interior_and_located_negative=recut raw_P_G_verdict=retained' %
+                             (self.flange_endpoint_unlocated_max_m*1000))
         self.lasers = collections.OrderedDict()
         self.bin_size = float(parameters.get('bin_size_m', .002))
         self.voltage_enabled = bool(parameters.get('voltage.enabled', False))
@@ -336,18 +343,26 @@ class KerfIdentificationEngine:
         if not self.voltage_enabled or self.voltage_source != 'raw_analog':
             processes = [dict(p=0., p_coverage=0.) for _ in range(n)]
             process_complete = False
-        join=None
-        if (laser_complete and process_complete and len(group['frames'])>=self.cfg.min_usable_frames and
+        join=None;join_provenance={'reason':'awaiting_complete_evidence'}
+        if is_gap_led_policy(policy):
+            join_provenance={'reason':'qualified_gap_policy_does_not_require_motion_join'}
+        if (not is_gap_led_policy(policy) and laser_complete and process_complete and len(group['frames'])>=self.cfg.min_usable_frames and
                 (is_extremity_policy(policy) or policy=='gap_weighted')):
             join=measured_reentry_join(histories,ob,self.flange_lead_in_m,self.flange_retry_extra_inboard_m,
-                target=self.voltage_target,half_width=self.voltage_half_width,**self.voltage_kwargs)
+                target=self.voltage_target,half_width=self.voltage_half_width,provenance=join_provenance,**self.voltage_kwargs)
         policy=with_reentry_join(policy,join)
-        if group.get('reentry_reported')!=(join,laser_complete,process_complete):
-            group['reentry_reported']=(join,laser_complete,process_complete)
+        join_report=(join,laser_complete,process_complete,tuple(sorted(join_provenance.items())))
+        if group.get('reentry_reported')!=join_report:
+            group['reentry_reported']=join_report
             self.logger.info('[KERF REENTRY JOIN] feature=%s measured_join=%s configured_entry_mm=%.3f extra_mm=%.3f '
+                'source_plan=%s source_execution=%d current_plan=%s current_execution=%d retained=%d reason=%s '
+                'source_motion_finished=%d whole_cut_completion_required=0 qualification=measured_local_sequence '
                 'rule=G_one_with_missing_P raw_P_preserved=1 outside_join_policy=unchanged through_thickness=NOT_ASSESSED' %
                 (ob.feature_name,('[s0=%.9f,s1=%.9f] width_mm=%.3f'%(join[0],join[1],1000*feature_length*(join[1]-join[0]))) if join else 'none',
-                 1000*self.flange_lead_in_m,1000*self.flange_retry_extra_inboard_m))
+                 1000*self.flange_lead_in_m,1000*self.flange_retry_extra_inboard_m,
+                 join_provenance.get('source_plan_id','none'),join_provenance.get('source_execution_version',0),
+                 ob.source_plan_id,ob.source_execution_version,int(join_provenance.get('retained',False)),
+                 join_provenance['reason'],int(join_provenance.get('source_motion_finished',False))))
         prior_key=(ob.cut_id,ob.feature_name,ob.geometry_version,ob.pose_version)
         if laser is not None and not laser.registration_valid:
             self.accepted_cache.pop(prior_key, None)
@@ -369,7 +384,7 @@ class KerfIdentificationEngine:
             while len(self.accepted_cache)>16:self.accepted_cache.popitem(last=False)
         if is_extremity_policy(policy):
             result['bins']=exclude_extremity_unknowns(result['bins'],
-                ready=laser_complete and process_complete and len(group['frames'])>=self.cfg.min_usable_frames,policy=policy)
+                ready=laser_complete and (process_complete or is_gap_led_policy(policy)) and len(group['frames'])>=self.cfg.min_usable_frames,policy=policy)
         else:
             result['bins']=exclude_unknown_endpoints(result['bins'],
                 float(np.linalg.norm(np.asarray(xyz(ob.feature_end))-np.asarray(xyz(ob.feature_start)))),
@@ -440,13 +455,16 @@ class KerfIdentificationEngine:
                  self.voltage_policy,*self.voltage_bounds,
                  policy,self.gap_weight))
             supported=merged((b['s0'],b['s1']) for b in result['bins'] if b['verdict']==1)
-            residual=merged((b['s0'],b['s1']) for b in result['bins'] if b['verdict']!=1 and not endpoint_excluded(b))
+            residual=merged((b['s0'],b['s1']) for b in result['bins'] if
+                (b['verdict']==2 if is_gap_led_policy(policy) else b['verdict']!=1) and not endpoint_excluded(b))
+            pending=merged((b['s0'],b['s1']) for b in result['bins'] if b['verdict']==0 and not endpoint_excluded(b))
             unassessed=merged((b['s0'],b['s1']) for b in result['bins'] if endpoint_excluded(b))
             def intervals(values): return ','.join('[%.6f,%.6f]'%v for v in values) or 'none'
             self.get_logger().info('[KERF SPATIAL SUPPORT] feature=%s acquisition_bins=%d verdict_intervals=%d '
-                'supported_s={%s} recut_s={%s} unassessed_endpoints_s={%s} threshold=%.3f process=measured_axis_union gap=laser_cells; '
+                'supported_s={%s} recut_s={%s} measurement_s={%s} unassessed_endpoints_s={%s} threshold=%.3f decision=%s process=measured_axis_union gap=laser_cells; '
                 'partial_supported_intervals_retained=1 through_thickness=NOT_ASSESSED' %
-                (ob.feature_name,n,len(result['bins']),intervals(supported),intervals(residual),intervals(unassessed),self.acceptance))
+                (ob.feature_name,n,len(result['bins']),intervals(supported),intervals(residual),intervals(pending),intervals(unassessed),self.acceptance,
+                 'qualified_gap_S_diagnostic' if is_gap_led_policy(policy) else 'weighted_score'))
             unknown = [b for b in result['bins'] if b['verdict']==0]
             if unknown:
                 def unknown_spans(predicate):

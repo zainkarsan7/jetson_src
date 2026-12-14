@@ -10,6 +10,7 @@ from kerf_surface_support import transform_matrix, aligned_process_samples, proc
 
 
 REGION_PREFIX = 'extremity_fraction_v1:'
+GAP_LED_PREFIX = 'gap_led_fraction_v1:'
 JOIN_PREFIX = ';reentry_join_v1:'
 
 
@@ -38,16 +39,21 @@ def with_reentry_join(policy, join):
 
 
 
+def is_gap_led_policy(policy):
+    return base_policy(policy).startswith(GAP_LED_PREFIX)
+
+
 def is_extremity_policy(policy):
     policy=base_policy(policy)
-    return policy == 'extremity_10_80_10' or policy.startswith(REGION_PREFIX)
+    return policy == 'extremity_10_80_10' or policy.startswith((REGION_PREFIX, GAP_LED_PREFIX))
 
 
 def edge_fraction(policy):
     policy=base_policy(policy)
     if policy == 'extremity_10_80_10': return .1
-    if not policy.startswith(REGION_PREFIX): return 0.
-    value = policy[len(REGION_PREFIX):]
+    prefix = GAP_LED_PREFIX if is_gap_led_policy(policy) else REGION_PREFIX
+    if not policy.startswith(prefix): return 0.
+    value = policy[len(prefix):]
     if not value or any(c not in '0123456789.eE+-' for c in value):
         raise ValueError('Invalid resolved edge fraction')
     f = float(value)
@@ -57,7 +63,7 @@ def edge_fraction(policy):
 
 
 def resolve_region_policy(policy, feature_name, feature_length_m, inboard_m):
-    if policy != 'extremity_inboard': return policy
+    if policy not in ('extremity_inboard', 'gap_led_inboard'): return policy
     if not math.isfinite(feature_length_m) or feature_length_m <= 0:
         raise ValueError('Original feature length must be positive')
     if not math.isfinite(inboard_m) or not 0 <= inboard_m <= .02:
@@ -66,7 +72,7 @@ def resolve_region_policy(policy, feature_name, feature_length_m, inboard_m):
     # relaxation instead of silently eliminating the stricter middle region.
     f = inboard_m/feature_length_m if feature_name in ('top_flange','bottom_flange') else 0.
     if f >= .5: f = 0.
-    return REGION_PREFIX+format(f, '.17g')
+    return (GAP_LED_PREFIX if policy=='gap_led_inboard' else REGION_PREFIX)+format(f, '.17g')
 
 
 def xyz(p): return np.array([p.x, p.y, p.z], dtype=float)
@@ -115,7 +121,7 @@ def refine_partial_support(bins, processes, gaps, threshold=.8, prior=(), attemp
     Visual location attributes retain their original acquisition-bin resolution.
     """
     validate_policy(policy, gap_weight, threshold)
-    if policy=='extremity_inboard': raise ValueError('Resolve regional policy using original feature length first')
+    if policy in ('extremity_inboard','gap_led_inboard'): raise ValueError('Resolve regional policy using original feature length first')
     if base_policy(policy)=='gap_weighted' or is_extremity_policy(policy):
         return _refine_weighted_support(bins, processes, gaps, threshold, prior, attempted, gap_weight, policy)
     out = []
@@ -200,11 +206,21 @@ def _refine_weighted_support(bins, processes, gaps, threshold, prior, attempted,
             # Explicit canned-entry join: preserve P/coverage, use fully qualified
             # laser G only for missing process inside the measured entry bounds.
             # Fully measured bad P and missing/negative G retain normal scoring.
-            if (join and a>=join[0]-1e-10 and z<=join[1]+1e-10 and
+            if (not is_gap_led_policy(policy) and join and a>=join[0]-1e-10 and z<=join[1]+1e-10 and
                     ppart['p_coverage']<1.-1e-8 and gpart['g']>=1.-1e-9 and gpart['g_coverage']>=1.-1e-9):
                 item.update(verdict=1,reason='flange_reentry_join_gap_confirmed',
                             score=gpart['g'],score_upper=gpart['g'],reentry_join=True)
 
+            if is_gap_led_policy(policy):
+                # Laser cells were qualified before this spatial split. Keep P,
+                # coverage and weighted S unchanged; S is diagnostic here.
+                if gpart['g_coverage']>=1.-1e-9 and gpart['g']>=1.-1e-9:
+                    item.update(verdict=1,reason='qualified_laser_gap')
+                elif gpart['g_coverage']>=1.-1e-9 and gpart['g']<=1e-9:
+                    item.update(verdict=2,reason='measured_no_gap')
+                else:
+                    item.update(verdict=0,reason='laser_evidence_unassessed')
+                item['decision_basis']='qualified_gap'
             if is_extremity_policy(policy):
                 item['region']='edge' if edge else 'middle'
                 item['edge_fraction']=f
@@ -218,9 +234,9 @@ def _refine_weighted_support(bins, processes, gaps, threshold, prior, attempted,
 def validate_policy(policy, gap_weight, threshold=.8):
     join=reentry_join(policy)
     policy=base_policy(policy)
-    if join and not (is_extremity_policy(policy) or policy=='gap_weighted'):
+    if join and (is_gap_led_policy(policy) or not (is_extremity_policy(policy) or policy=='gap_weighted')):
         raise ValueError('Join requires a spatial weighted policy')
-    if policy not in ('minimum', 'gap_weighted', 'extremity_inboard') and not is_extremity_policy(policy):
+    if policy not in ('minimum', 'gap_weighted', 'extremity_inboard', 'gap_led_inboard') and not is_extremity_policy(policy):
         raise ValueError('Unknown support_policy: '+policy)
     if is_extremity_policy(policy): edge_fraction(policy)
     if not math.isfinite(gap_weight) or not .5 <= gap_weight <= 1.:
@@ -393,7 +409,7 @@ def laser_coverage(profile, ob, n, min_readings=3, min_fraction=.6, diagnostics=
 def decide(p, g, threshold=.8, policy='minimum', gap_weight=.8):
     """Bounded evidence: unobserved coverage could still be good, never zero-fill."""
     validate_policy(policy, gap_weight, threshold)
-    if is_extremity_policy(policy) or policy=='extremity_inboard':
+    if is_extremity_policy(policy) or policy in ('extremity_inboard','gap_led_inboard'):
         raise ValueError('Regional policy requires refine_partial_support with original-feature intervals')
     pp, pc = p['p'], p['p_coverage']; gg, gc = g['g'], g['g_coverage']
     if not all(math.isfinite(x) and -1e-8 <= x <= 1+1e-8 for x in (pp, pc, gg, gc)):
@@ -430,7 +446,7 @@ def decide(p, g, threshold=.8, policy='minimum', gap_weight=.8):
 
 def label(b):
     def fmt(x): return f'{x:.2f}' if math.isfinite(x) else '?'
-    return f"P={fmt(b['p'])} G={fmt(b['g'])} S={fmt(b['score'])}" + (' EDGE' if b.get('region')=='edge' else ' MID' if b.get('region')=='middle' else '') + (' JOIN:G' if b.get('reentry_join') else '') + (' UNASSESSED' if endpoint_excluded(b) else '')
+    return f"P={fmt(b['p'])} G={fmt(b['g'])} S={fmt(b['score'])}" + (' EDGE' if b.get('region')=='edge' else ' MID' if b.get('region')=='middle' else '') + (' JOIN:G' if b.get('reentry_join') else '') + (' G_RULE' if b.get('decision_basis')=='qualified_gap' else '') + (' UNASSESSED' if endpoint_excluded(b) else '')
 
 
 EXTREMITY_UNASSESSED = 'extremity_10pct_unknown_unassessed'

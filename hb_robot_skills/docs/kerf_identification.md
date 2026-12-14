@@ -247,3 +247,21 @@ at these boundaries and validate the same scoring rule. No message schema change
 the accepted intervals. Marker/overlay labels show `JOIN:G`. This is operational
 kerf support, not through-thickness verification. Live watchdogs, voltage limits,
 motion approval and all motion trajectories are unchanged.
+
+
+### Measured re-entry join across partial recuts
+
+The measured full-flange back-cut/OFF/forward re-entry join remains eligible on
+later inspections after unrelated partial recuts. Its provenance is recovered
+from retained process history, not from a cached green score. The current
+completed history must refer to the same cut, feature, geometry and pose epoch,
+frame, and numerically identical corrected feature geometry. Any later dispatched
+cut overlapping the join, or an unknown dispatched interval, invalidates reuse.
+History remains bounded by the existing retention limit.
+
+Current gap evidence must independently pass the existing join rule. Fresh
+negative gap evidence overrides cached positive support. Missing process support
+is still reported as missing; it is not replaced by invented voltage evidence.
+`KERF REENTRY JOIN` logs the source and current plan/execution, whether provenance
+was retained, and the eligibility reason. Voltage filtering, thresholds,
+watchdogs, motion and recut approval are unchanged.

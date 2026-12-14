@@ -28,15 +28,25 @@ inline KerfReentryJoin kerfReentryJoin(const std::string& p) {
   j.valid=std::isfinite(j.s0)&&std::isfinite(j.s1)&&0.<j.s0&&j.s0<j.s1&&j.s1<.5;
   return j;
 }
+inline bool kerfGapLedPolicy(const std::string& p) {
+  return kerfBasePolicy(p).rfind("gap_led_fraction_v1:",0)==0;
+}
+inline bool kerfQualifiedGap(double g,double gc) {
+  return std::isfinite(g)&&std::isfinite(gc)&&g>=1.-1e-9&&gc>=1.-1e-9;
+}
+inline bool kerfMeasuredNoGap(double g,double gc) {
+  return std::isfinite(g)&&std::isfinite(gc)&&g<=1e-9&&gc>=1.-1e-9;
+}
 inline bool kerfExtremityPolicy(const std::string& p) {
   const auto base=kerfBasePolicy(p);
-  return base=="extremity_10_80_10" || base.rfind("extremity_fraction_v1:",0)==0;
+  return base=="extremity_10_80_10" || base.rfind("extremity_fraction_v1:",0)==0 || kerfGapLedPolicy(p);
 }
 inline double kerfEdgeFraction(const std::string& p) {
   const auto base=kerfBasePolicy(p);
   if(base=="extremity_10_80_10")return .1;
-  if(base.rfind("extremity_fraction_v1:",0)!=0)return 0.;
-  const double f=kerfPolicyNumber(base.substr(std::string("extremity_fraction_v1:").size()));
+  const std::string prefix=kerfGapLedPolicy(p)?"gap_led_fraction_v1:":"extremity_fraction_v1:";
+  if(base.rfind(prefix,0)!=0)return 0.;
+  const double f=kerfPolicyNumber(base.substr(prefix.size()));
   return std::isfinite(f)&&f>=0.&&f<.5?f:std::numeric_limits<double>::quiet_NaN();
 }
 inline bool kerfExtremityInterval(double s0,double s1,double f=.1) {
@@ -54,7 +64,7 @@ inline double kerfGapWeight(const std::string& policy,double weight,double s0,do
 }
 inline bool validKerfSupportPolicy(const std::string& policy,double weight) {
   const auto base=kerfBasePolicy(policy);const auto j=kerfReentryJoin(policy);
-  if(!j.valid)return false;
+  if(!j.valid || (kerfGapLedPolicy(policy)&&j.present))return false;
   if(base.empty()||base=="minimum")return !j.present;
   return (base=="gap_weighted"||(kerfExtremityPolicy(policy)&&std::isfinite(kerfEdgeFraction(policy))))&&
       std::isfinite(weight)&&weight>=.5&&weight<=1.;

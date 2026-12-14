@@ -1,0 +1,9 @@
+# Shared by robot_state_publisher, MoveGroup and skills when their model loads.
+# Degrees; zero preserves the original CAD measuring frame and origin.
+# Sensor CAD axes: +X forward; +Z along the laser line; +Y perpendicular to its sheet.
+# Positive tilt rotates +X towards -Z (right-hand rotation about local +Y).
+# This is within the laser sheet. LIVE MONITOR angle is a diagnostic, not an auto-calibration.
+calibration_tilt_deg: 0.0
+# Perpendicular tilt about local +Z: positive rotates +X towards +Y.
+# This is the independent component that can shift the intersection along the cut.
+calibration_cross_tilt_deg: 1.5

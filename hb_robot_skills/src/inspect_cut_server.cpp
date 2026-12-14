@@ -994,7 +994,8 @@ private:
       const auto candidates=measurement_pending?std::string("withheld_pending_measurements"):kerfRecutSummary(result->evidence);
       if(result->success && result->evidence.use_kerf_support)
         result->message+="; recut_candidates={"+candidates+
-            "} coordinates=original_feature policy=red_or_unknown_except_unassessed_endpoints approval=required_for_recut; "+
+            "} measurement_intervals={"+kerfMeasurementSummary(result->evidence)+
+            "} coordinates=original_feature known_recuts_independent_of_pending=1 approval=required_for_recut; "+
             hb_robot::recovery::evaluateOperationalSupport(result->evidence).reason;
       diagnostics_->finish(result->evidence,result->message);
       for(auto& profile:result->laser_profiles) {
@@ -1856,7 +1857,7 @@ private:
             finish(Action::Result::MOTION_FAILED,"Robot moved while finalizing station evidence");return;
           }
           const auto pending=kerfMeasurementSummary(result->evidence);
-          if(pending!="none") {
+          if(kerfMeasurementBlocksRecut(result->evidence)) {
             measurement_pending=true;
             RCLCPP_WARN(get_logger(),"[KERF MEASUREMENT PENDING] intervals={%s} destination=saved_inspection_station "
                 "recut_candidates=withheld reason=insufficient_measured_coverage; completed laser counts retained for next inspection",pending.c_str());
@@ -1864,6 +1865,10 @@ private:
                 "measurement_intervals={"+pending+"}; insufficient samples are not failed cutting; retry inspection to accumulate");
             return;
           }
+          if(pending!="none")
+            RCLCPP_INFO(get_logger(),"[KERF PARTIAL DECISION] recut_candidates={%s} measurement_intervals={%s} "
+                "known_intervals_returned=1 pending_measurements_do_not_veto=1 recut_approval=required",
+                kerfRecutSummary(result->evidence).c_str(),pending.c_str());
           if(return_station_for_recut_ && stations.size()==1 && goal->required_segments.size()==1 &&
               kerfStationRecutRequired(result->evidence)) {
             held_for_recut=true;final_endpoint=states[edge.from];
@@ -2246,7 +2251,7 @@ private:
       if(!support_collected) collect_support();
       if(canceled()) {finish(Action::Result::CANCELLED,"Interrupted while finalizing local evidence");return;}
       const auto remaining_measurements=kerfMeasurementSummary(result->evidence);
-      if(remaining_measurements!="none") {
+      if(kerfMeasurementBlocksRecut(result->evidence)) {
         measurement_pending=true;
         finish(Action::Result::ACQUISITION_FAILED,"Additional kerf evidence required; measurement_intervals={"+
             remaining_measurements+"}; completed counts retained; retry inspection to accumulate");return;
